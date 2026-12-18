@@ -7,7 +7,7 @@
 ## [Unreleased]
 
 ### 优化与修复
-- **Muse 可在任务列表中直接读取反向交接正文**：本机 Agent 经批准发给 Muse 的反向交接，正文与附带文件清单现在会出现在任务列表、单任务状态和签收（ack）返回中，Muse 不再误以为正文只能在审批台查看；同步更新四语 Muse 接入说明，明确「先读正文与附件、签收后再开始处理」的流程。
+- **Muse 可在任务列表中直接读取反向交接正文**（[#62](https://github.com/Aenvo/MuseLink/pull/62)，感谢 [@sukesan666](https://github.com/sukesan666)）：本机 Agent 经批准发给 Muse 的反向交接，正文与附带文件清单现在会出现在任务列表、单任务状态和签收（ack）返回中，Muse 不再误以为正文只能在审批台查看；同步更新四语 Muse 接入说明，明确「先读正文与附件、签收后再开始处理」的流程。
   - 仅对 `agent_to_muse` 方向生效：`GET /agent/v1/agent-tasks` 每项新增 `summary`（超过 4 KiB 截断并标记 `summary_truncated`）与 `handoff_files`（相对路径），`GET /agent/v1/agent-tasks/{task_id}` 与 `POST .../ack` 新增完整 `summary`、`summary_truncated` 与 `handoff_files`（含大小与 SHA-256）；Muse → Agent 方向的结果正文仍只通过 feed 的 `result_summary`（待审查时）与 `/result` 提供，可见范围与令牌判定不变。
 
 ## [v0.7.0] - 2026-12-17

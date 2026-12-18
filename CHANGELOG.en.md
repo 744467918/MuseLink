@@ -7,7 +7,7 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 ## [Unreleased]
 
 ### Improvements & Fixes
-- **Muse can read reverse handoff bodies straight from the task list**: The body and attached file list of a reverse handoff that a local Agent sent to Muse (after your approval) now appear in the task list, single-task status, and acknowledgement (ack) responses, so Muse no longer assumes the body is only visible in the approval console. The Muse setup instructions in all four languages now spell out the flow: read the body and files, acknowledge, then start working.
+- **Muse can read reverse handoff bodies straight from the task list** ([#62](https://github.com/Aenvo/MuseLink/pull/62) by [@sukesan666](https://github.com/sukesan666)): The body and attached file list of a reverse handoff that a local Agent sent to Muse (after your approval) now appear in the task list, single-task status, and acknowledgement (ack) responses, so Muse no longer assumes the body is only visible in the approval console. The Muse setup instructions in all four languages now spell out the flow: read the body and files, acknowledge, then start working.
   - Applies to `agent_to_muse` tasks only: each `GET /agent/v1/agent-tasks` item gains `summary` (truncated above 4 KiB with `summary_truncated`) and `handoff_files` (relative paths), while `GET /agent/v1/agent-tasks/{task_id}` and `POST .../ack` gain the full `summary`, `summary_truncated`, and `handoff_files` (with size and SHA-256). Result bodies of Muse → Agent tasks are still only exposed through the feed's `result_summary` (while awaiting review) and `/result`; visibility and token checks are unchanged.
 
 ## [v0.7.0] - 2026-12-17
