@@ -6,9 +6,11 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.7.1] - 2026-12-18
+
 ### Security Fixes
 - **Fixed collaboration-task scope enforcement when `agent_tasks` is disabled on a read/write token**: Tokens whose **Agent collaboration** permission is explicitly turned off (even while retaining local folder read/write access) are now uniformly blocked across task submission, status, result, handoff file reads, replies, and cancellation; revoking only the collaboration permission also immediately cancels that token's active tasks and re-checks authorization before returning from long-poll waits.
-  - Added `ApiState::agent_tasks_for` in `core/api.rs` across all eight `/agent/v1/agent-tasks*` handlers and added post-wait identity/scope re-verification under `access_guard` in `agent_task_status` (returning HTTP 401 without cached task data on revocation); aligned `AgentTaskRuntime::available_for` with `is_network_root_alias` and added defense-in-depth scope checking in `submit_task`; updated `ServiceController::update_agent_token` in `service.rs` to call `revoke_token_tasks` when `scopes.agent_tasks` is turned off independently.
+  - Added `ApiState::agent_tasks_for` in `core/api.rs` across all nine `/agent/v1/agent-tasks*` handlers and added post-wait identity/scope re-verification under `access_guard` in `agent_task_status` (returning HTTP 401 without cached task data on revocation); aligned `AgentTaskRuntime::available_for` with `is_network_root_alias` and added defense-in-depth scope checking in `submit_task`; updated `ServiceController::update_agent_token` in `service.rs` to call `revoke_token_tasks` when `scopes.agent_tasks` is turned off independently.
 
 ### Added & Improved
 - **Custom executable paths for local CLI tools** ([#61](https://github.com/Aenvo/MuseLink/issues/61), suggested by [@AiLee77](https://github.com/AiLee77)): Added a collapsible **Custom path** panel in **Connect Agent** so portable Codex builds (such as `resources\codex.exe` inside Codex Desktop portable packages) or Claude Code / Codex CLIs installed outside `PATH` can be selected, verified, and restored to auto-detection at any time.

@@ -6,9 +6,11 @@
 
 ## [Unreleased]
 
+## [v0.7.1] - 2026-12-18
+
 ### 보안 수정
 - **토큰의 협업 작업 권한을 꺼도 일부 작업 API를 호출할 수 있던 권한 검증 누락 수정**: 로컬 폴더 읽기/쓰기 권한을 유지한 채 특정 Muse 토큰의 「협업 작업」 권한을 명시적으로 끈 경우에도 작업 등록, 상태 조회, 결과 조회, 인계 파일 읽기, 응답, 취소 등 모든 협업 엔드포인트를 일관되게 차단하도록 수정했습니다. 협업 권한만 단독 해제할 때도 해당 토큰의 진행 중인 작업을 즉시 취소하며 롱폴링 반환 전 권한을 재검증합니다.
-  - `core/api.rs`에 `ApiState::agent_tasks_for`를 추가해 8개 `/agent/v1/agent-tasks*` 엔드포인트 전체에 일괄 적용하고, `agent_task_status` 롱폴링 대기 종료 후 `access_guard` 하에서 토큰 신원과 `available_for`를 재검증(권한 해제 시 캐시 본문 없이 401 반환)하도록 보강했습니다. `core/agent_tasks/runtime.rs`의 `available_for`를 네트워크 별칭 검사와 정렬하고 `submit_task`에 심층 검사를 추가했으며, `service.rs::update_agent_token`에서 `scopes.agent_tasks` 단독 비활성화 시에도 `revoke_token_tasks`를 호출하도록 수정했습니다.
+  - `core/api.rs`에 `ApiState::agent_tasks_for`를 추가해 9개 `/agent/v1/agent-tasks*` 엔드포인트 전체에 일괄 적용하고, `agent_task_status` 롱폴링 대기 종료 후 `access_guard` 하에서 토큰 신원과 `available_for`를 재검증(권한 해제 시 캐시 본문 없이 401 반환)하도록 보강했습니다. `core/agent_tasks/runtime.rs`의 `available_for`를 네트워크 별칭 검사와 정렬하고 `submit_task`에 심층 검사를 추가했으며, `service.rs::update_agent_token`에서 `scopes.agent_tasks` 단독 비활성화 시에도 `revoke_token_tasks`를 호출하도록 수정했습니다.
 
 ### 추가 및 개선
 - **로컬 CLI 실행 도구의 사용자 지정 실행 파일 경로 지원** ([#61](https://github.com/Aenvo/MuseLink/issues/61), [@AiLee77](https://github.com/AiLee77) 제안): 「Agent 연결」 페이지의 자동 실행 영역에 「사용자 지정 경로」 패널을 추가해 포터블 Codex(예: Codex Desktop 포터블 패키지의 `resources\codex.exe`)나 시스템 `PATH` 밖에 설치된 Claude Code / Codex CLI를 직접 선택·검증하고 언제든 자동 감지로 복원할 수 있습니다.

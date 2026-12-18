@@ -6,9 +6,11 @@
 
 ## [Unreleased]
 
+## [v0.7.1] - 2026-12-18
+
 ### 安全修复
 - **修复关闭令牌协作权限后仍可调用部分协作任务接口的授权缺口**：明确关闭某枚 Muse 令牌的「协作任务」权限（即使保留目录读写权）时，现会统一拦截派单及全部任务查询、结果读取、交接文件读取、回复与取消接口；单独收回该权限时也会立即取消该令牌的活动协作任务，并在长轮询等待返回前复核权限。
-  - 在 `core/api.rs` 中新增 `ApiState::agent_tasks_for` 统一接入全部 8 个 `/agent/v1/agent-tasks*` 端点，`agent_task_status` 长轮询唤醒后在 `access_guard` 下重新校验令牌身份与 `available_for`（失败返回 401 且不回吐缓存内容）；在 `core/agent_tasks/runtime.rs` 中将 `available_for` 同步接入网络别名检查并在 `submit_task` 内增设纵深校验；在 `service.rs::update_agent_token` 中补齐单独关闭 `scopes.agent_tasks` 时按令牌调用 `revoke_token_tasks`。
+  - 在 `core/api.rs` 中新增 `ApiState::agent_tasks_for` 统一接入全部 9 个 `/agent/v1/agent-tasks*` 端点，`agent_task_status` 长轮询唤醒后在 `access_guard` 下重新校验令牌身份与 `available_for`（失败返回 401 且不回吐缓存内容）；在 `core/agent_tasks/runtime.rs` 中将 `available_for` 同步接入网络别名检查并在 `submit_task` 内增设纵深校验；在 `service.rs::update_agent_token` 中补齐单独关闭 `scopes.agent_tasks` 时按令牌调用 `revoke_token_tasks`。
 
 ### 新增与优化
 - **支持为本机 CLI 执行工具手动指定可执行文件路径**（[#61](https://github.com/Aenvo/MuseLink/issues/61)，感谢 [@AiLee77](https://github.com/AiLee77) 建议）：在「连接 Agent」页的自动执行区域新增「自定义路径」面板，便携版 Codex（如 Codex Desktop 便携包中的 `resources\codex.exe`）或未加入系统 `PATH` 的 Claude Code / Codex CLI 现可直接选择并验证底层命令行文件，随时一键恢复自动检测。
