@@ -392,6 +392,13 @@ export interface TaskSpec {
   max_revisions: number;
   idempotency_key: string;
 }
+export interface MuseResult {
+  outcome: "completed" | "failed";
+  summary: string;
+  submitted_by: string;
+  submitted_at: string;
+}
+
 export interface TaskDetailView {
   previous_attempt?: PreviousAttempt | null;
   host_restarted_stale?: boolean;
@@ -402,6 +409,7 @@ export interface TaskDetailView {
   last_change_seq?: number;
   muse_ack_note?: string | null;
   muse_acked_at?: string | null;
+  muse_result?: MuseResult | null;
   inherited_from_task_id?: string | null;
   task_id: string;
   space_id: string;

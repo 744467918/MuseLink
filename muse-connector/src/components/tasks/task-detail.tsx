@@ -1458,6 +1458,18 @@ export function TaskDetail({
           {task.muse_ack_note ? (
             <span className="text-muted-foreground">{task.muse_ack_note}</span>
           ) : null}
+          {task.muse_result ? (
+            <div className="mt-1.5 flex flex-col gap-1 border-t border-border pt-1.5">
+              <span className="font-medium text-foreground">
+                {task.muse_result.outcome === "failed"
+                  ? t("{0} 报告未能完成", museLabel)
+                  : t("{0} 交回了处理结果", museLabel)}
+              </span>
+              <span className="whitespace-pre-wrap break-words text-muted-foreground">
+                {task.muse_result.summary}
+              </span>
+            </div>
+          ) : null}
         </div>
       ) : null}
 
