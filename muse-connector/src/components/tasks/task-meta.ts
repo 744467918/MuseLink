@@ -678,3 +678,19 @@ export function trashCopy(t: Translate, platform?: string | null) {
       : t("移至系统回收站可随时找回；批量清空会自动跳过含未合并改动的任务。"),
   };
 }
+
+/** 逆向交接确认发送后，生成可粘贴到 Muse 对话中的提醒，让 Muse 去读取并交回结果 */
+export function buildMuseHandoffNotice(language: Language, task: TaskDetailView): string {
+  const id = task.task_id;
+  const title = task.spec.title;
+  if (language === "en") {
+    return `A reverse handoff "${title}" (task_id: ${id}) has arrived in MuseLink. Read it with GET /agent/v1/agent-tasks/${id}, do the work, and return the result with POST /agent/v1/agent-tasks/${id}/muse-result.`;
+  }
+  if (language === "ja") {
+    return `MuseLink に逆引き継ぎ「${title}」（task_id: ${id}）が届いています。GET /agent/v1/agent-tasks/${id} で本文を読んで対応し、終わったら POST /agent/v1/agent-tasks/${id}/muse-result で結果を返してください。`;
+  }
+  if (language === "ko") {
+    return `MuseLink에 역방향 인계 「${title}」(task_id: ${id})가 도착했습니다. GET /agent/v1/agent-tasks/${id}로 본문을 읽고 처리한 뒤, POST /agent/v1/agent-tasks/${id}/muse-result로 결과를 돌려주세요.`;
+  }
+  return `MuseLink 收到了反向交接「${title}」（task_id: ${id}）。请用 GET /agent/v1/agent-tasks/${id} 读取正文并处理，完成后用 POST /agent/v1/agent-tasks/${id}/muse-result 交回结果。`;
+}
