@@ -3,6 +3,9 @@ use super::*;
 use serde::Serialize;
 use serde_json::json;
 
+/// 列表接口每项最多附带的逆向交接正文字节数（完整正文见 `GET /agent-tasks/{task_id}`）。
+const MAX_LIST_SUMMARY_BYTES: usize = 4 * 1024;
+
 #[derive(Default)]
 pub struct TaskQuery {
     pub space_id: Option<String>,
@@ -34,6 +37,13 @@ struct AgentTaskListItem<'a> {
     pending_question: Option<&'a ClarificationQuestion>,
     latest_message: Option<&'a TaskMessage>,
     handoff_files_count: usize,
+    /// 仅逆向交接（`agent_to_muse`）：交接正文与附带文件路径。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary_truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handoff_files: Option<Vec<&'a str>>,
     depends_on: Vec<&'a str>,
     updated_at: &'a str,
     created_at: &'a str,
@@ -54,6 +64,11 @@ impl TaskRecord {
         {
             available_actions.push("requeue");
         }
+        let handoff = self
+            .latest_result
+            .as_ref()
+            .filter(|_| self.direction == TaskDirection::AgentToMuse);
+        let summary = handoff.map(|r| (truncate_utf8_bytes(&r.summary, MAX_LIST_SUMMARY_BYTES), r));
         AgentTaskListItem {
             host_restarted_stale: self.host_restarted_stale,
             task_id: &self.task_id,
@@ -82,6 +97,16 @@ impl TaskRecord {
                 .latest_result
                 .as_ref()
                 .map_or(0, |r| r.handoff_files.len()),
+            summary_truncated: summary
+                .as_ref()
+                .map(|((_, cut), r)| *cut || r.summary_truncated),
+            summary: summary.map(|((text, _), _)| text),
+            handoff_files: handoff.map(|r| {
+                r.handoff_files
+                    .iter()
+                    .map(|f| f.rel_path.as_str())
+                    .collect()
+            }),
             // A downstream handoff can be approved before its parent.
             depends_on: self
                 .spec
@@ -101,6 +126,11 @@ impl TaskRecord {
 
     fn feed_item(&self, st: &RuntimeState) -> Value {
         let mut item = json!(self.list_item(st));
+        // Feed 已在 `result_summary` 中给出完整正文，不重复附带列表用的截断副本。
+        if let Some(obj) = item.as_object_mut() {
+            obj.remove("summary");
+            obj.remove("summary_truncated");
+        }
         if let Some(previous) = &self.previous_attempt {
             item["previous_attempt"] = json!(previous);
         }

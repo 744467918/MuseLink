@@ -883,6 +883,13 @@ pub struct AgentTaskStatusView {
     pub drift_warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal_reason: Option<String>,
+    /// 仅逆向交接（`agent_to_muse`）：交接正文与附带文件，供 Muse 在 ack 前后直接阅读。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary_truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff_files: Option<Vec<HandoffFileEntry>>,
     pub updated_at: String,
 }
 

@@ -3115,6 +3115,11 @@ fn status_view_of(
         })
         .cloned()
         .collect();
+    // 逆向交接的正文本就是交给 Muse 的内容；其他方向维持原有公开范围。
+    let handoff = record
+        .latest_result
+        .as_ref()
+        .filter(|_| record.direction == TaskDirection::AgentToMuse);
     AgentTaskStatusView {
         task_id: record.task_id.clone(),
         previous_attempt: record.previous_attempt.clone(),
@@ -3142,6 +3147,9 @@ fn status_view_of(
         latest_revision_feedback: record.revisions.last().cloned(),
         drift_warnings,
         terminal_reason: record.terminal_reason.clone(),
+        summary: handoff.map(|r| r.summary.clone()),
+        summary_truncated: handoff.map(|r| r.summary_truncated),
+        handoff_files: handoff.map(|r| r.handoff_files.clone()),
         updated_at: record.updated_at.clone(),
     }
 }
