@@ -13,6 +13,7 @@
   - 在 `core/api.rs` 中新增 `ApiState::agent_tasks_for` 统一接入全部 8 个 `/agent/v1/agent-tasks*` 端点，`agent_task_status` 长轮询唤醒后在 `access_guard` 下重新校验令牌身份与 `available_for`（失败返回 401 且不回吐缓存内容）；在 `core/agent_tasks/runtime.rs` 中将 `available_for` 同步接入网络别名检查并在 `submit_task` 内增设纵深校验；在 `service.rs::update_agent_token` 中补齐单独关闭 `scopes.agent_tasks` 时按令牌调用 `revoke_token_tasks`。
 
 ### 新增与优化
+- **macOS 网络目录选择** 可在「权限」页选择已挂载共享中的文件夹、查看挂载状态，并按提示在访达中重新连接。
 - **支持为本机 CLI 执行工具手动指定可执行文件路径**（[#61](https://github.com/Aenvo/MuseLink/issues/61)，感谢 [@AiLee77](https://github.com/AiLee77) 建议）：在「连接 Agent」页的自动执行区域新增「自定义路径」面板，便携版 Codex（如 Codex Desktop 便携包中的 `resources\codex.exe`）或未加入系统 `PATH` 的 Claude Code / Codex CLI 现可直接选择并验证底层命令行文件，随时一键恢复自动检测。
   - 在 `profile.rs` 新增 `DesktopState.agent_task_cli_paths`（仅限桌面端本地配置，不暴露给 `/agent/v1` 或 `/approval`）；在 `cli_runner.rs` 新增静态安全校验（强制绝对路径、拒绝网络共享路径与非法文件类型）与 4 秒无窗口只读探针（`codex exec --help` / `claude --version`，绑定 Windows `ChildJob` / Unix `setsid`+`killpg` 进程树清理），防止误选桌面 GUI 启动器或挂起程序，且自定义路径失效时显式提示而不静默回退至 `PATH`。
   - 在 `access_runtime.rs` 与 `service.rs` 中将动态写保护按来源拆分为外部搜索与自定义 CLI 两组互不覆盖、串行化保存逻辑，并同时将自定义 CLI 原路径、Windows 长路径拼写及符号链接/重解析真实目标纳入写保护（无法解析目标或指向网络共享时一律 fail-closed 拒绝）；Windows 批处理脚本改用 `cmd.exe /D /S /C` 规范引号封装并拦截危险元字符，确保含空格批处理路径与参数稳定透传；扩展 `pick_executable` 支持对应标题与 Windows 可执行文件筛选，同步四语界面文案。

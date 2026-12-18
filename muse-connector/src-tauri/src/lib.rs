@@ -1143,7 +1143,43 @@ fn set_autostart(
     Ok(actual)
 }
 #[tauri::command]
+async fn list_network_mounts(
+    state: tauri::State<'_, Services>,
+) -> Result<Vec<(String, String)>, ()> {
+    #[cfg(target_os = "macos")]
+    if !state.profile.is_development() {
+        return tauri::async_runtime::spawn_blocking(core::access_runtime::network_mounts)
+            .await
+            .map_err(|_| ())?
+            .ok_or(());
+    }
+    let _ = state;
+    Err(())
+}
+
+#[tauri::command]
+async fn open_network_finder() -> Result<(), ()> {
+    #[cfg(target_os = "macos")]
+    {
+        return tauri::async_runtime::spawn_blocking(|| {
+            std::process::Command::new("/usr/bin/open")
+                .args(["-b", "com.apple.finder"])
+                .status()
+                .map_err(|_| ())?
+                .success()
+                .then_some(())
+                .ok_or(())
+        })
+        .await
+        .map_err(|_| ())?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    Err(())
+}
+
+#[tauri::command]
 async fn pick_directory(
+    network_mount: Option<String>,
     existing: Option<Vec<std::path::PathBuf>>,
     app: tauri::AppHandle,
     state: tauri::State<'_, Services>,
@@ -1157,6 +1193,17 @@ async fn pick_directory(
             "Muse がアクセスできるフォルダーを選択",
             "Muse가 접근할 수 있는 폴더 선택",
         ));
+        #[cfg(target_os = "macos")]
+        if let Some(root) = network_mount {
+            if !profile.is_development()
+                && core::access_runtime::network_mounts()
+                    .is_some_and(|mounts| mounts.iter().any(|(path, _)| path == &root))
+            {
+                dialog = dialog.set_directory(root);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = network_mount;
         if profile.onboarding_qa {
             dialog = dialog.set_directory(profile.home.join("files"));
         }
@@ -3345,6 +3392,8 @@ pub fn run() {
             set_language,
             set_autostart,
             pick_directory,
+            list_network_mounts,
+            open_network_finder,
             resolve_network_folder,
             open_local_folder,
             open_index_folder,

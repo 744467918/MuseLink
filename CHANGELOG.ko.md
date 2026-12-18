@@ -13,6 +13,7 @@
   - `core/api.rs`에 `ApiState::agent_tasks_for`를 추가해 8개 `/agent/v1/agent-tasks*` 엔드포인트 전체에 일괄 적용하고, `agent_task_status` 롱폴링 대기 종료 후 `access_guard` 하에서 토큰 신원과 `available_for`를 재검증(권한 해제 시 캐시 본문 없이 401 반환)하도록 보강했습니다. `core/agent_tasks/runtime.rs`의 `available_for`를 네트워크 별칭 검사와 정렬하고 `submit_task`에 심층 검사를 추가했으며, `service.rs::update_agent_token`에서 `scopes.agent_tasks` 단독 비활성화 시에도 `revoke_token_tasks`를 호출하도록 수정했습니다.
 
 ### 추가 및 개선
+- **macOS 네트워크 폴더** 권한 화면에서 공유 폴더를 선택하고 마운트 상태와 Finder 재연결 방법을 확인할 수 있습니다.
 - **로컬 CLI 실행 도구의 사용자 지정 실행 파일 경로 지원** ([#61](https://github.com/Aenvo/MuseLink/issues/61), [@AiLee77](https://github.com/AiLee77) 제안): 「Agent 연결」 페이지의 자동 실행 영역에 「사용자 지정 경로」 패널을 추가해 포터블 Codex(예: Codex Desktop 포터블 패키지의 `resources\codex.exe`)나 시스템 `PATH` 밖에 설치된 Claude Code / Codex CLI를 직접 선택·검증하고 언제든 자동 감지로 복원할 수 있습니다.
   - `profile.rs`에 `DesktopState.agent_task_cli_paths`(데스크톱 로컬 설정 전용, `/agent/v1`·`/approval` 쓰기 불가)를 추가하고, `cli_runner.rs`에 정적 경로 검증(절대 경로 필수, 네트워크 공유 경로 및 비실행 파일 차단)과 4초 무창 읽기 전용 프로브(`codex exec --help` / `claude --version`, Windows `ChildJob` / Unix `setsid`+`killpg` 프로세스 트리 회수)를 구현해 데스크톱 GUI 런처 오선택이나 응답 없는 프로그램을 차단하며, 사용자 지정 경로가 유효하지 않을 때 `PATH`로 암묵적 폴백하지 않고 명확히 안내합니다.
   - `access_runtime.rs`의 동적 쓰기 보호를 외부 검색과 사용자 지정 CLI 소스로 분리하고 `service.rs` 저장 흐름을 직렬화했으며, 원본 경로·Windows 긴 경로 표기·심볼릭 링크 실제 대상을 모두 쓰기 보호에 등록했습니다(대상 해석 실패나 네트워크 공유 경로는 fail-closed 차단). Windows 배치 실행은 `cmd.exe /D /S /C` 표준 따옴표 래핑과 메타문자 차단을 적용해 공백 포함 경로와 인자를 안정적으로 전달하며, `pick_executable`의 도구별 대화 상자 제목·Windows 실행 파일 필터 및 4개 언어 UI 문구를 동기화했습니다.

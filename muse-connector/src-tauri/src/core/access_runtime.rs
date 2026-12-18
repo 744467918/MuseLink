@@ -3285,31 +3285,70 @@ fn prime_macos_priority_folders(authorized: &[PathBuf], cancel: &AtomicBool) {
 }
 
 #[cfg(target_os = "macos")]
-fn dynamic_search_excluded() -> Vec<PathBuf> {
-    use std::ffi::{CStr, OsStr};
-    use std::os::unix::ffi::OsStrExt;
-
+fn mount_table() -> Option<Vec<libc::statfs>> {
     // SAFETY: passing null/0 queries the number of mounted filesystems.
     let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
     if count <= 0 {
-        return Vec::new();
+        return None;
     }
     let capacity = count as usize + 4;
     let mut stats = vec![unsafe { std::mem::zeroed::<libc::statfs>() }; capacity];
     let bytes = match i32::try_from(stats.len() * std::mem::size_of::<libc::statfs>()) {
         Ok(value) => value,
-        Err(_) => return Vec::new(),
+        Err(_) => return None,
     };
     // SAFETY: `stats` holds `bytes` bytes of writable `statfs` storage.
     let written = unsafe { libc::getfsstat(stats.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
     if written <= 0 {
-        return Vec::new();
+        return None;
     }
+    stats.truncate(written as usize);
+    Some(stats)
+}
+
+#[cfg(target_os = "macos")]
+fn mount_path(stat: &libc::statfs) -> PathBuf {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: getfsstat writes a NUL-terminated mount point.
+    let mount = unsafe { CStr::from_ptr(stat.f_mntonname.as_ptr()) };
+    PathBuf::from(OsStr::from_bytes(mount.to_bytes()))
+}
+
+// UI snapshot only. Never read f_mntfromname (it can contain account details).
+// Access checks still validate the chosen directory against its live filesystem.
+#[cfg(target_os = "macos")]
+pub(crate) fn network_mounts() -> Option<Vec<(String, String)>> {
+    let mut volumes = Vec::new();
+    for stat in mount_table()? {
+        let kind = super::access::macos_mount_type(&stat);
+        if super::access::is_macos_network_fstype(&kind, stat.f_flags) {
+            if let Some(path) = mount_path(&stat).to_str() {
+                volumes.push((path.to_owned(), kind));
+            }
+        }
+    }
+    volumes.sort();
+    volumes.dedup();
+    Some(volumes)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn network_picker_reads_mount_points_without_server_urls() {
+    let rows = network_mounts().expect("read kernel mount table");
+    for (path, kind) in rows {
+        assert!(Path::new(&path).is_absolute());
+        assert!(!kind.is_empty());
+        assert!(!path.starts_with("smb://"));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn dynamic_search_excluded() -> Vec<PathBuf> {
     let mut excluded = Vec::new();
-    for stat in &stats[..(written as usize).min(stats.len())] {
-        // SAFETY: `f_mntonname` is a NUL-terminated buffer populated by the kernel.
-        let mount = unsafe { CStr::from_ptr(stat.f_mntonname.as_ptr()) };
-        let path = PathBuf::from(OsStr::from_bytes(mount.to_bytes()));
+    for stat in mount_table().unwrap_or_default() {
+        let path = mount_path(&stat);
         if path.parent() != Some(Path::new("/Volumes")) {
             continue;
         }

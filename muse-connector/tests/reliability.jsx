@@ -36,6 +36,11 @@ window.__TAURI_INTERNALS__ = {
     }
     if (command === "check_legacy") return null;
     if (command === "get_snapshot") return new Promise(resolve => window.pendingSnapshots.push(resolve));
+    if (command === "list_network_mounts") {
+      if (state.mounts === null) throw new Error("unavailable");
+      return state.mounts ?? [];
+    }
+    if (command === "open_network_finder") return;
     if (command === "list_local_disks") return ["drive-c", "drive-d"];
     if (command === "get_logs" || command === "read_export_logs") {
       window.reads.push({ command, args });
@@ -113,6 +118,8 @@ window.renderQA = (patch) => {
     windowVisible: true,
     async run(_, command, args) {
       window.calls.push({ command, args });
+      if (command === "resolve_network_folder") return args.path.startsWith("/Volumes/")
+        ? { ok: true, data: args.path } : { ok: false, error: "invalid mount" };
       if (command === "pick_directory") return { ok: true, data: state.path ?? null };
       if (command === "save_file_access") {
         if (state.fail) return { ok: false, error: "save failed" };

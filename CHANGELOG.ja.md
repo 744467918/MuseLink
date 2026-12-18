@@ -13,6 +13,7 @@
   - `core/api.rs` に `ApiState::agent_tasks_for` を追加して全 8 個の `/agent/v1/agent-tasks*` エンドポイントへ統一適用し、`agent_task_status` の待機復帰後に `access_guard` 下でトークンと `available_for` を再検証（失効時はキャッシュ内容を返さず 401 を返却）。`core/agent_tasks/runtime.rs` の `available_for` をネットワークエイリアス判定へ揃え `submit_task` に多層チェックを追加、`service.rs::update_agent_token` で `scopes.agent_tasks` 単独無効化時にも `revoke_token_tasks` を実行するよう修正しました。
 
 ### 追加・改善
+- **macOS のネットワークフォルダー** 権限画面で共有内のフォルダーを選択し、マウント状態と Finder での再接続手順を確認できます。
 - **ローカル CLI 実行ツールのカスタム実行ファイルパス指定に対応**（[#61](https://github.com/Aenvo/MuseLink/issues/61) · [@AiLee77](https://github.com/AiLee77) 提案）：「Agent 接続」ページの自動実行エリアに「カスタムパス」パネルを追加し、ポータブル版 Codex（Codex Desktop ポータブル版の `resources\codex.exe` 等）や `PATH` 外に配置された Claude Code / Codex CLI を直接選択・検証して利用できるようになりました。いつでもワンクリックで自動検出へ戻せます。
   - `profile.rs` に `DesktopState.agent_task_cli_paths`（デスクトップ設定専用で `/agent/v1`・`/approval` からは変更不可）を追加。`cli_runner.rs` に静的パス検証（絶対パス必須、ネットワーク共有パスおよび非実行ファイルを拒否）と 4 秒上限のウィンドウ非表示・読み取り専用プローブ（`codex exec --help` / `claude --version`、Windows `ChildJob` / Unix `setsid`+`killpg` 回収）を実装し、デスクトップ GUI ランチャーの誤選択や応答停止を防止するとともに、カスタムパス無効時は `PATH` へ暗黙フォールバックせず明示エラーを通知します。
   - `access_runtime.rs` の動的書き込み保護を外部検索用とカスタム CLI 用に分離しつつ `service.rs` の保存処理を直列化し、元パス・Windows 長パス表記・シンボリックリンクの実体先をすべて保護対象へ自動登録（実体解決不可やネットワーク共有先は fail-closed 拒否）。Windows バッチ起動は `cmd.exe /D /S /C` の正規クォートとメタ文字遮断へ刷新し、空白含むパスと引用符付き引数を安全に透過させました。`pick_executable` のツール別タイトル・Windows フィルター・4 言語文言も整備済みです。

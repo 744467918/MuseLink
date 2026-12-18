@@ -1104,3 +1104,65 @@ test("remote pending command and task approvals preserve PIN input and focus acr
   assert.equal(recorded[0].args.pin, "123456");
   assert.equal(recorded[0].args.decision, "allow_once");
 });
+
+test("macOS mounted folder picker confirms the selected subfolder before saving", async t => {
+  const path = "/Volumes/NAS/" + "Long folder name/".repeat(8) + "Design";
+  const { page, calls, update } = await setup(t, false, {
+    profile: "production", mounts: [["/Volumes/NAS", "smbfs"]], path,
+  });
+  await page.getByRole("button", { name: "添加网络目录" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText("SMB · /Volumes/NAS").waitFor();
+  await dialog.getByText("选择文件夹").click();
+  assert.equal((await calls()).at(-1).args.networkMount, "/Volumes/NAS");
+  assert.equal(await dialog.getByRole("textbox").inputValue(), path);
+  assert.equal((await calls()).length, 1);
+  await dialog.getByText("添加并保存").click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal((await calls()).at(-1).args.policy.roots.Design, path);
+  await update({ file_access_network_aliases: ["Design"], mounts: [["/Volumes/NA", "smbfs"]] });
+  const offline = page.getByText("未挂载", { exact: true });
+  await offline.waitFor();
+  const badgeStyle = await offline.getAttribute("class");
+  assert.equal(await offline.locator(".bg-status-warning").count(), 1);
+  const finder = page.getByRole("button", { name: "打开访达" });
+  const rowItems = [page.getByTitle(path), offline, finder, page.getByRole("button", { name: "刷新" }),
+    page.getByRole("button", { name: "移除目录 Design" })];
+  const centers = await Promise.all(rowItems.map(async item => {
+    const { y, height } = await item.boundingBox();
+    return y + height / 2;
+  }));
+  assert(Math.max(...centers) - Math.min(...centers) < 2);
+  await finder.hover();
+  await page.getByRole("tooltip").filter({ hasText: "⌘K" }).waitFor();
+  await update({ mounts: [["/Volumes/NAS", "smbfs"]] });
+  await page.getByRole("button", { name: "刷新" }).click();
+  const mounted = page.getByText("已挂载", { exact: true });
+  await mounted.waitFor();
+  assert.equal(await mounted.getAttribute("class"), badgeStyle);
+  assert.equal(await mounted.locator(".bg-status-success").count(), 1);
+});
+
+test("macOS disk mode keeps manual entry and reports validation errors inside the dialog", async t => {
+  const { page, calls, update } = await setup(t, false, { profile: "production",
+    file_access: { mode: "full", roots: {}, search: "all_local", read: "all_local", write: "all_local" } });
+  await page.getByRole("button", { name: "添加网络目录" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText("尚未挂载网络存储").waitFor();
+  await update({ mounts: null });
+  await dialog.getByRole("button", { name: "刷新" }).click();
+  await dialog.getByText(/无法读取挂载列表/).waitFor();
+  await dialog.getByRole("textbox").fill("smb://example.invalid");
+  await dialog.getByText("添加并保存").click();
+  await dialog.getByText("invalid mount").waitFor();
+  assert.equal((await calls()).length, 1);
+  await dialog.getByRole("textbox").fill("/Volumes/Share");
+  await dialog.getByText("添加并保存").click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.deepEqual((await calls()).at(-1).args.policy.network_roots, { Share: "/Volumes/Share" });
+});
+
+test("development keeps the network folder entry hidden", async t => {
+  const { page } = await setup(t);
+  assert.equal(await page.getByRole("button", { name: /添加网络/ }).count(), 0);
+});
