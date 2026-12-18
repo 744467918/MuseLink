@@ -9,6 +9,7 @@
 ### 新增与优化
 - **确认反向交接后可一键复制给 Muse 的提醒**：Muse 只会在对话中被提醒或正在等待时处理交接；现在确认发送后，桌面端任务详情与远程审批台都会提供一段写明 task_id、读取与交回结果方式的提醒，复制后粘贴到 Muse 的对话即可。
   - 桌面端在 `awaiting_muse_ack` 状态的说明下方新增「复制给 Muse 的提醒」按钮（`task-meta.ts` 的 `buildMuseHandoffNotice`）；远程审批台的 `/approval/api/state` 新增 `awaiting_muse_handoffs`（已确认发送、等待 Muse 签收的反向交接），审批台据此显示可复制、可关闭的提醒卡片，在哪一端确认都会出现，Muse 签收后自动消失；MuseDisplay 等配对客户端也可读取。提醒文案随界面语言提供中、英、日、韩四语，不含令牌或域名。
+  - `/approval/api/state` 另新增 `recent_muse_results`：最近 24 小时内 Muse 已交回结果、未归档的反向交接（task_id、标题、`completed` / `failed`、截断至 600 字节的摘要与交回时间），供 MuseDisplay 等配对客户端提示用户结果已返回；完整结果仍通过任务详情读取。
 
 ## [v0.7.1] - 2026-12-18
 
