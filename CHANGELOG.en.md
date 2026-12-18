@@ -6,6 +6,10 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+### Added & Improved
+- **Copy a reminder for Muse after approving a reverse handoff**: Muse only picks up a handoff when reminded in chat or while it is waiting, so after you approve sending, the desktop task details and the remote approval console now offer a reminder with the task_id and how to read and return the result, ready to paste into your chat with Muse.
+  - The desktop app adds a "Copy reminder for Muse" button under the `awaiting_muse_ack` notice (`buildMuseHandoffNotice` in `task-meta.ts`); the remote approval console shows a copyable, dismissible reminder card after a reverse handoff is approved. The reminder follows the UI language (Chinese, English, Japanese, Korean) and contains no token or domain.
+
 ## [v0.7.1] - 2026-12-18
 
 ### Security Fixes
