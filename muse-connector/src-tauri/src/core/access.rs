@@ -622,17 +622,20 @@ fn validate_root_entry(
         return Err(ERR_PROTECTED.to_string());
     }
     if is_network && (allow_offline_network || preserved_network) {
-        // Keep offline/unreachable network roots non-blocking at startup and when
-        // editing unrelated local folders; live requests still validate handles.
-        // On macOS, if the path exists on disk yet is no longer a network mount,
-        // do not accept a local directory impersonating an unmounted NAS share.
-        #[cfg(target_os = "macos")]
-        let offline_allowed = live_network || !path.exists();
-        #[cfg(not(target_os = "macos"))]
-        let offline_allowed = live_network || (known_network && !path.exists());
-        if offline_allowed {
-            return Ok(());
-        }
+        // Keep offline/unreachable or unmounted network roots non-blocking at startup
+        // and when editing unrelated local folders; live access stays fail-closed until
+        // the path resolves to a real network mount again. Never let a known network root
+        // fall through into ordinary local directory validation (which could silently
+        // downgrade a same-name local directory into a local authorized root).
+        return Ok(());
+    }
+    if known_network && !live_network {
+        return Err(crate::profile::msg(
+            "该路径曾登记为网络共享，但当前不是有效的网络挂载卷；如需改作本地目录，请先移除再重新添加",
+            "This path was saved as a network share but is not currently a valid network mount; remove and re-add it explicitly to authorize it as a local folder",
+            "このパスはネットワーク共有として登録されていますが、現在は有効なネットワークマウントではありません。ローカルフォルダーとして許可するには一度削除してから追加し直してください",
+            "이 경로는 네트워크 공유로 저장되었지만 현재 유효한 네트워크 마운트가 아닙니다. 로컬 폴더로 허용하려면 먼저 제거한 뒤 다시 추가하세요",
+        ));
     }
     if !path.is_dir() {
         return Err(if is_network {

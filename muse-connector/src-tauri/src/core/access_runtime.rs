@@ -344,6 +344,7 @@ impl AccessRuntime {
                             }
                             let known_net = compute_folder_network_aliases(
                                 &settings.policy,
+                                None,
                                 &settings.folder_network_aliases,
                             );
                             (
@@ -1481,18 +1482,18 @@ impl AccessRuntime {
     ) -> Result<super::path_guard::Resolved, &'static str> {
         let active = self.active.read().unwrap();
         let policy = active.policy.as_ref().ok_or(ERR_NOT_AUTHORIZED)?;
-        #[cfg(target_os = "macos")]
+        // Fail closed if a registered network root (disk-mode `network_roots` or
+        // folder-mode `folder_network_aliases`) is currently unmounted or impersonated
+        // by an ordinary local directory at the same path.
+        if let Some(root) = policy.network_roots.get(alias).or_else(|| {
+            active
+                .folder_network_aliases
+                .contains(alias)
+                .then(|| policy.roots.get(alias))
+                .flatten()
+        }) && !super::access::is_network_path(root)
         {
-            if let Some(root) = policy.network_roots.get(alias).or_else(|| {
-                active
-                    .folder_network_aliases
-                    .contains(alias)
-                    .then(|| policy.roots.get(alias))
-                    .flatten()
-            }) && !super::access::is_network_path(root)
-            {
-                return Err(ERR_NOT_AUTHORIZED);
-            }
+            return Err(ERR_NOT_AUTHORIZED);
         }
         let roots = self.operation_roots(policy, op);
         match op {
@@ -1597,11 +1598,15 @@ impl AccessRuntime {
             return Err(super::access::ERR_PROTECTED);
         }
 
+        let known_network_aliases = self.active.read().unwrap().folder_network_aliases.clone();
         let mut allowed_bases: Vec<PathBuf> = self
             .agent_roots(Operation::Read)
             .unwrap_or_default()
-            .into_values()
-            .filter(|p| !super::access::is_network_path(p))
+            .into_iter()
+            .filter(|(alias, p)| {
+                !known_network_aliases.contains(alias) && !super::access::is_network_path(p)
+            })
+            .map(|(_, p)| p)
             .collect();
         if let Some(base) = task_artifact_base {
             allowed_bases.push(base);
@@ -2101,8 +2106,11 @@ impl AccessRuntime {
         let mut access = self.active.write().unwrap();
         let preserve_legacy_read_only =
             access.preserve_legacy_read_only || access.policy.is_none() && legacy_read_only;
-        let next_folder_network_aliases =
-            compute_folder_network_aliases(&policy, &access.folder_network_aliases);
+        let next_folder_network_aliases = compute_folder_network_aliases(
+            &policy,
+            access.policy.as_ref(),
+            &access.folder_network_aliases,
+        );
         let bytes = serde_json::to_vec_pretty(&AccessSettings {
             version: VERSION,
             policy: policy.clone(),
@@ -2809,7 +2817,7 @@ impl AccessRuntime {
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
             let lifecycle = self.index_lifecycle.lock().unwrap();
-            let (policy, principal, cancel) = {
+            let (policy, folder_network_aliases, principal, cancel) = {
                 let active = self.active.read().unwrap();
                 let principal = match agent_header.as_deref() {
                     Some(header) => {
@@ -2820,7 +2828,12 @@ impl AccessRuntime {
                     None => None,
                 };
                 let policy = active.policy.clone().ok_or(AgentSearchError::Forbidden)?;
-                (policy, principal, active.cancel.clone())
+                (
+                    policy,
+                    active.folder_network_aliases.clone(),
+                    principal,
+                    active.cancel.clone(),
+                )
             };
             if principal
                 .as_ref()
@@ -2839,6 +2852,16 @@ impl AccessRuntime {
                 if roots.is_empty() {
                     return Err(AgentSearchError::Forbidden);
                 }
+            }
+            // Exclude registered network roots whose mountpoint is currently offline
+            // or impersonated by an ordinary local directory.
+            roots.retain(|alias, path| {
+                let registered_network = policy.network_roots.contains_key(alias)
+                    || folder_network_aliases.contains(alias);
+                !registered_network || super::access::is_network_path(path)
+            });
+            if roots.is_empty() {
+                return Err(AgentSearchError::Forbidden);
             }
             let full_global_scope = roots.len() == global_roots.len();
             let authorized_roots: Vec<_> = roots.values().cloned().collect();
@@ -3538,16 +3561,25 @@ fn inside(path: &Path, root: &Path) -> bool {
 /// 避免与受保护的根级凭证/配置文件混淆。
 fn compute_folder_network_aliases(
     policy: &AccessPolicy,
+    previous_policy: Option<&AccessPolicy>,
     previous: &BTreeSet<String>,
 ) -> BTreeSet<String> {
     let mut next = BTreeSet::new();
     for (alias, path) in &policy.roots {
         if super::access::is_network_path(path) {
             next.insert(alias.clone());
-        } else if previous.contains(alias) && !path.exists() {
-            // Preserve previously identified network-mounted folder aliases across offline restarts
-            // (especially macOS `/Volumes/<Share>` mounts that vanish from `statfs` when unmounted).
-            next.insert(alias.clone());
+        } else if previous.contains(alias) {
+            // Keep the network-origin binding as long as the saved root path is unchanged,
+            // even if the mount vanished or a same-name local directory appeared at that path.
+            // To authorize a path as an ordinary local folder, the user must remove and re-add it.
+            let same_saved_path = previous_policy
+                .and_then(|prev| prev.roots.get(alias))
+                .is_none_or(|old| {
+                    super::access::within(path, old) && super::access::within(old, path)
+                });
+            if same_saved_path {
+                next.insert(alias.clone());
+            }
         }
     }
     next
@@ -5604,6 +5636,112 @@ mod tests {
         runtime
             .validate_with_saved(&loaded, Some(&loaded))
             .expect("saving while known network folder is offline should succeed");
+
+        // Now place an ordinary local directory at the exact same path to simulate an
+        // unmounted NAS mountpoint replaced by a same-name local folder.
+        std::fs::create_dir_all(&offline_nas).unwrap();
+        let decoy_file = offline_nas.join("secret.txt");
+        std::fs::write(&decoy_file, b"local decoy").unwrap();
+
+        // Reloading and saving an unrelated local folder MUST keep the network-origin binding
+        // and refuse to downgrade `nas` into an accessible/executable local folder.
+        let (reloaded, open_error2) = AccessRuntime::open(&profile);
+        assert!(
+            open_error2.is_none(),
+            "unexpected open error on decoy local dir: {open_error2:?}"
+        );
+        let mut policy_with_extra = reloaded.policy().expect("policy should reload");
+        assert!(policy_with_extra.roots.contains_key("nas"));
+        assert!(reloaded.is_network_root_alias("nas"));
+        assert!(reloaded.network_root_aliases().contains(&"nas".to_owned()));
+
+        let extra_local = base.join("extra-local");
+        std::fs::create_dir_all(&extra_local).unwrap();
+        policy_with_extra
+            .roots
+            .insert("extra".into(), extra_local.clone());
+        policy_with_extra.folder_grants.as_mut().unwrap().insert(
+            "extra".into(),
+            crate::core::access::FolderGrant {
+                search: true,
+                read: true,
+                write: true,
+            },
+        );
+        // Make nas read+write in grants to prove exec is STILL blocked by network-origin binding.
+        policy_with_extra.folder_grants.as_mut().unwrap().insert(
+            "nas".into(),
+            crate::core::access::FolderGrant {
+                search: true,
+                read: true,
+                write: true,
+            },
+        );
+        reloaded
+            .validate_with_saved(&policy_with_extra, Some(&loaded))
+            .expect(
+                "saving unrelated folder while known network path is shadowed must preserve it",
+            );
+        reloaded.save(policy_with_extra, false).unwrap();
+
+        // Reopen one more time after save to confirm disk persistence of `folder_network_aliases`.
+        let (final_rt, open_error3) = AccessRuntime::open(&profile);
+        assert!(
+            open_error3.is_none(),
+            "unexpected open error: {open_error3:?}"
+        );
+        assert!(final_rt.is_network_root_alias("nas"));
+        assert!(final_rt.network_root_aliases().contains(&"nas".to_owned()));
+
+        let issued = final_rt
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "nas-only".into(),
+                    scopes: super::agent_tokens::AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: true,
+                        exec: true,
+                        agent_tasks: false,
+                    },
+                    roots: Some(BTreeSet::from(["nas".into()])),
+                    agent_task_inbox_mode: Default::default(),
+                },
+                true,
+                |_| {},
+            )
+            .unwrap();
+        let auth_header = format!("Bearer {}", issued.secret);
+        let nas_principal = final_rt
+            .authenticate_agent_readonly(Some(&auth_header))
+            .expect("token should authenticate");
+        assert!(
+            !final_rt.principal_can_exec(&nas_principal),
+            "impersonating local directory at a known network path must NEVER grant exec"
+        );
+        assert_eq!(
+            final_rt
+                .resolve_agent_file(Operation::Read, "nas", "secret.txt")
+                .err(),
+            Some(ERR_NOT_AUTHORIZED)
+        );
+        assert_eq!(
+            final_rt
+                .resolve_agent_file(Operation::Write, "nas", "secret.txt")
+                .err(),
+            Some(ERR_NOT_AUTHORIZED)
+        );
+        let isolated_temp = base.join("isolated-temp");
+        std::fs::create_dir_all(&isolated_temp).unwrap();
+        assert_eq!(
+            final_rt
+                .resolve_local_handoff_source_with_temp_dir(
+                    &decoy_file.to_string_lossy(),
+                    &isolated_temp
+                )
+                .err(),
+            Some(ERR_NOT_AUTHORIZED)
+        );
 
         let _ = std::fs::remove_dir_all(base);
     }
