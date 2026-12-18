@@ -988,6 +988,10 @@ impl AgentTaskRuntime {
                 if since_event > 0 {
                     view.messages.retain(|m| m.seq > since_event);
                 }
+                // respond_hint 是写给 Muse 的操作提示，不返回给本机 Agent（MCP）。
+                if token_id.is_none() {
+                    view.respond_hint = None;
+                }
                 return Ok(view);
             }
             let now = Instant::now();
@@ -996,6 +1000,10 @@ impl AgentTaskRuntime {
                     status_view_of(record, &st.tasks, chrono::Utc::now().timestamp_millis());
                 if since_event > 0 {
                     view.messages.retain(|m| m.seq > since_event);
+                }
+                // respond_hint 是写给 Muse 的操作提示，不返回给本机 Agent（MCP）。
+                if token_id.is_none() {
+                    view.respond_hint = None;
                 }
                 return Ok(view);
             }

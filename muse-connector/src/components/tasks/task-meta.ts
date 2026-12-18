@@ -208,6 +208,8 @@ export function formatEventKind(t: Translate, kind: string): string {
       return t("发送往来消息");
     case "muse_acked":
       return t("Muse 已签收");
+    case "muse_result_submitted":
+      return t("Muse 交回处理结果");
     case "waiting_dependencies":
       return t("等待前置任务完成");
     case "dependencies_satisfied":
@@ -245,6 +247,10 @@ export function formatEventDetail(
 ): string {
   const trimmed = detail.trim();
   switch (trimmed) {
+    case "completed":
+      return t("已完成");
+    case "failed":
+      return t("未能完成");
     case "workspace_mode=ManagedWorktree":
       return t("独立副本");
     case "workspace_mode=InPlace":

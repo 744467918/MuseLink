@@ -2559,7 +2559,7 @@ async fn agent_task_muse_result(
         outcome: super::agent_tasks::model::MuseResultOutcome,
     }
     let (parts, body) = request.into_parts();
-    let body = match post_gate_limited(&state, &parts, body, 24 * 1024).await {
+    let body = match post_gate_limited(&state, &parts, body, 64 * 1024).await {
         Ok(body) => body,
         Err(resp) => return resp,
     };
@@ -7284,6 +7284,16 @@ mod tests {
         e.http(a, &path, Some(json!({"summary":"   "})), 400).await;
         e.http(a, &path, Some(json!({"summary":"x","extra":1})), 400)
             .await;
+        // 结果到达前的即时轮询不向本机 Agent 返回写给 Muse 的 respond_hint。
+        let early = e
+            .rpc(
+                "muselink_poll_reply",
+                json!({"task_id":id,"since_event":acked["event_seq"],"wait_ms":0}),
+                true,
+            )
+            .await;
+        assert_eq!(early["status"], "muse_acked");
+        assert!(early.get("respond_hint").is_none());
         let start = std::time::Instant::now();
         let (poll, submitted) = tokio::join!(
             e.rpc(
@@ -7308,6 +7318,7 @@ mod tests {
         assert_eq!(submitted["muse_result"]["outcome"], "completed");
         assert_eq!(submitted["muse_result"]["summary"], "Done: see notes.md");
         assert_eq!(poll["muse_result"], submitted["muse_result"]);
+        assert!(poll.get("respond_hint").is_none());
         // 同一结果重试幂等；不同内容拒绝覆盖。
         assert_eq!(
             e.http(a, &path, Some(json!({"summary":"Done: see notes.md"})), 200)
