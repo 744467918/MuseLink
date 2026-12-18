@@ -733,7 +733,7 @@ fn tool_definitions() -> Value {
             "inputSchema":{"type":"object","properties":{}}
         },
         {
-            "name":"muselink_handoff_to_muse","description":"Send a summary and up to eight artifacts (inline text <= 64 KiB or local source_path <= 10 MiB copied into handoff dir for images/PDFs/files) to a Muse for acknowledgement. Specify target_token_id unless exactly one recipient is eligible.",
+            "name":"muselink_handoff_to_muse","description":"Send a summary and up to eight artifacts (inline text <= 64 KiB or local source_path <= 10 MiB copied into handoff dir for images/PDFs/files) to a Muse for acknowledgement. Specify target_token_id unless exactly one recipient is eligible. After the user approves it, the Muse reads the summary, acknowledges (muse_ack_note), and can return a result (muse_result); wait for both with muselink_poll_reply or read them with muselink_get_task.",
             "inputSchema":{"type":"object","required":["worker_kind","worker_id","title","summary"],"properties":{
                 "worker_kind":{"type":"string"},"worker_id":{"type":"string"},"worker_name":{"type":"string"},
                 "target_token_id":{"type":"string"},"title":{"type":"string","maxLength":120},"summary":{"type":"string","description":"Up to 16 KiB"},
@@ -810,7 +810,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "muselink_poll_reply",
-            "description": "Long-poll a task until plan review decision, clarification answer, acceptance, or revision feedback arrives.",
+            "description": "Long-poll a task until plan review decision, clarification answer, acceptance, or revision feedback arrives. For a reverse handoff you sent with muselink_handoff_to_muse, it also waits after the Muse acknowledges (status muse_acked) until the Muse returns its result in muse_result (outcome completed or failed, plus summary); pass the last event_seq as since_event.",
             "inputSchema": {
                 "type": "object",
                 "required": ["task_id"],

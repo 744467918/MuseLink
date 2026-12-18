@@ -11,8 +11,8 @@ mod handoff;
 #[path = "inspection.rs"]
 mod inspection;
 use super::model::{
-    DEFAULT_MAX_INBOX_HANDOFFS, MessageSenderRole, PreviousAttempt, TaskDirection, TaskEndpoint,
-    TaskMessage, TaskMessageKind, UpstreamTaskContext,
+    DEFAULT_MAX_INBOX_HANDOFFS, MessageSenderRole, MuseResult, MuseResultOutcome, PreviousAttempt,
+    TaskDirection, TaskEndpoint, TaskMessage, TaskMessageKind, UpstreamTaskContext,
 };
 pub use inspection::TaskQuery;
 use std::time::{Duration, Instant};
@@ -861,6 +861,7 @@ impl AgentTaskRuntime {
             last_change_seq: 0,
             muse_ack_note: None,
             muse_acked_at: None,
+            muse_result: None,
             inherited_from_task_id: None,
             task_id: task_id.clone(),
             space_id,
@@ -973,7 +974,15 @@ impl AgentTaskRuntime {
             if token_id.is_none() && !st.mcp_visible(record) {
                 return Err(TaskError::NotFound);
             }
-            if record.event_seq > since_event || record.status.is_terminal() || capped == 0 {
+            // 本机 Agent（MCP）可对已签收、但 Muse 尚未交回结果的逆向交接继续长轮询。
+            let awaiting_muse_result = token_id.is_none()
+                && record.direction == TaskDirection::AgentToMuse
+                && record.status == AgentTaskStatus::MuseAcked
+                && record.muse_result.is_none();
+            if record.event_seq > since_event
+                || (record.status.is_terminal() && !awaiting_muse_result)
+                || capped == 0
+            {
                 let mut view =
                     status_view_of(record, &st.tasks, chrono::Utc::now().timestamp_millis());
                 if since_event > 0 {
@@ -2972,6 +2981,7 @@ impl AgentTaskRuntime {
             last_change_seq: record.last_change_seq,
             muse_ack_note: record.muse_ack_note.clone(),
             muse_acked_at: record.muse_acked_at.clone(),
+            muse_result: record.muse_result.clone(),
             inherited_from_task_id: record.inherited_from_task_id.clone(),
             space_id: record.space_id.clone(),
             token_id: record.token_id.clone(),
@@ -3131,6 +3141,7 @@ fn status_view_of(
         last_change_seq: record.last_change_seq,
         muse_ack_note: record.muse_ack_note.clone(),
         muse_acked_at: record.muse_acked_at.clone(),
+        muse_result: record.muse_result.clone(),
         inherited_from_task_id: record.inherited_from_task_id.clone(),
         depends_on,
         space_id: record.space_id.clone(),

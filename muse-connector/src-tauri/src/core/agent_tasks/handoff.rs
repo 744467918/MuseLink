@@ -348,6 +348,7 @@ impl AgentTaskRuntime {
             last_change_seq: 0,
             muse_ack_note: None,
             muse_acked_at: None,
+            muse_result: None,
             inherited_from_task_id: None,
             spec_hash: spec.compute_hash(),
             spec,

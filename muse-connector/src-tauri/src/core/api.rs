@@ -877,6 +877,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/agent-tasks/spaces", get(agent_task_spaces))
         .route("/agent-tasks/feed", get(agent_task_feed))
         .route("/agent-tasks/{task_id}/ack", post(agent_task_ack))
+        .route(
+            "/agent-tasks/{task_id}/muse-result",
+            post(agent_task_muse_result),
+        )
         .route("/agent-tasks/{task_id}", get(agent_task_status))
         .route("/agent-tasks/{task_id}/result", get(agent_task_result))
         .route(
@@ -2534,6 +2538,43 @@ async fn agent_task_ack(
             return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
         };
         match tasks.ack_task(&principal.token_id, &task_id, req.note.as_deref()) {
+            Ok(view) => exec_no_store_response(200, &view),
+            Err(e) => task_error_response(&state, &parts, Some(&task_id), e),
+        }
+    })
+    .await
+}
+
+/// 逆向交接：Muse 把处理结果交回本机 Agent（未签收时一并签收）。
+async fn agent_task_muse_result(
+    State(state): State<ApiState>,
+    AxumPath(task_id): AxumPath<String>,
+    request: Request,
+) -> Response {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct MuseResultRequest {
+        summary: String,
+        #[serde(default)]
+        outcome: super::agent_tasks::model::MuseResultOutcome,
+    }
+    let (parts, body) = request.into_parts();
+    let body = match post_gate_limited(&state, &parts, body, 24 * 1024).await {
+        Ok(body) => body,
+        Err(resp) => return resp,
+    };
+    let Ok(req) = serde_json::from_value::<MuseResultRequest>(body) else {
+        return post_failure(&state, &parts, 400, "invalid Muse result", true).await;
+    };
+    blocking_response(state.inner.control_jobs.clone(), move || {
+        let _guard = state.access_guard();
+        let Some(principal) = state.agent_principal(auth_header(&parts)) else {
+            return unauthorized_response(&state, &parts);
+        };
+        let Some(tasks) = state.agent_tasks().filter(|t| t.available_for(&principal)) else {
+            return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
+        };
+        match tasks.submit_muse_result(&principal.token_id, &task_id, req.outcome, &req.summary) {
             Ok(view) => exec_no_store_response(200, &view),
             Err(e) => task_error_response(&state, &parts, Some(&task_id), e),
         }
@@ -6691,7 +6732,10 @@ mod tests {
         assert_eq!(feed["items"].as_array().unwrap().len(), 1);
         assert_eq!(feed["items"][0]["task_id"], id);
         assert_eq!(feed["items"][0]["direction"], "agent_to_muse");
-        assert_eq!(feed["items"][0]["available_actions"], json!(["ack"]));
+        assert_eq!(
+            feed["items"][0]["available_actions"],
+            json!(["ack", "submit_result"])
+        );
         assert_eq!(feed["items"][0]["handoff_files"], json!(["docs/report.md"]));
         assert_eq!(feed["items"][0]["result_summary"], "Summary");
         assert!(feed["items"][0].get("summary").is_none());
@@ -7200,6 +7244,110 @@ mod tests {
         assert_eq!(acked["status"], "muse_acked");
         assert_eq!(acked["summary"], long.as_str());
         assert_eq!(acked["handoff_files"][0]["rel_path"], "notes/a.md");
+    }
+
+    #[tokio::test]
+    async fn muse_returns_reverse_handoff_result_to_waiting_agent() {
+        let e = CollaborationEnv::new();
+        let a = &e.a.secret;
+        let b = &e.b.secret;
+        let handoff = e.handoff("result").await;
+        let id = handoff["task_id"].as_str().unwrap();
+        let path = format!("/{id}/muse-result");
+        // 签收后：状态终止但仍提示可交回结果，本机 Agent 的长轮询等待结果到达。
+        let acked = e
+            .http(a, &format!("/{id}/ack"), Some(json!({"note":"on it"})), 200)
+            .await;
+        assert_eq!(acked["status"], "muse_acked");
+        assert!(acked.get("muse_result").is_none());
+        let listed = e.http(a, "?direction=agent_to_muse", None, 200).await;
+        assert_eq!(
+            listed["tasks"][0]["available_actions"],
+            json!(["submit_result"])
+        );
+        e.http(b, &path, Some(json!({"summary":"x"})), 404).await;
+        e.http(a, &path, Some(json!({"summary":"   "})), 400).await;
+        e.http(a, &path, Some(json!({"summary":"x","extra":1})), 400)
+            .await;
+        let start = std::time::Instant::now();
+        let (poll, submitted) = tokio::join!(
+            e.rpc(
+                "muselink_poll_reply",
+                json!({"task_id":id,"since_event":acked["event_seq"],"wait_ms":5000}),
+                true
+            ),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                e.http(
+                    a,
+                    &path,
+                    Some(json!({"summary":"  Done: see notes.md  ","outcome":"completed"})),
+                    200,
+                )
+                .await
+            }
+        );
+        assert!(start.elapsed().as_millis() >= 100 && start.elapsed().as_secs() < 4);
+        assert_eq!(submitted["status"], "muse_acked");
+        assert_eq!(submitted["muse_ack_note"], "on it");
+        assert_eq!(submitted["muse_result"]["outcome"], "completed");
+        assert_eq!(submitted["muse_result"]["summary"], "Done: see notes.md");
+        assert_eq!(poll["muse_result"], submitted["muse_result"]);
+        // 同一结果重试幂等；不同内容拒绝覆盖。
+        assert_eq!(
+            e.http(a, &path, Some(json!({"summary":"Done: see notes.md"})), 200)
+                .await,
+            submitted
+        );
+        e.http(a, &path, Some(json!({"summary":"changed"})), 409)
+            .await;
+        let detail = e
+            .rpc("muselink_get_task", json!({"task_id":id}), true)
+            .await;
+        assert_eq!(detail["muse_result"]["summary"], "Done: see notes.md");
+        assert!(
+            detail["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|ev| ev["kind"] == "muse_result_submitted")
+        );
+        // 结果到达后长轮询立即返回。
+        let quick = std::time::Instant::now();
+        e.rpc(
+            "muselink_poll_reply",
+            json!({"task_id":id,"since_event":submitted["event_seq"],"wait_ms":5000}),
+            true,
+        )
+        .await;
+        assert!(quick.elapsed().as_secs() < 2);
+        let listed = e.http(a, "?direction=agent_to_muse", None, 200).await;
+        assert_eq!(listed["tasks"][0]["available_actions"], json!([]));
+
+        // 未签收时直接交回结果：一并签收。
+        let direct = e.handoff("direct").await;
+        let direct_id = direct["task_id"].as_str().unwrap();
+        let failed = e
+            .http(
+                a,
+                &format!("/{direct_id}/muse-result"),
+                Some(json!({"summary":"Cannot reach the site","outcome":"failed"})),
+                200,
+            )
+            .await;
+        assert_eq!(failed["status"], "muse_acked");
+        assert!(failed["muse_acked_at"].is_string());
+        assert_eq!(failed["muse_result"]["outcome"], "failed");
+
+        // Muse→Agent 任务不接受 Muse 结果。
+        let forward = e.submit("forward", json!([])).await;
+        e.http(
+            a,
+            &format!("/{}/muse-result", forward["task_id"].as_str().unwrap()),
+            Some(json!({"summary":"x"})),
+            409,
+        )
+        .await;
     }
 
     #[tokio::test]

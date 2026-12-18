@@ -109,7 +109,7 @@ impl AgentTaskStatus {
             Self::AwaitingPlanReview => vec!["approve_plan", "reject_plan", "comment", "cancel"],
             Self::NeedsInput => vec!["answer", "comment", "cancel"],
             Self::AwaitingReview => vec!["accept", "request_revision", "comment"],
-            Self::AwaitingMuseAck => vec!["ack"],
+            Self::AwaitingMuseAck => vec!["ack", "submit_result"],
             _ if self.is_active() => vec!["comment", "cancel"],
             _ => vec![],
         }
@@ -632,6 +632,23 @@ pub enum MessageSenderRole {
     System,
 }
 
+/// 逆向交接中 Muse 返回给本机 Agent 的处理结果。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MuseResultOutcome {
+    #[default]
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MuseResult {
+    pub outcome: MuseResultOutcome,
+    pub summary: String,
+    pub submitted_by: String,
+    pub submitted_at: String,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskMessageKind {
@@ -754,6 +771,9 @@ pub struct TaskRecord {
     pub muse_ack_note: Option<String>,
     #[serde(default)]
     pub muse_acked_at: Option<String>,
+    /// 逆向交接：Muse 签收后提交的处理结果（旧记录无此字段）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muse_result: Option<MuseResult>,
     #[serde(default)]
     pub inherited_from_task_id: Option<String>,
     pub task_id: String,
@@ -858,6 +878,8 @@ pub struct AgentTaskStatusView {
     pub last_change_seq: u64,
     pub muse_ack_note: Option<String>,
     pub muse_acked_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub muse_result: Option<MuseResult>,
     pub inherited_from_task_id: Option<String>,
     #[serde(default)]
     pub depends_on: Vec<String>,
@@ -906,6 +928,8 @@ pub struct TaskDetailView {
     pub last_change_seq: u64,
     pub muse_ack_note: Option<String>,
     pub muse_acked_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub muse_result: Option<MuseResult>,
     pub inherited_from_task_id: Option<String>,
     pub task_id: String,
     pub space_id: String,

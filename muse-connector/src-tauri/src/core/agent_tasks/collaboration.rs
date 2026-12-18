@@ -469,6 +469,11 @@ impl AgentTaskRuntime {
                 "task is not awaiting Muse acknowledgement".into(),
             ));
         }
+        self.mark_muse_acked(t, note);
+        self.finish_view(st, id)
+    }
+
+    fn mark_muse_acked(&self, t: &mut TaskRecord, note: Option<&str>) {
         t.status = MuseAcked;
         if let Some(result) = t.latest_result.as_mut() {
             result.status = MuseAcked;
@@ -484,6 +489,67 @@ impl AgentTaskRuntime {
             &format!("muse:{}", t.token_label),
             Some(MuseAcked),
             t.muse_ack_note.clone(),
+        );
+    }
+
+    /// 逆向交接：Muse 把处理结果交回本机 Agent。尚未签收时一并签收；
+    /// 结果只能提交一次，内容相同的重试按幂等返回。
+    pub fn submit_muse_result(
+        &self,
+        token: &str,
+        id: &str,
+        outcome: MuseResultOutcome,
+        summary: &str,
+    ) -> Result<AgentTaskStatusView, TaskError> {
+        let clean = sanitize_multiline(summary, MAX_SUMMARY_BYTES);
+        if clean.is_empty() || summary.len() > MAX_SUMMARY_BYTES {
+            return Err(TaskError::Invalid("summary (1..16 KiB) required".into()));
+        }
+        let mut st = self.current_state();
+        let t = st
+            .tasks
+            .get_mut(id)
+            .filter(|t| t.visible_for(token))
+            .ok_or(TaskError::NotFound)?;
+        if t.direction != TaskDirection::AgentToMuse
+            || !matches!(t.status, AwaitingMuseAck | MuseAcked)
+        {
+            return Err(TaskError::Conflict(
+                "task is not a reverse handoff awaiting a Muse result".into(),
+            ));
+        }
+        if let Some(existing) = &t.muse_result {
+            if existing.outcome == outcome && existing.summary == clean {
+                return Ok(status_view_of(
+                    &st.tasks[id],
+                    &st.tasks,
+                    chrono::Utc::now().timestamp_millis(),
+                ));
+            }
+            return Err(TaskError::Conflict(
+                "Muse result was already submitted".into(),
+            ));
+        }
+        if t.status == AwaitingMuseAck {
+            self.mark_muse_acked(t, None);
+        }
+        t.updated_at = now_iso();
+        t.muse_result = Some(MuseResult {
+            outcome,
+            summary: clean,
+            submitted_by: t.token_label.clone(),
+            submitted_at: t.updated_at.clone(),
+        });
+        let detail = match outcome {
+            MuseResultOutcome::Completed => "completed",
+            MuseResultOutcome::Failed => "failed",
+        };
+        self.push_event(
+            t,
+            "muse_result_submitted",
+            &format!("muse:{}", t.token_label),
+            Some(MuseAcked),
+            Some(detail.into()),
         );
         self.finish_view(st, id)
     }

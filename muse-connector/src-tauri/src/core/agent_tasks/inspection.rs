@@ -64,6 +64,12 @@ impl TaskRecord {
         {
             available_actions.push("requeue");
         }
+        if self.direction == TaskDirection::AgentToMuse
+            && self.status == AgentTaskStatus::MuseAcked
+            && self.muse_result.is_none()
+        {
+            available_actions.push("submit_result");
+        }
         let handoff = self
             .latest_result
             .as_ref()
