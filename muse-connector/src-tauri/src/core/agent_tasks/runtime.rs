@@ -11,8 +11,9 @@ mod handoff;
 #[path = "inspection.rs"]
 mod inspection;
 use super::model::{
-    DEFAULT_MAX_INBOX_HANDOFFS, MessageSenderRole, MuseResult, MuseResultOutcome, PreviousAttempt,
-    TaskDirection, TaskEndpoint, TaskMessage, TaskMessageKind, UpstreamTaskContext,
+    DEFAULT_MAX_INBOX_HANDOFFS, MessageSenderRole, MuseHandoffNoticeView, MuseResult,
+    MuseResultOutcome, PreviousAttempt, TaskDirection, TaskEndpoint, TaskMessage, TaskMessageKind,
+    UpstreamTaskContext,
 };
 pub use inspection::TaskQuery;
 use std::time::{Duration, Instant};
@@ -700,6 +701,30 @@ impl AgentTaskRuntime {
             .values()
             .filter(|t| t.status == AgentTaskStatus::AwaitingApproval)
             .map(|t| approval_view_of(t, now_ms))
+            .collect();
+        list.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        list
+    }
+
+    /// 已确认发送、仍在等待 Muse 签收的反向交接，按创建时间排序。
+    pub fn awaiting_muse_handoffs(&self) -> Vec<MuseHandoffNoticeView> {
+        let st = self.current_state();
+        let mut list: Vec<MuseHandoffNoticeView> = st
+            .tasks
+            .values()
+            .filter(|t| {
+                !t.archived
+                    && t.direction == TaskDirection::AgentToMuse
+                    && t.status == AgentTaskStatus::AwaitingMuseAck
+            })
+            .map(|t| MuseHandoffNoticeView {
+                task_id: t.task_id.clone(),
+                title: t.spec.title.clone(),
+                token_id: t.token_id.clone(),
+                token_label: t.token_label.clone(),
+                to: t.effective_to(),
+                created_at: t.created_at.clone(),
+            })
             .collect();
         list.sort_by(|a, b| a.created_at.cmp(&b.created_at));
         list

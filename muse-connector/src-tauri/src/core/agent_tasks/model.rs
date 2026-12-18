@@ -887,6 +887,17 @@ pub struct TaskApprovalView {
     pub expires_in_sec: u64,
 }
 
+/// 已确认发送、等待 Muse 签收的反向交接（供远程审批台与 MuseDisplay 提示用户提醒 Muse）。
+#[derive(Debug, Clone, Serialize)]
+pub struct MuseHandoffNoticeView {
+    pub task_id: String,
+    pub title: String,
+    pub token_id: String,
+    pub token_label: String,
+    pub to: TaskEndpoint,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentTaskStatusView {
     #[serde(default, skip_serializing_if = "Option::is_none")]

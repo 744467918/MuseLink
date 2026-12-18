@@ -7283,6 +7283,12 @@ mod tests {
         let handoff = e.handoff("result").await;
         let id = handoff["task_id"].as_str().unwrap();
         let path = format!("/{id}/muse-result");
+        // 远程审批台据此提示用户提醒 Muse：签收前列出，签收后消失。
+        let tasks = e.env.state.agent_tasks().unwrap();
+        let notices = tasks.awaiting_muse_handoffs();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].task_id, id);
+        assert_eq!(notices[0].title, "Private handoff");
         let pending = e.http(a, "?direction=agent_to_muse", None, 200).await;
         let hint = pending["tasks"][0]["respond_hint"].as_str().unwrap();
         assert!(hint.contains(&format!("POST /agent/v1/agent-tasks/{id}/muse-result")));
@@ -7293,6 +7299,7 @@ mod tests {
             .await;
         assert_eq!(acked["status"], "muse_acked");
         assert!(acked.get("muse_result").is_none());
+        assert!(tasks.awaiting_muse_handoffs().is_empty());
         let listed = e.http(a, "?direction=agent_to_muse", None, 200).await;
         assert_eq!(
             listed["tasks"][0]["available_actions"],
