@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 신규 기능
+- **Muse가 역방향 인계 결과를 로컬 Agent에 돌려줄 수 있도록 개선**: 로컬 Agent가 보낸 역방향 인계를 마치면(또는 완료하지 못하면) Muse가 같은 작업에 결과 요약을 돌려줄 수 있습니다. 로컬 Agent는 결과를 기다릴 수 있고, 데스크톱 작업 상세에도 표시됩니다.
+  - `POST /agent/v1/agent-tasks/{task_id}/muse-result`를 추가했습니다(`{"summary","outcome":"completed"|"failed"}`, 요약 최대 16 KiB, 한 번만 제출 가능, 같은 내용 재전송은 멱등, 수령 전이면 수령 확인도 함께 처리). 결과는 `muse_result`로 상태, 상세, MCP `muselink_get_task` / `muselink_poll_reply`에 나타나며, `muselink_poll_reply`는 수령 확인 후에도 결과가 올 때까지 기다립니다. 작업 상태(`muse_acked`), 의존성 판정, 토큰 공개 범위는 바뀌지 않았고, 4개 언어 Muse 연결 안내와 MCP 도구 설명도 갱신했습니다.
+
 ### 개선 및 수정
 - **Muse가 작업 목록에서 역방향 인계 본문을 바로 읽을 수 있도록 개선** ([#62](https://github.com/Aenvo/MuseLink/pull/62), [@sukesan666](https://github.com/sukesan666) 기여): 사용자 승인을 거쳐 로컬 Agent가 Muse에 보낸 역방향 인계의 본문과 첨부 파일 목록이 이제 작업 목록, 단일 작업 상태, 수령 확인(ack) 응답에 포함되어, Muse가 본문을 승인 콘솔에서만 볼 수 있다고 오해하지 않습니다. 4개 언어 Muse 연결 안내에도 「본문과 첨부를 읽고, 수령을 확인한 뒤 작업」하는 흐름을 명시했습니다.
   - `agent_to_muse` 방향 작업에만 적용: `GET /agent/v1/agent-tasks` 각 항목에 `summary`(4 KiB 초과 시 잘라 내고 `summary_truncated` 표시)와 `handoff_files`(상대 경로)를 추가하고, `GET /agent/v1/agent-tasks/{task_id}`와 `POST .../ack`에는 전체 `summary`, `summary_truncated`, `handoff_files`(크기와 SHA-256 포함)를 추가했습니다. Muse → Agent 방향의 결과 본문은 기존대로 피드의 `result_summary`(검토 대기 시)와 `/result`로만 제공되며, 공개 범위와 토큰 판정은 바뀌지 않았습니다.
