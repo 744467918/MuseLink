@@ -573,6 +573,8 @@ pub struct ManagedWorktreeState {
     pub effective_cwd: PathBuf,
     pub branch: String,
     pub base_commit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<String>,
     #[serde(default)]
     pub merged: bool,
     #[serde(default)]

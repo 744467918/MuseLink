@@ -162,6 +162,7 @@ pub fn create_managed_worktree_from_ref(
     )
     .ok_or_else(|| "git repository has no HEAD commit yet".to_owned())?;
     let repo_root = PathBuf::from(&repo_root_str);
+    let target_branch = git_stdout_trimmed(&repo_root, &["symbolic-ref", "--short", "-q", "HEAD"]);
 
     // Determine subfolder relative to repository root (if source_cwd is nested inside repo).
     let rel_sub = match (
@@ -209,6 +210,7 @@ pub fn create_managed_worktree_from_ref(
         effective_cwd,
         branch: branch_name.to_owned(),
         base_commit,
+        target_branch,
         merged: false,
         cleaned: false,
     })
@@ -513,9 +515,42 @@ pub fn export_unmerged_patch(wt: &ManagedWorktreeState) -> Option<String> {
     }
 }
 
-/// 检查受管 Worktree 的提交是否已通过外部手动合并（例如手动解冲突后提交）并入主仓库当前 HEAD。
-/// - 主仓库正处于未完成合并（存在 `MERGE_HEAD`）或副本内仍有未提交改动时返回 `false`；
-/// - 要求分支顶端提交（或已删除分支时传入的 `fallback_head_commit`）确实异于 `base_commit` 且是主仓库 `HEAD` 的祖先。
+fn repo_has_in_progress_git_op(repo_root: &Path) -> bool {
+    for sentinel in [
+        "MERGE_HEAD",
+        "REBASE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+    ] {
+        if let Ok(out) = git_cmd(repo_root, &["rev-parse", "-q", "--verify", sentinel])
+            && out.status.success()
+        {
+            return true;
+        }
+    }
+    for dir_name in ["rebase-merge", "rebase-apply"] {
+        if let Some(rel_or_abs) =
+            git_stdout_trimmed(repo_root, &["rev-parse", "--git-path", dir_name])
+        {
+            let p = PathBuf::from(&rel_or_abs);
+            let full = if p.is_absolute() {
+                p
+            } else {
+                repo_root.join(p)
+            };
+            if full.exists() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 检查受管 Worktree 的提交是否已通过外部手动合并（例如手动解冲突后提交）并入主仓库目标分支。
+/// - 主仓库正处于合并/变基/拣选/回退中间态，或副本内仍有未提交改动时返回 `false`；
+/// - 优先以创建 worktree 时记录的 `target_branch`（`refs/heads/<target_branch>`）校验可达性，
+///   历史未记录该字段的任务则要求主仓库当前位于非 detached HEAD 且非 worktree 自身分支的符号分支上；
+/// - 要求分支顶端提交（或已删除分支时传入的 `fallback_head_commit`）确实异于 `base_commit` 且是目标分支的祖先。
 pub fn is_worktree_branch_merged(
     wt: &ManagedWorktreeState,
     fallback_head_commit: Option<&str>,
@@ -526,14 +561,39 @@ pub fn is_worktree_branch_merged(
     if wt.cleaned || !wt.repo_root.is_dir() {
         return false;
     }
-    // Main repository is still mid-merge (unresolved conflicts not yet committed).
-    if let Ok(out) = git_cmd(
-        &wt.repo_root,
-        &["rev-parse", "-q", "--verify", "MERGE_HEAD"],
-    ) && out.status.success()
-    {
+    // Main repository is mid-merge, mid-rebase, mid-cherry-pick, or mid-revert.
+    if repo_has_in_progress_git_op(&wt.repo_root) {
         return false;
     }
+    let worktree_branch_ref = format!("refs/heads/{}", wt.branch);
+    // Resolve the target branch ref to verify ancestry against.
+    // Never accept a detached HEAD (which could point directly at the task commit without merging).
+    let target_ref = if let Some(target_branch) = wt
+        .target_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let candidate = format!("refs/heads/{target_branch}");
+        if candidate == worktree_branch_ref {
+            return false;
+        }
+        let exists = git_cmd(&wt.repo_root, &["rev-parse", "-q", "--verify", &candidate])
+            .is_ok_and(|out| out.status.success());
+        if !exists {
+            return false;
+        }
+        candidate
+    } else {
+        let Some(sym_ref) = git_stdout_trimmed(&wt.repo_root, &["symbolic-ref", "-q", "HEAD"])
+        else {
+            return false;
+        };
+        if sym_ref == worktree_branch_ref {
+            return false;
+        }
+        sym_ref
+    };
     // Worktree still has uncommitted changes not yet merged back.
     if wt.worktree_dir.exists()
         && let Ok(out) = git_cmd(&wt.worktree_dir, &["status", "--porcelain=v1"])
@@ -541,8 +601,10 @@ pub fn is_worktree_branch_merged(
     {
         return false;
     }
-    let branch_ref = format!("refs/heads/{}", wt.branch);
-    let target_oid = match git_cmd(&wt.repo_root, &["rev-parse", "-q", "--verify", &branch_ref]) {
+    let target_oid = match git_cmd(
+        &wt.repo_root,
+        &["rev-parse", "-q", "--verify", &worktree_branch_ref],
+    ) {
         Ok(out) if out.status.success() => {
             let oid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
             if oid.is_empty() { None } else { Some(oid) }
@@ -567,7 +629,7 @@ pub fn is_worktree_branch_merged(
     }
     git_cmd(
         &wt.repo_root,
-        &["merge-base", "--is-ancestor", &oid, "HEAD"],
+        &["merge-base", "--is-ancestor", &oid, &target_ref],
     )
     .is_ok_and(|out| out.status.success())
 }

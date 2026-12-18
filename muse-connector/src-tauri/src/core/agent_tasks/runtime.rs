@@ -645,6 +645,13 @@ impl AgentTaskRuntime {
         st.tasks.get(task_id).is_none_or(|t| t.status.is_terminal())
     }
 
+    pub fn is_task_still_queued(&self, task_id: &str) -> bool {
+        let st = self.state.lock().unwrap();
+        st.tasks
+            .get(task_id)
+            .is_some_and(|t| !t.archived && t.status == AgentTaskStatus::Queued)
+    }
+
     pub fn attention_counts(&self) -> (usize, usize) {
         let st = self.current_state();
         if !st.enabled {
@@ -680,6 +687,7 @@ impl AgentTaskRuntime {
     }
 
     pub fn list_space_tasks(&self, space_id: Option<&str>) -> Vec<TaskDetailView> {
+        self.sync_completed_unmerged_worktrees(space_id);
         let st = self.current_state();
         let records: Vec<_> = st
             .tasks
@@ -691,6 +699,27 @@ impl AgentTaskRuntime {
         let mut list: Vec<_> = records.iter().map(|t| self.detail_view_of(t)).collect();
         list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         list
+    }
+
+    fn sync_completed_unmerged_worktrees(&self, space_id: Option<&str>) {
+        let candidates: Vec<String> = {
+            let st = self.state.lock().unwrap();
+            st.tasks
+                .values()
+                .filter(|t| {
+                    space_id.is_none_or(|sid| t.space_id == sid)
+                        && !t.archived
+                        && t.status == AgentTaskStatus::Completed
+                        && t.managed_worktree
+                            .as_ref()
+                            .is_some_and(|wt| !wt.merged && !wt.cleaned)
+                })
+                .map(|t| t.task_id.clone())
+                .collect()
+        };
+        for task_id in candidates {
+            self.sync_managed_worktree_merged(&task_id);
+        }
     }
 
     pub fn get_task_detail(&self, task_id: &str) -> Option<TaskDetailView> {
@@ -714,10 +743,10 @@ impl AgentTaskRuntime {
                     .latest_result
                     .as_ref()
                     .and_then(|res| res.git_evidence.head_commit.clone());
-                Some((wt.clone(), head_commit))
+                Some((wt.clone(), head_commit, record.revision))
             })
         };
-        let Some((wt, head_commit)) = candidate else {
+        let Some((wt, head_commit, expected_revision)) = candidate else {
             return false;
         };
         if !git_ops::is_worktree_branch_merged(&wt, head_commit.as_deref()) {
@@ -726,7 +755,11 @@ impl AgentTaskRuntime {
         let mut st = self.state.lock().unwrap();
         let mut updated = false;
         if let Some(record) = st.tasks.get_mut(task_id)
+            && record.status == AgentTaskStatus::Completed
+            && record.revision == expected_revision
             && let Some(mwt) = record.managed_worktree.as_mut()
+            && mwt.branch == wt.branch
+            && mwt.worktree_dir == wt.worktree_dir
             && !mwt.merged
             && !mwt.cleaned
         {
@@ -743,9 +776,9 @@ impl AgentTaskRuntime {
             updated = true;
         }
         if updated {
-            let _ = self.finish(st);
+            return self.finish(st).is_ok();
         }
-        updated
+        false
     }
 
     // ---------- Space Management ----------
@@ -5153,6 +5186,41 @@ mod tests {
         assert!(!before.worktree_merged);
         let branch = before.worktree_branch.clone().unwrap();
 
+        // Checking out a detached HEAD at the task commit must NOT falsely mark merged.
+        let main_branch_name = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["symbolic-ref", "--short", "HEAD"])
+                .current_dir(&project_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let wt_commit = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", &branch])
+                .current_dir(&project_dir)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        run_git(&project_dir, &["checkout", "--detach", &wt_commit]);
+        let detached_list = rt.list_space_tasks(None);
+        let detached_item = detached_list
+            .iter()
+            .find(|t| t.task_id == view.task_id)
+            .unwrap();
+        assert!(
+            !detached_item.worktree_merged,
+            "detached HEAD at task commit must not falsely mark merged"
+        );
+        run_git(&project_dir, &["checkout", &main_branch_name]);
+
         // User resolves the conflict manually in the primary repo and commits.
         let merge_start = std::process::Command::new("git")
             .args(["merge", &branch])
@@ -5187,9 +5255,23 @@ mod tests {
             ],
         );
 
-        // Opening task details automatically syncs merged = true.
+        // Listing tasks directly (as the Tasks page does) automatically syncs merged = true.
+        let listed = rt.list_space_tasks(None);
+        let listed_item = listed.iter().find(|t| t.task_id == view.task_id).unwrap();
+        assert!(listed_item.worktree_merged);
+        assert!(!listed_item.worktree_has_unmerged);
+
+        // Opening task details stays consistent and emits `worktree_merged` only once.
         let after = rt.get_task_detail(&view.task_id).unwrap();
         assert!(after.worktree_merged);
+        assert!(!after.worktree_has_unmerged);
+        let merge_event_count = after
+            .events
+            .iter()
+            .filter(|e| e.kind == "worktree_merged")
+            .count();
+        assert_eq!(merge_event_count, 1);
+
         // Clicking merge again succeeds idempotently instead of failing.
         assert!(rt.merge_worktree(&view.task_id).is_ok());
 

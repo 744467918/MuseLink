@@ -225,6 +225,39 @@ export default function TasksPage({
     return pool.find((item) => item.task_id === selectedTaskId) ?? null;
   }, [viewMode, canvasTasks, visibleActiveTasks, selectedTaskId]);
 
+  // 选中已完成且尚未标记合并的受管工作副本任务时，主动同步单条详情，确保外部手动解冲突提交后立即反映到列表与详情页。
+  const selectedNeedsWorktreeSync = Boolean(
+    selectedTask &&
+      selectedTask.status === "completed" &&
+      selectedTask.worktree_branch &&
+      !selectedTask.worktree_merged &&
+      !selectedTask.worktree_cleaned,
+  );
+  const selectedSyncTaskId = selectedNeedsWorktreeSync ? selectedTask?.task_id ?? null : null;
+
+  useEffect(() => {
+    if (!isTauri() || !selectedSyncTaskId) return;
+    let active = true;
+    void invoke<TaskDetailView | null>("get_agent_task", { taskId: selectedSyncTaskId })
+      .then((fresh) => {
+        if (!active || !fresh) return;
+        setAllTasks((prev) =>
+          prev.map((item) =>
+            item.task_id === fresh.task_id &&
+            (item.worktree_merged !== fresh.worktree_merged ||
+              item.worktree_has_unmerged !== fresh.worktree_has_unmerged ||
+              item.updated_at !== fresh.updated_at)
+              ? fresh
+              : item,
+          ),
+        );
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [selectedSyncTaskId]);
+
   useEffect(() => {
     if (!focusTaskRequest) return;
     if (focusTaskRequest.taskId) {
