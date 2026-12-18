@@ -37,6 +37,9 @@ struct AgentTaskListItem<'a> {
     pending_question: Option<&'a ClarificationQuestion>,
     latest_message: Option<&'a TaskMessage>,
     handoff_files_count: usize,
+    /// 仅逆向交接：仍待 Muse 处理时的下一步接口提示。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    respond_hint: Option<String>,
     /// 仅逆向交接（`agent_to_muse`）：交接正文与附带文件路径。
     #[serde(skip_serializing_if = "Option::is_none")]
     summary: Option<String>,
@@ -63,6 +66,12 @@ impl TaskRecord {
                 && !self.managed_worktree.as_ref().is_some_and(|w| w.merged))
         {
             available_actions.push("requeue");
+        }
+        if self.direction == TaskDirection::AgentToMuse
+            && self.status == AgentTaskStatus::MuseAcked
+            && self.muse_result.is_none()
+        {
+            available_actions.push("submit_result");
         }
         let handoff = self
             .latest_result
@@ -101,6 +110,7 @@ impl TaskRecord {
                 .as_ref()
                 .map(|((_, cut), r)| *cut || r.summary_truncated),
             summary: summary.map(|((text, _), _)| text),
+            respond_hint: self.muse_respond_hint(),
             handoff_files: handoff.map(|r| {
                 r.handoff_files
                     .iter()

@@ -109,7 +109,7 @@ impl AgentTaskStatus {
             Self::AwaitingPlanReview => vec!["approve_plan", "reject_plan", "comment", "cancel"],
             Self::NeedsInput => vec!["answer", "comment", "cancel"],
             Self::AwaitingReview => vec!["accept", "request_revision", "comment"],
-            Self::AwaitingMuseAck => vec!["ack"],
+            Self::AwaitingMuseAck => vec!["ack", "submit_result"],
             _ if self.is_active() => vec!["comment", "cancel"],
             _ => vec![],
         }
@@ -632,6 +632,23 @@ pub enum MessageSenderRole {
     System,
 }
 
+/// 逆向交接中 Muse 返回给本机 Agent 的处理结果。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MuseResultOutcome {
+    #[default]
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MuseResult {
+    pub outcome: MuseResultOutcome,
+    pub summary: String,
+    pub submitted_by: String,
+    pub submitted_at: String,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskMessageKind {
@@ -684,6 +701,26 @@ impl TaskRecord {
     pub fn visible_to_muse(&self) -> bool {
         self.direction != TaskDirection::AgentToMuse
             || (self.status != AgentTaskStatus::AwaitingApproval && self.approved_by.is_some())
+    }
+
+    /// 逆向交接仍待 Muse 处理时给出下一步要调用的接口，接入说明较旧的 Muse 也能照做。
+    pub fn muse_respond_hint(&self) -> Option<String> {
+        if self.direction != TaskDirection::AgentToMuse {
+            return None;
+        }
+        let id = &self.task_id;
+        let result = format!(
+            "POST /agent/v1/agent-tasks/{id}/muse-result with {{\"summary\":\"<what you did or found>\",\"outcome\":\"completed\"}} (use \"failed\" if you could not finish)"
+        );
+        match self.status {
+            AgentTaskStatus::AwaitingMuseAck => Some(format!(
+                "Read summary and handoff_files (GET /agent/v1/agent-tasks/{id}/handoff?path=<rel_path>). When the work is done, {result}; this also acknowledges the handoff. If there is nothing to return, POST /agent/v1/agent-tasks/{id}/ack instead."
+            )),
+            AgentTaskStatus::MuseAcked if self.muse_result.is_none() => {
+                Some(format!("Acknowledged. When the work is done, {result}."))
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn visible_for(&self, token: &str) -> bool {
@@ -754,6 +791,9 @@ pub struct TaskRecord {
     pub muse_ack_note: Option<String>,
     #[serde(default)]
     pub muse_acked_at: Option<String>,
+    /// 逆向交接：Muse 签收后提交的处理结果（旧记录无此字段）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muse_result: Option<MuseResult>,
     #[serde(default)]
     pub inherited_from_task_id: Option<String>,
     pub task_id: String,
@@ -858,6 +898,8 @@ pub struct AgentTaskStatusView {
     pub last_change_seq: u64,
     pub muse_ack_note: Option<String>,
     pub muse_acked_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub muse_result: Option<MuseResult>,
     pub inherited_from_task_id: Option<String>,
     #[serde(default)]
     pub depends_on: Vec<String>,
@@ -883,6 +925,9 @@ pub struct AgentTaskStatusView {
     pub drift_warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal_reason: Option<String>,
+    /// 仅逆向交接：仍待 Muse 处理时的下一步接口提示。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub respond_hint: Option<String>,
     /// 仅逆向交接（`agent_to_muse`）：交接正文与附带文件，供 Muse 在 ack 前后直接阅读。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
@@ -906,6 +951,8 @@ pub struct TaskDetailView {
     pub last_change_seq: u64,
     pub muse_ack_note: Option<String>,
     pub muse_acked_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub muse_result: Option<MuseResult>,
     pub inherited_from_task_id: Option<String>,
     pub task_id: String,
     pub space_id: String,

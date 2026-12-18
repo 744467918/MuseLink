@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 新增功能
+- **Muse 可把反向交接的处理结果交回本机 Agent**（[#63](https://github.com/Aenvo/MuseLink/pull/63)，感谢 [@sukesan666](https://github.com/sukesan666)）：Muse 完成（或无法完成）本机 Agent 发来的反向交接后，可以把结果摘要交回同一任务；本机 Agent 可一直等待结果，桌面端任务详情也会显示。
+  - 新增 `POST /agent/v1/agent-tasks/{task_id}/muse-result`（`{"summary","outcome":"completed"|"failed"}`，摘要最多 16 KiB，只能提交一次，相同内容重试幂等，未签收时一并签收）；结果以 `muse_result` 出现在状态、详情与 MCP `muselink_get_task` / `muselink_poll_reply` 中，`muselink_poll_reply` 会在签收后继续等待结果。任务状态（`muse_acked`）与依赖判定不变，令牌可见范围不变；四语 Muse 接入说明与 MCP 工具说明同步更新。尚待 Muse 处理的反向交接在列表与状态中附带 `respond_hint`，写明下一步要调用的接口，接入说明较旧的 Muse 也能照做。
+
 ### 优化与修复
 - **Muse 可在任务列表中直接读取反向交接正文**（[#62](https://github.com/Aenvo/MuseLink/pull/62)，感谢 [@sukesan666](https://github.com/sukesan666)）：本机 Agent 经批准发给 Muse 的反向交接，正文与附带文件清单现在会出现在任务列表、单任务状态和签收（ack）返回中，Muse 不再误以为正文只能在审批台查看；同步更新四语 Muse 接入说明，明确「先读正文与附件、签收后再开始处理」的流程。
   - 仅对 `agent_to_muse` 方向生效：`GET /agent/v1/agent-tasks` 每项新增 `summary`（超过 4 KiB 截断并标记 `summary_truncated`）与 `handoff_files`（相对路径），`GET /agent/v1/agent-tasks/{task_id}` 与 `POST .../ack` 新增完整 `summary`、`summary_truncated` 与 `handoff_files`（含大小与 SHA-256）；Muse → Agent 方向的结果正文仍只通过 feed 的 `result_summary`（待审查时）与 `/result` 提供，可见范围与令牌判定不变。
