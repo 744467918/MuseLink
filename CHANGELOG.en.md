@@ -7,7 +7,7 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 ## [Unreleased]
 
 ### Added
-- **Muse can return a reverse handoff's result to the local Agent**: After finishing (or failing to finish) a reverse handoff from a local Agent, Muse can send a result summary back on the same task. The local Agent can wait for it, and the desktop task details show it.
+- **Muse can return a reverse handoff's result to the local Agent** ([#63](https://github.com/Aenvo/MuseLink/pull/63) by [@sukesan666](https://github.com/sukesan666)): After finishing (or failing to finish) a reverse handoff from a local Agent, Muse can send a result summary back on the same task. The local Agent can wait for it, and the desktop task details show it.
   - Added `POST /agent/v1/agent-tasks/{task_id}/muse-result` (`{"summary","outcome":"completed"|"failed"}`; summary up to 16 KiB, submitted once, identical retries are idempotent, and it acknowledges the handoff if not yet acknowledged). The result appears as `muse_result` in status, details, and MCP `muselink_get_task` / `muselink_poll_reply`, and `muselink_poll_reply` keeps waiting after acknowledgement until it arrives. Task status (`muse_acked`), dependency gating, and token visibility are unchanged; the Muse setup instructions in all four languages and the MCP tool descriptions are updated. Reverse handoffs still waiting on Muse carry a `respond_hint` in list and status responses naming the next endpoint to call, so a Muse with older setup instructions can still follow it.
 
 ### Improvements & Fixes

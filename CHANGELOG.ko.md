@@ -7,7 +7,7 @@
 ## [Unreleased]
 
 ### 신규 기능
-- **Muse가 역방향 인계 결과를 로컬 Agent에 돌려줄 수 있도록 개선**: 로컬 Agent가 보낸 역방향 인계를 마치면(또는 완료하지 못하면) Muse가 같은 작업에 결과 요약을 돌려줄 수 있습니다. 로컬 Agent는 결과를 기다릴 수 있고, 데스크톱 작업 상세에도 표시됩니다.
+- **Muse가 역방향 인계 결과를 로컬 Agent에 돌려줄 수 있도록 개선** ([#63](https://github.com/Aenvo/MuseLink/pull/63), [@sukesan666](https://github.com/sukesan666) 기여): 로컬 Agent가 보낸 역방향 인계를 마치면(또는 완료하지 못하면) Muse가 같은 작업에 결과 요약을 돌려줄 수 있습니다. 로컬 Agent는 결과를 기다릴 수 있고, 데스크톱 작업 상세에도 표시됩니다.
   - `POST /agent/v1/agent-tasks/{task_id}/muse-result`를 추가했습니다(`{"summary","outcome":"completed"|"failed"}`, 요약 최대 16 KiB, 한 번만 제출 가능, 같은 내용 재전송은 멱등, 수령 전이면 수령 확인도 함께 처리). 결과는 `muse_result`로 상태, 상세, MCP `muselink_get_task` / `muselink_poll_reply`에 나타나며, `muselink_poll_reply`는 수령 확인 후에도 결과가 올 때까지 기다립니다. 작업 상태(`muse_acked`), 의존성 판정, 토큰 공개 범위는 바뀌지 않았고, 4개 언어 Muse 연결 안내와 MCP 도구 설명도 갱신했습니다. Muse 처리 대기 중인 역방향 인계에는 목록과 상태에 다음에 호출할 API를 알려 주는 `respond_hint`를 붙여, 연결 안내가 오래된 Muse도 따를 수 있도록 했습니다.
 
 ### 개선 및 수정
