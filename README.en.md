@@ -54,7 +54,7 @@ MuseLink extends Muse's reach without putting your account at stake: everything 
 
 ## App preview
 
-The redesigned left-rail workbench unifies **Overview**, **Collab**, **Connection**, **Permissions**, **Cross-Device**, and **Logs** with a frameless dark titlebar on Windows. Click **Connect Agent** in the lower-left footer to connect Claude Code, Codex, Antigravity, or Cursor to the loopback-only local MCP, then review diffs, dependencies, and merges directly on the **Collab** canvas.
+The redesigned left-rail workbench unifies **Overview**, **Collab**, **Connection**, **Permissions**, **Cross-Device**, and **Logs** with a frameless dark titlebar on Windows. Click **Connect Agent** in the lower-left footer to connect Claude Code, Codex, Antigravity, Cursor, and other MCP-compatible Agents to the loopback-only local MCP, then review diffs, dependencies, and merges directly on the **Collab** canvas.
 
 <table>
   <tr>
@@ -151,7 +151,7 @@ For the default connection method, install [Tailscale](https://tailscale.com/dow
 3. Generate a Muse token and prepare your chosen connection method: authorize public access for Funnel, confirm that the Muse cloud computer sending requests is joined to the same Tailnet for Serve, or configure a domain and named tunnel under **Connection** for Cloudflare; then start the connection and verify the endpoint.
 4. Save a device name for this computer and send the connection instructions to Muse. Confirm that Muse uses the name to create or update the connector, then paste the token into the security card that Muse sends back.
 5. Choose a non-sensitive file within the authorized scope and check the contents Muse returns.
-6. **(Optional) Connect a local coding Agent**: Click **Connect Agent** in the lower-left sidebar, copy the MCP configuration or CLI command into Claude Code, Codex, Antigravity, or Cursor (binds strictly to `127.0.0.1`; portable builds or CLIs outside `PATH` can also be pointed to their underlying CLI binary under **Custom path**), then dispatch tasks from Muse and approve, review diffs, and merge from the **Collab** workbench.
+6. **(Optional) Connect a local coding Agent**: Click **Connect Agent** in the lower-left sidebar, copy the MCP configuration or CLI command into your MCP-compatible coding Agent (such as Claude Code, Codex, Antigravity, Cursor, and more; binds strictly to `127.0.0.1`; portable builds or CLIs outside `PATH` for Claude Code / Codex can also be pointed to their underlying CLI binary under **Custom path**), then dispatch tasks from Muse and approve, review diffs, and merge from the **Collab** workbench.
 
 When connecting several computers, give each one a distinct device name, its own connector, and its own token. Ask Muse for the device by name, for example, “Find `hello.txt` on Laptop.” To rename a connected device, save the new name under **Connection**, then copy the rename instructions and paste them into Muse. The pending status clears when Muse sends its confirmation. You can also check the new name in Muse and confirm it manually under **Connection**.
 

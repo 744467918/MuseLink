@@ -5705,7 +5705,7 @@ mod tests {
             assert_eq!(controller.status().note, current.note);
         }
         drop(controller);
-        std::fs::remove_dir_all(home).unwrap();
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[tokio::test]

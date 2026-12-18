@@ -3859,11 +3859,15 @@ mod tests {
     #[tokio::test]
     async fn cleared_index_stays_cleared_on_restart_and_policy_change() {
         let fixture = Fixture::new();
-        #[cfg_attr(not(windows), allow(unused_mut))]
+        #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
         let mut access = fixture.open();
         #[cfg(windows)]
         {
             Arc::get_mut(&mut access).unwrap().everything = None;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Arc::get_mut(&mut access).unwrap().spotlight = None;
         }
         access.save(Fixture::full_search(), false).unwrap();
         let secret = access.issue_agent_token(|_| {}).unwrap();
@@ -3884,11 +3888,15 @@ mod tests {
         assert_eq!(access.index_status().bytes, Some(0));
         drop(access);
 
-        #[cfg_attr(not(windows), allow(unused_mut))]
+        #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
         let mut access = fixture.open();
         #[cfg(windows)]
         {
             Arc::get_mut(&mut access).unwrap().everything = None;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Arc::get_mut(&mut access).unwrap().spotlight = None;
         }
         assert_eq!(access.index_status().state, IndexPhase::Cleared);
         access.save(Fixture::full_search(), false).unwrap();
