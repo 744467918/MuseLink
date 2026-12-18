@@ -6,6 +6,10 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+### Security Fixes
+- **Fixed collaboration-task scope enforcement when `agent_tasks` is disabled on a read/write token**: Tokens whose **Agent collaboration** permission is explicitly turned off (even while retaining local folder read/write access) are now uniformly blocked across task submission, status, result, handoff file reads, replies, and cancellation; revoking only the collaboration permission also immediately cancels that token's active tasks and re-checks authorization before returning from long-poll waits.
+  - Added `ApiState::agent_tasks_for` in `core/api.rs` across all eight `/agent/v1/agent-tasks*` handlers and added post-wait identity/scope re-verification under `access_guard` in `agent_task_status` (returning HTTP 401 without cached task data on revocation); aligned `AgentTaskRuntime::available_for` with `is_network_root_alias` and added defense-in-depth scope checking in `submit_task`; updated `ServiceController::update_agent_token` in `service.rs` to call `revoke_token_tasks` when `scopes.agent_tasks` is turned off independently.
+
 ### Added & Improved
 - **Custom executable paths for local CLI tools** ([#61](https://github.com/Aenvo/MuseLink/issues/61), suggested by [@AiLee77](https://github.com/AiLee77)): Added a collapsible **Custom path** panel in **Connect Agent** so portable Codex builds (such as `resources\codex.exe` inside Codex Desktop portable packages) or Claude Code / Codex CLIs installed outside `PATH` can be selected, verified, and restored to auto-detection at any time.
   - Added `DesktopState.agent_task_cli_paths` in `profile.rs` (desktop-local only, never writable over `/agent/v1` or `/approval`); added static path validation (absolute paths only, rejecting network shares and non-executable files) plus a 4-second windowless read-only probe (`codex exec --help` / `claude --version` with Windows `ChildJob` / Unix `setsid`+`killpg` cleanup) in `cli_runner.rs` to block desktop GUI launchers or hanging binaries, while surfacing broken custom paths explicitly without silently falling back to `PATH`.

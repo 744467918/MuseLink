@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### セキュリティ修正
+- **トークンの連携タスク権限をオフにしても一部タスク API を呼び出せた認可漏れを修正**：フォルダーの読み書き権限を残したまま特定トークンの「連携タスク」権限を明示的にオフにした場合でも、タスク起票・状態取得・結果取得・引き継ぎファイル読取・返信・キャンセルの全エンドポイントを一貫して拒否するよう修正しました。連携タスク権限のみを取り消した際にも該当トークンの進行中タスクを即時キャンセルし、ロングポーリング復帰前に権限を再検証します。
+  - `core/api.rs` に `ApiState::agent_tasks_for` を追加して全 8 個の `/agent/v1/agent-tasks*` エンドポイントへ統一適用し、`agent_task_status` の待機復帰後に `access_guard` 下でトークンと `available_for` を再検証（失効時はキャッシュ内容を返さず 401 を返却）。`core/agent_tasks/runtime.rs` の `available_for` をネットワークエイリアス判定へ揃え `submit_task` に多層チェックを追加、`service.rs::update_agent_token` で `scopes.agent_tasks` 単独無効化時にも `revoke_token_tasks` を実行するよう修正しました。
+
 ### 追加・改善
 - **ローカル CLI 実行ツールのカスタム実行ファイルパス指定に対応**（[#61](https://github.com/Aenvo/MuseLink/issues/61) · [@AiLee77](https://github.com/AiLee77) 提案）：「Agent 接続」ページの自動実行エリアに「カスタムパス」パネルを追加し、ポータブル版 Codex（Codex Desktop ポータブル版の `resources\codex.exe` 等）や `PATH` 外に配置された Claude Code / Codex CLI を直接選択・検証して利用できるようになりました。いつでもワンクリックで自動検出へ戻せます。
   - `profile.rs` に `DesktopState.agent_task_cli_paths`（デスクトップ設定専用で `/agent/v1`・`/approval` からは変更不可）を追加。`cli_runner.rs` に静的パス検証（絶対パス必須、ネットワーク共有パスおよび非実行ファイルを拒否）と 4 秒上限のウィンドウ非表示・読み取り専用プローブ（`codex exec --help` / `claude --version`、Windows `ChildJob` / Unix `setsid`+`killpg` 回収）を実装し、デスクトップ GUI ランチャーの誤選択や応答停止を防止するとともに、カスタムパス無効時は `PATH` へ暗黙フォールバックせず明示エラーを通知します。
