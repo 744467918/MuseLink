@@ -7,6 +7,8 @@
 ## [Unreleased]
 
 ### 보안 수정
+- **macOS 네트워크 폴더 권한 유지** 마운트 해제 후 같은 경로에 로컬 폴더가 생겨도 재시작하거나 다른 폴더를 저장할 때 권한이 유지되며, 다시 마운트하면 기존 토큰을 사용할 수 있습니다.
+  - 두 모드 모두 오프라인 네트워크 별칭을 통한 로컬 폴더 접근을 차단하고 해당 경로의 파일을 역방향 인계에 사용하는 것을 거부합니다.
 - **토큰의 협업 작업 권한을 꺼도 일부 작업 API를 호출할 수 있던 권한 검증 누락 수정**: 로컬 폴더 읽기/쓰기 권한을 유지한 채 특정 Muse 토큰의 「협업 작업」 권한을 명시적으로 끈 경우에도 작업 등록, 상태 조회, 결과 조회, 인계 파일 읽기, 응답, 취소 등 모든 협업 엔드포인트를 일관되게 차단하도록 수정했습니다. 협업 권한만 단독 해제할 때도 해당 토큰의 진행 중인 작업을 즉시 취소하며 롱폴링 반환 전 권한을 재검증합니다.
   - `core/api.rs`에 `ApiState::agent_tasks_for`를 추가해 8개 `/agent/v1/agent-tasks*` 엔드포인트 전체에 일괄 적용하고, `agent_task_status` 롱폴링 대기 종료 후 `access_guard` 하에서 토큰 신원과 `available_for`를 재검증(권한 해제 시 캐시 본문 없이 401 반환)하도록 보강했습니다. `core/agent_tasks/runtime.rs`의 `available_for`를 네트워크 별칭 검사와 정렬하고 `submit_task`에 심층 검사를 추가했으며, `service.rs::update_agent_token`에서 `scopes.agent_tasks` 단독 비활성화 시에도 `revoke_token_tasks`를 호출하도록 수정했습니다.
 
@@ -29,6 +31,8 @@
   - `POST /agent/v1/agent-tasks/{task_id}/muse-result`를 추가했습니다(`{"summary","outcome":"completed"|"failed"}`, 요약 최대 16 KiB, 한 번만 제출 가능, 같은 내용 재전송은 멱등, 수령 전이면 수령 확인도 함께 처리). 결과는 `muse_result`로 상태, 상세, MCP `muselink_get_task` / `muselink_poll_reply`에 나타나며, `muselink_poll_reply`는 수령 확인 후에도 결과가 올 때까지 기다립니다. 작업 상태(`muse_acked`), 의존성 판정, 토큰 공개 범위는 바뀌지 않았고, 4개 언어 Muse 연결 안내와 MCP 도구 설명도 갱신했습니다. Muse 처리 대기 중인 역방향 인계에는 목록과 상태에 다음에 호출할 API를 알려 주는 `respond_hint`를 붙여, 연결 안내가 오래된 Muse도 따를 수 있도록 했습니다.
 
 ### 개선 및 수정
+- **macOS WebDAV 쓰기 오류 수정** 쓰기 권한이 있는 공유에서 파일을 새로 만들거나 덮어쓸 수 있습니다.
+  - WebDAV 임시 파일의 전체 플러시가 `ENOTTY`를 반환할 때만 같은 핸들에서 `fsync`를 호출합니다. 쓰기 잠금을 해제한 뒤 검증된 디렉터리에서 파일을 다시 열어 동일성을 확인한 후 원자적으로 교체합니다.
 - **Muse가 작업 목록에서 역방향 인계 본문을 바로 읽을 수 있도록 개선** ([#62](https://github.com/Aenvo/MuseLink/pull/62), [@sukesan666](https://github.com/sukesan666) 기여): 사용자 승인을 거쳐 로컬 Agent가 Muse에 보낸 역방향 인계의 본문과 첨부 파일 목록이 이제 작업 목록, 단일 작업 상태, 수령 확인(ack) 응답에 포함되어, Muse가 본문을 승인 콘솔에서만 볼 수 있다고 오해하지 않습니다. 4개 언어 Muse 연결 안내에도 「본문과 첨부를 읽고, 수령을 확인한 뒤 작업」하는 흐름을 명시했습니다.
   - `agent_to_muse` 방향 작업에만 적용: `GET /agent/v1/agent-tasks` 각 항목에 `summary`(4 KiB 초과 시 잘라 내고 `summary_truncated` 표시)와 `handoff_files`(상대 경로)를 추가하고, `GET /agent/v1/agent-tasks/{task_id}`와 `POST .../ack`에는 전체 `summary`, `summary_truncated`, `handoff_files`(크기와 SHA-256 포함)를 추가했습니다. Muse → Agent 방향의 결과 본문은 기존대로 피드의 `result_summary`(검토 대기 시)와 `/result`로만 제공되며, 공개 범위와 토큰 판정은 바뀌지 않았습니다.
 

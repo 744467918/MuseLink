@@ -7,6 +7,8 @@
 ## [Unreleased]
 
 ### 安全修复
+- **保留 macOS 网络目录授权** 共享卸载后，即使原路径出现同名本地目录，重启和保存其他目录也不会丢失网络标记，重新挂载后可继续使用原令牌。
+  - 两种模式均拒绝通过离线网络别名访问同名本地目录，并阻止将其中的文件用于反向交接。
 - **修复关闭令牌协作权限后仍可调用部分协作任务接口的授权缺口**：明确关闭某枚 Muse 令牌的「协作任务」权限（即使保留目录读写权）时，现会统一拦截派单及全部任务查询、结果读取、交接文件读取、回复与取消接口；单独收回该权限时也会立即取消该令牌的活动协作任务，并在长轮询等待返回前复核权限。
   - 在 `core/api.rs` 中新增 `ApiState::agent_tasks_for` 统一接入全部 8 个 `/agent/v1/agent-tasks*` 端点，`agent_task_status` 长轮询唤醒后在 `access_guard` 下重新校验令牌身份与 `available_for`（失败返回 401 且不回吐缓存内容）；在 `core/agent_tasks/runtime.rs` 中将 `available_for` 同步接入网络别名检查并在 `submit_task` 内增设纵深校验；在 `service.rs::update_agent_token` 中补齐单独关闭 `scopes.agent_tasks` 时按令牌调用 `revoke_token_tasks`。
 
@@ -29,6 +31,8 @@
   - 新增 `POST /agent/v1/agent-tasks/{task_id}/muse-result`（`{"summary","outcome":"completed"|"failed"}`，摘要最多 16 KiB，只能提交一次，相同内容重试幂等，未签收时一并签收）；结果以 `muse_result` 出现在状态、详情与 MCP `muselink_get_task` / `muselink_poll_reply` 中，`muselink_poll_reply` 会在签收后继续等待结果。任务状态（`muse_acked`）与依赖判定不变，令牌可见范围不变；四语 Muse 接入说明与 MCP 工具说明同步更新。尚待 Muse 处理的反向交接在列表与状态中附带 `respond_hint`，写明下一步要调用的接口，接入说明较旧的 Muse 也能照做。
 
 ### 优化与修复
+- **修复 macOS WebDAV 写入失败** 现在可以在有写入权限的共享中新建和覆盖文件。
+  - 仅当 WebDAV 临时文件不支持完整刷新并返回 `ENOTTY` 时，才在同一句柄上调用 `fsync`。释放写锁后，从已验证目录重新打开并核对临时文件，再执行原子替换。
 - **Muse 可在任务列表中直接读取反向交接正文**（[#62](https://github.com/Aenvo/MuseLink/pull/62)，感谢 [@sukesan666](https://github.com/sukesan666)）：本机 Agent 经批准发给 Muse 的反向交接，正文与附带文件清单现在会出现在任务列表、单任务状态和签收（ack）返回中，Muse 不再误以为正文只能在审批台查看；同步更新四语 Muse 接入说明，明确「先读正文与附件、签收后再开始处理」的流程。
   - 仅对 `agent_to_muse` 方向生效：`GET /agent/v1/agent-tasks` 每项新增 `summary`（超过 4 KiB 截断并标记 `summary_truncated`）与 `handoff_files`（相对路径），`GET /agent/v1/agent-tasks/{task_id}` 与 `POST .../ack` 新增完整 `summary`、`summary_truncated` 与 `handoff_files`（含大小与 SHA-256）；Muse → Agent 方向的结果正文仍只通过 feed 的 `result_summary`（待审查时）与 `/result` 提供，可见范围与令牌判定不变。
 

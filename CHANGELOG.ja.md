@@ -7,6 +7,8 @@
 ## [Unreleased]
 
 ### セキュリティ修正
+- **macOS のネットワークフォルダーの許可を保持** マウント解除後に同じパスにローカルフォルダーがあっても、再起動や他のフォルダーの保存で許可が失われず、再マウント後は元のトークンを使えます。
+  - どちらのモードでも、オフラインのネットワーク別名を介したローカルフォルダーへのアクセスと、そのパスからの逆方向の引き継ぎを拒否します。
 - **トークンの連携タスク権限をオフにしても一部タスク API を呼び出せた認可漏れを修正**：フォルダーの読み書き権限を残したまま特定トークンの「連携タスク」権限を明示的にオフにした場合でも、タスク起票・状態取得・結果取得・引き継ぎファイル読取・返信・キャンセルの全エンドポイントを一貫して拒否するよう修正しました。連携タスク権限のみを取り消した際にも該当トークンの進行中タスクを即時キャンセルし、ロングポーリング復帰前に権限を再検証します。
   - `core/api.rs` に `ApiState::agent_tasks_for` を追加して全 8 個の `/agent/v1/agent-tasks*` エンドポイントへ統一適用し、`agent_task_status` の待機復帰後に `access_guard` 下でトークンと `available_for` を再検証（失効時はキャッシュ内容を返さず 401 を返却）。`core/agent_tasks/runtime.rs` の `available_for` をネットワークエイリアス判定へ揃え `submit_task` に多層チェックを追加、`service.rs::update_agent_token` で `scopes.agent_tasks` 単独無効化時にも `revoke_token_tasks` を実行するよう修正しました。
 
@@ -29,6 +31,8 @@
   - `POST /agent/v1/agent-tasks/{task_id}/muse-result` を追加（`{"summary","outcome":"completed"|"failed"}`。要約は最大 16 KiB、提出は 1 回のみ、同じ内容の再送は冪等、未受領なら受領も同時に実施）。結果は `muse_result` として状態・詳細・MCP の `muselink_get_task` / `muselink_poll_reply` に現れ、`muselink_poll_reply` は受領後も結果が届くまで待機します。タスクの状態（`muse_acked`）と依存関係の判定、トークンの公開範囲は変更なし。四言語の Muse 接続案内と MCP ツール説明も更新。Muse の対応待ちの逆引き継ぎには、一覧と状態に次に呼ぶ API を示す `respond_hint` を付け、接続案内が古い Muse でも従えるようにしました。
 
 ### 改善・修正
+- **macOS の WebDAV 書き込みエラーを修正** 書き込み権限のある共有で、ファイルの新規作成と上書きができるようになりました。
+  - WebDAV の一時ファイルで完全なフラッシュが `ENOTTY` を返した場合に限り、同じハンドルで `fsync` を実行します。書き込みロックを解除した後、検証済みのディレクトリからファイルを開き直し、同一性を確認してからアトミックに置き換えます。
 - **逆引き継ぎの本文を Muse がタスク一覧から直接読めるように**（[#62](https://github.com/Aenvo/MuseLink/pull/62) · [@sukesan666](https://github.com/sukesan666)）：あなたの承認を経てローカル Agent から Muse に届いた逆引き継ぎの本文と添付ファイル一覧が、タスク一覧・単一タスクの状態・受領（ack）の返答に含まれるようになり、Muse が「本文は承認コンソールでしか読めない」と誤解しなくなりました。四言語の Muse 向け接続案内にも「本文と添付を読み、受領してから作業する」流れを明記しました。
   - `agent_to_muse` 方向のタスクのみが対象：`GET /agent/v1/agent-tasks` の各項目に `summary`（4 KiB 超は切り詰めて `summary_truncated` を付与）と `handoff_files`（相対パス）を追加し、`GET /agent/v1/agent-tasks/{task_id}` と `POST .../ack` には全文の `summary`・`summary_truncated`・`handoff_files`（サイズと SHA-256 付き）を追加。Muse → Agent 方向の結果本文は従来どおり feed の `result_summary`（レビュー待ち時）と `/result` のみで提供し、公開範囲とトークン判定は変更なし。
 

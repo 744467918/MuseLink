@@ -562,7 +562,7 @@ fn is_valid_root_alias(alias: &str) -> bool {
         && !alias.chars().any(char::is_control)
 }
 
-fn is_preserved_network_path(
+pub(crate) fn is_preserved_network_path(
     path: &Path,
     saved: Option<&AccessPolicy>,
     known_network_aliases: Option<&BTreeSet<String>>,
@@ -573,9 +573,9 @@ fn is_preserved_network_path(
             .any(|existing| within(path, existing) && within(existing, path))
             || prev.roots.iter().any(|(alias, existing)| {
                 let known = known_network_aliases.is_some_and(|set| set.contains(alias));
-                (known || is_network_path(existing))
-                    && within(path, existing)
+                within(path, existing)
                     && within(existing, path)
+                    && (known || is_network_path(existing))
             })
     })
 }
@@ -725,22 +725,11 @@ fn validate_network_root_entry(
     if protected_path(path, protected) {
         return Err(ERR_PROTECTED.to_string());
     }
-    if allow_offline_network || is_preserved_network_path(path, saved, known_network_aliases) {
-        // Windows UNC shares remain recognizable by prefix even when offline.
-        // On macOS, an unmounted `/Volumes/<Share>` disappears from `statfs`; if the path
-        // currently exists on disk, still verify via `statfs` that it is not a local volume.
-        #[cfg(target_os = "macos")]
-        let offline_allowed = is_network_path(path) || !path.exists();
-        #[cfg(not(target_os = "macos"))]
-        let offline_allowed = is_network_path(path);
-        if !offline_allowed {
-            return Err(crate::profile::msg(
-                "附加网络目录必须是有效的网络共享路径",
-                "An additional network folder must be a valid network share path",
-                "追加ネットワークフォルダーは有効なネットワーク共有パスである必要があります",
-                "추가 네트워크 폴더는 유효한 네트워크 공유 경로여야 합니다",
-            ));
-        }
+    // An unmounted macOS share may leave a local mount point behind. Preserve
+    // the network-only binding on reload/save; live operations recheck the mount.
+    let preserved =
+        allow_offline_network || is_preserved_network_path(path, saved, known_network_aliases);
+    if preserved && (cfg!(target_os = "macos") || is_network_path(path)) {
         return Ok(());
     }
     if !is_network_path(path) {
@@ -978,14 +967,18 @@ pub(crate) fn is_network_path(path: &Path) -> bool {
     if rc != 0 {
         return false;
     }
+    is_macos_network_fstype(&macos_mount_type(&stat), stat.f_flags)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_mount_type(stat: &libc::statfs) -> String {
     let bytes: Vec<u8> = stat
         .f_fstypename
         .iter()
         .take_while(|&&ch| ch != 0)
         .map(|&ch| ch as u8)
         .collect();
-    let fstype = String::from_utf8_lossy(&bytes);
-    is_macos_network_fstype(&fstype, stat.f_flags)
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
@@ -1755,7 +1748,9 @@ mod tests {
         let mut full_with_bad_net = AccessPolicy {
             mode: ScopeMode::Full,
             roots: BTreeMap::new(),
-            network_roots: BTreeMap::from([("bad".into(), home.join("valid"))]),
+            // A saved absolute mount point can be temporarily local on macOS.
+            // Relative paths are invalid on every platform.
+            network_roots: BTreeMap::from([("bad".into(), PathBuf::from("relative"))]),
             folder_grants: None,
             disks: Some(["drive-c".into()].into()),
             search: GrantScope::AllLocal,

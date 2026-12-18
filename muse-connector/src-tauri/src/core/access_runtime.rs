@@ -486,7 +486,7 @@ impl AccessRuntime {
             return false;
         }
         active.tokens.iter().any(|item| {
-            item.record.enabled && self.token_has_effective_grant_locked(policy, &item.record)
+            item.record.enabled && self.token_has_effective_grant_locked(&active, &item.record)
         })
     }
 
@@ -639,11 +639,10 @@ impl AccessRuntime {
 
     pub(crate) fn agent_token_views(&self, global_exec_enabled: bool) -> Vec<AgentTokenView> {
         let active = self.active.read().unwrap();
-        let policy = active.policy.as_ref();
         active
             .tokens
             .iter()
-            .map(|item| self.build_token_view(policy, &item.record, global_exec_enabled))
+            .map(|item| self.build_token_view(&active, &item.record, global_exec_enabled))
             .collect()
     }
 
@@ -671,10 +670,10 @@ impl AccessRuntime {
             return None;
         }
         let read_roots = self
-            .roots_for_policy_and_principal(policy, &principal, Operation::Read)
+            .roots_for_policy_and_principal(&active, &principal, Operation::Read)
             .unwrap_or_default();
         let write_roots = self
-            .roots_for_policy_and_principal(policy, &principal, Operation::Write)
+            .roots_for_policy_and_principal(&active, &principal, Operation::Write)
             .unwrap_or_default();
         let mut hasher = Sha256::new();
         let mut push_field = |bytes: &[u8]| {
@@ -703,19 +702,20 @@ impl AccessRuntime {
 
     fn build_token_view(
         &self,
-        policy: Option<&AccessPolicy>,
+        active: &ActiveAccess,
         record: &AgentTokenRecord,
         global_exec_enabled: bool,
     ) -> AgentTokenView {
         let principal = AgentPrincipal::from_record(record);
-        let search_roots = policy
-            .and_then(|p| self.roots_for_policy_and_principal(p, &principal, Operation::Search))
+        let policy = active.policy.as_ref();
+        let search_roots = self
+            .roots_for_policy_and_principal(active, &principal, Operation::Search)
             .unwrap_or_default();
-        let read_roots = policy
-            .and_then(|p| self.roots_for_policy_and_principal(p, &principal, Operation::Read))
+        let read_roots = self
+            .roots_for_policy_and_principal(active, &principal, Operation::Read)
             .unwrap_or_default();
-        let write_roots = policy
-            .and_then(|p| self.roots_for_policy_and_principal(p, &principal, Operation::Write))
+        let write_roots = self
+            .roots_for_policy_and_principal(active, &principal, Operation::Write)
             .unwrap_or_default();
         let effective_search = !search_roots.is_empty();
         let effective_read = !read_roots.is_empty();
@@ -801,14 +801,14 @@ impl AccessRuntime {
 
     fn token_has_effective_grant_locked(
         &self,
-        policy: &AccessPolicy,
+        active: &ActiveAccess,
         record: &AgentTokenRecord,
     ) -> bool {
         let principal = AgentPrincipal::from_record(record);
         [Operation::Search, Operation::Read, Operation::Write]
             .into_iter()
             .any(|op| {
-                self.roots_for_policy_and_principal(policy, &principal, op)
+                self.roots_for_policy_and_principal(active, &principal, op)
                     .is_some_and(|roots| !roots.is_empty())
             })
     }
@@ -983,7 +983,7 @@ impl AccessRuntime {
         active.tokens = next;
         active.store_state = "loaded";
         active.tokens_version = active.tokens_version.wrapping_add(1);
-        let view = self.build_token_view(active.policy.as_ref(), &record, global_exec_enabled);
+        let view = self.build_token_view(&active, &record, global_exec_enabled);
         Ok(IssuedAgentToken {
             token: view,
             secret,
@@ -1036,7 +1036,7 @@ impl AccessRuntime {
             if search_affected {
                 self.invalidate_search(&mut active);
             }
-            self.build_token_view(active.policy.as_ref(), &updated_record, global_exec_enabled)
+            self.build_token_view(&active, &updated_record, global_exec_enabled)
         };
         on_committed();
         Ok(view)
@@ -1140,8 +1140,7 @@ impl AccessRuntime {
             active.store_state = "loaded";
             active.tokens_version = active.tokens_version.wrapping_add(1);
             self.invalidate_search(&mut active);
-            let view =
-                self.build_token_view(active.policy.as_ref(), &updated_record, global_exec_enabled);
+            let view = self.build_token_view(&active, &updated_record, global_exec_enabled);
             IssuedAgentToken {
                 token: view,
                 secret,
@@ -1280,7 +1279,7 @@ impl AccessRuntime {
             .tokens
             .iter()
             .find(|item| item.record.enabled && item.record.id == token_id)?;
-        let view = self.build_token_view(active.policy.as_ref(), &item.record, true);
+        let view = self.build_token_view(&active, &item.record, true);
         (view.effective_exec && view.grant_version == version)
             .then(|| AgentPrincipal::from_record(&item.record))
     }
@@ -1321,17 +1320,34 @@ impl AccessRuntime {
         Some(canonical)
     }
 
+    // Filter before expanding subfolder scopes. A local directory at the mount
+    // point must not make an offline token look usable or executable.
+    fn live_roots(
+        &self,
+        active: &ActiveAccess,
+        op: Operation,
+    ) -> Option<BTreeMap<String, PathBuf>> {
+        let policy = active.policy.as_ref()?;
+        let local = self.operation_roots(policy, op);
+        let mut roots = policy.roots_for(op, &local)?;
+        roots.retain(|alias, path| {
+            !(policy.network_roots.contains_key(alias)
+                || active.folder_network_aliases.contains(alias))
+                || super::access::is_network_path(path)
+        });
+        Some(roots)
+    }
+
     fn roots_for_policy_and_principal(
         &self,
-        policy: &AccessPolicy,
+        active: &ActiveAccess,
         principal: &AgentPrincipal,
         op: Operation,
     ) -> Option<BTreeMap<String, PathBuf>> {
         if !principal.allows_operation(op) {
             return None;
         }
-        let local = self.operation_roots(policy, op);
-        let mut roots = policy.roots_for(op, &local)?;
+        let mut roots = self.live_roots(active, op)?;
         let Some(entries) = principal.scope_entries() else {
             roots.retain(|_, path| self.agent_listing_entry_allowed(path));
             return (!roots.is_empty()).then_some(roots);
@@ -1360,9 +1376,7 @@ impl AccessRuntime {
 
     pub(crate) fn agent_roots(&self, op: Operation) -> Option<BTreeMap<String, PathBuf>> {
         let active = self.active.read().unwrap();
-        let policy = active.policy.as_ref()?;
-        let local = self.operation_roots(policy, op);
-        let mut roots = policy.roots_for(op, &local)?;
+        let mut roots = self.live_roots(&active, op)?;
         roots.retain(|_, path| self.agent_listing_entry_allowed(path));
         Some(roots)
     }
@@ -1373,8 +1387,7 @@ impl AccessRuntime {
         op: Operation,
     ) -> Option<BTreeMap<String, PathBuf>> {
         let active = self.active.read().unwrap();
-        let policy = active.policy.as_ref()?;
-        self.roots_for_policy_and_principal(policy, principal, op)
+        self.roots_for_policy_and_principal(&active, principal, op)
     }
 
     pub(crate) fn principal_can_exec(&self, principal: &AgentPrincipal) -> bool {
@@ -1598,16 +1611,34 @@ impl AccessRuntime {
             return Err(super::access::ERR_PROTECTED);
         }
 
-        let known_network_aliases = self.active.read().unwrap().folder_network_aliases.clone();
+        let active = self.active.read().unwrap();
+        // A local disk, parent folder or temporary directory may also cover a
+        // saved mount point. Never use those grants to hand off a shadow file.
+        if let Some(policy) = &active.policy {
+            let folders = active
+                .folder_network_aliases
+                .iter()
+                .filter_map(|alias| policy.roots.get(alias));
+            if policy.network_roots.values().chain(folders).any(|root| {
+                #[cfg(target_os = "macos")]
+                let normalized = super::access::macos_alias_spelling(root);
+                #[cfg(target_os = "macos")]
+                let root = normalized.as_ref().unwrap_or(root);
+                super::access::within(&candidate, root) || super::access::within(&canonical, root)
+            }) {
+                return Err(ERR_NOT_AUTHORIZED);
+            }
+        }
         let mut allowed_bases: Vec<PathBuf> = self
-            .agent_roots(Operation::Read)
+            .live_roots(&active, Operation::Read)
             .unwrap_or_default()
             .into_iter()
-            .filter(|(alias, p)| {
-                !known_network_aliases.contains(alias) && !super::access::is_network_path(p)
+            .filter(|(_, p)| {
+                !super::access::is_network_path(p) && self.agent_listing_entry_allowed(p)
             })
             .map(|(_, p)| p)
             .collect();
+        drop(active);
         if let Some(base) = task_artifact_base {
             allowed_bases.push(base);
         }
@@ -1986,17 +2017,11 @@ impl AccessRuntime {
             let is_known_net =
                 policy.network_roots.contains_key(alias) || known_network_aliases.contains(alias);
             if is_known_net || super::access::is_network_path(path) {
-                let preserved = saved.is_some_and(|prev| {
-                    prev.network_roots.values().any(|existing| {
-                        super::access::within(path, existing)
-                            && super::access::within(existing, path)
-                    }) || prev.roots.iter().any(|(prev_alias, existing)| {
-                        (known_network_aliases.contains(prev_alias)
-                            || super::access::is_network_path(existing))
-                            && super::access::within(path, existing)
-                            && super::access::within(existing, path)
-                    })
-                });
+                let preserved = super::access::is_preserved_network_path(
+                    path,
+                    saved,
+                    Some(&known_network_aliases),
+                );
                 let key = if preserved {
                     clean_display_path(path).to_lowercase()
                 } else {
@@ -2163,6 +2188,23 @@ impl AccessRuntime {
         Ok(())
     }
 
+    fn local_search_roots(&self) -> BTreeMap<String, PathBuf> {
+        let active = self.active.read().unwrap();
+        let Some(policy) = active.policy.as_ref() else {
+            return BTreeMap::new();
+        };
+        let local = self.operation_roots(policy, Operation::Search);
+        let mut roots = policy
+            .roots_for(Operation::Search, &local)
+            .unwrap_or_default();
+        // Never crawl a network root, including a local shadow of a saved folder.
+        roots.retain(|alias, path| {
+            !active.folder_network_aliases.contains(alias)
+                && !policy.is_network_root_entry(alias, path)
+        });
+        roots
+    }
+
     pub(crate) fn prewarm_search(&self) {
         let backend_mode = self.search_backend.read().unwrap().mode;
         if backend_mode == crate::profile::SearchBackendMode::ExternalCommand {
@@ -2177,16 +2219,7 @@ impl AccessRuntime {
             if lifecycle.stopped || self.index_phase.read().unwrap().suspended() {
                 return;
             }
-            let Some(policy) = self.policy() else { return };
-            let local = self.operation_roots(&policy, Operation::Search);
-            let Some(mut roots) = policy
-                .roots_for(Operation::Search, &local)
-                .filter(|roots| !roots.is_empty())
-            else {
-                return;
-            };
-            // Never prewarm/crawl SMB/NFS network shares in the background.
-            roots.retain(|alias, path| !policy.is_network_root_entry(alias, path));
+            let roots = self.local_search_roots();
             if roots.is_empty() {
                 return;
             }
@@ -2421,19 +2454,7 @@ impl AccessRuntime {
             .filter(|s| !s.is_empty())
             .unwrap_or("test");
 
-        let local_roots: BTreeMap<String, PathBuf> = self
-            .policy()
-            .and_then(|policy| {
-                let local = self.operation_roots(&policy, Operation::Search);
-                policy
-                    .roots_for(Operation::Search, &local)
-                    .map(|mut roots| {
-                        roots.retain(|alias, path| !policy.is_network_root_entry(alias, path));
-                        roots
-                    })
-            })
-            .unwrap_or_default();
-
+        let local_roots = self.local_search_roots();
         let root_paths: Vec<PathBuf> = local_roots
             .values()
             .map(|path| super::access::canonicalize_direct(path).unwrap_or_else(|| path.clone()))
@@ -3566,20 +3587,13 @@ fn compute_folder_network_aliases(
 ) -> BTreeSet<String> {
     let mut next = BTreeSet::new();
     for (alias, path) in &policy.roots {
-        if super::access::is_network_path(path) {
+        // Preserve origin by path on mode switches and alias edits, and by
+        // the persisted alias when loading the settings for the first time.
+        if super::access::is_network_path(path)
+            || (previous_policy.is_none() && previous.contains(alias))
+            || super::access::is_preserved_network_path(path, previous_policy, Some(previous))
+        {
             next.insert(alias.clone());
-        } else if previous.contains(alias) {
-            // Keep the network-origin binding as long as the saved root path is unchanged,
-            // even if the mount vanished or a same-name local directory appeared at that path.
-            // To authorize a path as an ordinary local folder, the user must remove and re-add it.
-            let same_saved_path = previous_policy
-                .and_then(|prev| prev.roots.get(alias))
-                .is_none_or(|old| {
-                    super::access::within(path, old) && super::access::within(old, path)
-                });
-            if same_saved_path {
-                next.insert(alias.clone());
-            }
         }
     }
     next
@@ -5554,6 +5568,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn saved_disk_share_survives_shadow_without_authorizing_local_files() {
+        let fixture = Fixture::new();
+        let dir = std::fs::canonicalize(&fixture.0.home).unwrap();
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Production,
+            home: dir.join("config"),
+            onboarding_qa: false,
+        };
+        std::fs::create_dir(&profile.home).unwrap();
+        let mount = dir.join("share");
+        let policy = AccessPolicy {
+            mode: ScopeMode::Full,
+            network_roots: BTreeMap::from([("nas".into(), mount.clone())]),
+            search: GrantScope::AllLocal,
+            read: GrantScope::AllLocal,
+            write: GrantScope::AllLocal,
+            ..Default::default()
+        };
+        let open = || {
+            let (access, error) = AccessRuntime::open(&profile);
+            assert_eq!(error, None);
+            access
+        };
+        // Seed the saved policy as if the volume had just been ejected.
+        open().save(policy.clone(), false).unwrap();
+        let offline = open();
+        assert!(offline.is_network_root_alias("nas"));
+        std::fs::create_dir(&mount).unwrap();
+        let decoy = mount.join("decoy.txt");
+        std::fs::write(&decoy, b"local").unwrap();
+        assert!(offline.validate(&policy).is_err(), "new local share");
+        let mut changed = policy.clone();
+        changed.roots.insert("other".into(), dir.join("files"));
+        offline
+            .validate_with_saved(&changed, Some(&policy))
+            .unwrap();
+        let shadow = open();
+        assert!(shadow.load_warnings_snapshot().is_empty());
+        assert_eq!(shadow.policy(), Some(policy.clone()));
+        shadow.validate_with_saved(&changed, Some(&policy)).unwrap();
+        shadow.save(changed.clone(), false).unwrap();
+        let reloaded = open();
+        assert_eq!(reloaded.policy(), Some(changed));
+        assert_eq!(reloaded.network_root_aliases(), vec!["nas"]);
+        let switched = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: BTreeMap::from([("renamed".into(), mount.clone())]),
+            read: GrantScope::Folders,
+            ..Default::default()
+        };
+        for access in [&offline, &shadow, &reloaded] {
+            for op in [Operation::Read, Operation::Write, Operation::Search] {
+                assert_eq!(
+                    access.resolve_agent_file(op, "nas", "decoy.txt").err(),
+                    Some(ERR_NOT_AUTHORIZED)
+                );
+            }
+            assert_eq!(
+                access
+                    .resolve_local_handoff_source(&decoy.to_string_lossy())
+                    .err(),
+                Some(ERR_NOT_AUTHORIZED)
+            );
+        }
+        reloaded
+            .validate_with_saved(&switched, reloaded.policy().as_ref())
+            .unwrap();
+        reloaded.save(switched, false).unwrap();
+        assert!(open().is_network_root_alias("renamed"));
+    }
+
     #[test]
     fn offline_known_network_folder_alias_is_preserved_across_reload() {
         let base = std::env::temp_dir().join(format!(
@@ -5691,6 +5778,7 @@ mod tests {
             "unexpected open error: {open_error3:?}"
         );
         assert!(final_rt.is_network_root_alias("nas"));
+        assert!(!final_rt.local_search_roots().contains_key("nas"));
         assert!(final_rt.network_root_aliases().contains(&"nas".to_owned()));
 
         let issued = final_rt
@@ -5711,6 +5799,8 @@ mod tests {
                 |_| {},
             )
             .unwrap();
+        assert!(!issued.token.effective_exec);
+        assert!(!issued.token.has_effective_grant);
         let auth_header = format!("Bearer {}", issued.secret);
         let nas_principal = final_rt
             .authenticate_agent_readonly(Some(&auth_header))
