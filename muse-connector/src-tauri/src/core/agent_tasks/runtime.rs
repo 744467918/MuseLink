@@ -12,14 +12,19 @@ mod handoff;
 mod inspection;
 use super::model::{
     DEFAULT_MAX_INBOX_HANDOFFS, MessageSenderRole, MuseHandoffNoticeView, MuseResult,
-    MuseResultOutcome, PreviousAttempt, TaskDirection, TaskEndpoint, TaskMessage, TaskMessageKind,
-    UpstreamTaskContext,
+    MuseResultNoticeView, MuseResultOutcome, PreviousAttempt, TaskDirection, TaskEndpoint,
+    TaskMessage, TaskMessageKind, UpstreamTaskContext,
 };
 pub use inspection::TaskQuery;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tokio::sync::watch;
+
+/// 远程审批台列出 Muse 交回结果的时间窗口（小时）。
+const RECENT_MUSE_RESULT_HOURS: i64 = 24;
+/// 状态提示中 Muse 结果摘要的最大字节数（完整内容通过任务详情读取）。
+const MUSE_RESULT_NOTICE_BYTES: usize = 600;
 
 use super::super::access::{ERR_NOT_AUTHORIZED, ERR_PROTECTED, Operation};
 use super::super::access_runtime::AccessRuntime;
@@ -727,6 +732,37 @@ impl AgentTaskRuntime {
             })
             .collect();
         list.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        list
+    }
+
+    /// 最近 24 小时内 Muse 交回结果、未归档的反向交接，按交回时间排序；摘要截断为提示用的短文本。
+    pub fn recent_muse_results(&self) -> Vec<MuseResultNoticeView> {
+        let st = self.current_state();
+        let since = chrono::Utc::now() - chrono::Duration::hours(RECENT_MUSE_RESULT_HOURS);
+        let mut list: Vec<MuseResultNoticeView> = st
+            .tasks
+            .values()
+            .filter(|t| !t.archived && t.direction == TaskDirection::AgentToMuse)
+            .filter_map(|t| {
+                let result = t.muse_result.as_ref()?;
+                let at = chrono::DateTime::parse_from_rfc3339(&result.submitted_at).ok()?;
+                if at.with_timezone(&chrono::Utc) < since {
+                    return None;
+                }
+                let (summary, summary_truncated) =
+                    super::model::truncate_utf8_bytes(&result.summary, MUSE_RESULT_NOTICE_BYTES);
+                Some(MuseResultNoticeView {
+                    task_id: t.task_id.clone(),
+                    title: t.spec.title.clone(),
+                    token_label: t.token_label.clone(),
+                    outcome: result.outcome,
+                    summary,
+                    summary_truncated,
+                    submitted_at: result.submitted_at.clone(),
+                })
+            })
+            .collect();
+        list.sort_by(|a, b| a.submitted_at.cmp(&b.submitted_at));
         list
     }
 

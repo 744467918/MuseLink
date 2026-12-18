@@ -7350,6 +7350,17 @@ mod tests {
         assert_eq!(submitted["muse_result"]["summary"], "Done: see notes.md");
         assert_eq!(poll["muse_result"], submitted["muse_result"]);
         assert!(poll.get("respond_hint").is_none());
+        // 远程审批台据此提示用户 Muse 已交回结果。
+        let results = tasks.recent_muse_results();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].task_id, id);
+        assert_eq!(results[0].title, "Private handoff");
+        assert_eq!(
+            serde_json::to_value(results[0].outcome).unwrap(),
+            "completed"
+        );
+        assert_eq!(results[0].summary, "Done: see notes.md");
+        assert!(!results[0].summary_truncated);
         // 同一结果重试幂等；不同内容拒绝覆盖。
         assert_eq!(
             e.http(a, &path, Some(json!({"summary":"Done: see notes.md"})), 200)
