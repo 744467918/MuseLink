@@ -6,7 +6,21 @@
 
 ## [Unreleased]
 
-### 신규 기능
+### 추가 및 개선
+- **로컬 CLI 실행 도구의 사용자 지정 실행 파일 경로 지원** ([#61](https://github.com/Aenvo/MuseLink/issues/61), [@AiLee77](https://github.com/AiLee77) 제안): 「Agent 연결」 페이지의 자동 실행 영역에 「사용자 지정 경로」 패널을 추가해 포터블 Codex(예: Codex Desktop 포터블 패키지의 `resources\codex.exe`)나 시스템 `PATH` 밖에 설치된 Claude Code / Codex CLI를 직접 선택·검증하고 언제든 자동 감지로 복원할 수 있습니다.
+  - `profile.rs`에 `DesktopState.agent_task_cli_paths`(데스크톱 로컬 설정 전용, `/agent/v1`·`/approval` 쓰기 불가)를 추가하고, `cli_runner.rs`에 정적 경로 검증(절대 경로 필수, 네트워크 공유 경로 및 비실행 파일 차단)과 4초 무창 읽기 전용 프로브(`codex exec --help` / `claude --version`, Windows `ChildJob` / Unix `setsid`+`killpg` 프로세스 트리 회수)를 구현해 데스크톱 GUI 런처 오선택이나 응답 없는 프로그램을 차단하며, 사용자 지정 경로가 유효하지 않을 때 `PATH`로 암묵적 폴백하지 않고 명확히 안내합니다.
+  - `access_runtime.rs`의 동적 쓰기 보호를 외부 검색과 사용자 지정 CLI 소스로 분리해 서로 덮어쓰지 않도록 하고 설정된 CLI 실행 파일 및 정규화 대상 경로를 쓰기 보호에 자동 등록했으며, `pick_executable`의 도구별 대화 상자 제목·Windows 실행 파일 필터 및 4개 언어 UI 문구를 동기화했습니다.
+- **macOS 마운트된 네트워크 볼륨 자동 감지 및 격리 지원**: macOS에 마운트된 SMB / NFS / AFP / WebDAV 등 원격 볼륨을 네트워크 폴더로 자동 인식해 기본 명령 실행 차단, 백그라운드 상주 스캔 제외, 마운트 해제 시 오프라인 격리를 적용하여 로컬 디스크와 시작 흐름에 영향을 주지 않습니다.
+  - `core/access.rs`에 macOS용 `libc::statfs`(`f_fstypename` 및 `MNT_LOCAL`) 판별을 구현(APFS·HFS+·ExFAT 및 로컬 FUSE 볼륨은 로컬 유지, 언마운트 시 `/Volumes`로 폴백 금지)하고, `core/access_runtime.rs`에서 저장된 `network_roots`의 네트워크 속성을 유지하며 `lib.rs::resolve_network_folder`와 `file-access-panel.tsx`에서 macOS 네트워크 폴더 추가 및 배지 표시를 지원합니다.
+- **수동 병합 충돌 해결 후 관리형 Worktree 상태 자동 동기화 수정**: 관리형 Git Worktree 자동 병합에서 충돌이 발생한 뒤 사용자가 터미널에서 수동으로 충돌을 해결하고 커밋하면, MuseLink가 해당 작업 브랜치가 이미 `HEAD`에 병합되었음을 자동 감지해 상태를 동기화하여 보관/정리 시 미병합으로 오판하지 않습니다.
+  - `core/agent_tasks/git_ops.rs`에 `is_worktree_branch_merged`(진행 중인 `MERGE_HEAD` 없음, worktree 미커밋 변경 없음, `git merge-base --is-ancestor` 확인)를 추가하고 `runtime.rs`의 작업 상세 조회·병합·폐기·휴지통 이동 및 `worktree_has_unmerged_changes`에 연동했습니다.
+- **진입점 자가 진단 연결 실패(`stage=connect`) 루프백 점검 안내 보강** ([#39](https://github.com/Aenvo/MuseLink/issues/39)): 연결 단계에서 실패할 때 먼저 `ping 127.0.0.1`로 로컬 루프백을 확인하도록 안내하고, Windows에서는 관리자 권한으로 Windows 방화벽을 껐다가 다시 켜 WFP 필터 테이블을 재구성하는 해결 방법도 함께 제시합니다.
+  - `lib.rs`에 `stage_connect_error_message`를 분리해 4개 언어 안내 문구와 단위 테스트를 추가했습니다.
+- **로컬 Agent 브랜드 아이콘 확장 및 클라이언트 식별 정확도 개선**: 「Agent 연결」 및 협업 작업 화면에 CodeBuddy, WorkBuddy, CommandCode, Hermes, Ollama, OMP, Pi, Qwen, ZCode, Zhipu, Anthropic 등 11종 브랜드 아이콘을 추가하고 식별 정확도와 다크 테마 시인성을 높였습니다.
+  - `core/mcp_server.rs`에서 범용 SDK 이름일 때 `clientInfo.title`로 폴백하도록 보강하고 `User-Agent` 토큰 매핑을 확장했으며, `brand-logos.tsx`의 `resolveAgentBrand`를 토큰 경계 매칭으로 업그레이드(`copilot`·`api`가 `pi`로 오인되는 문제 차단)하고 `antigravity.svg`·`hermes.svg` 등 다색/복합 SVG를 정적 에셋으로 분리해 그라데이션 ID 충돌과 반복 필터 합성 부담을 없앴습니다.
+- **로컬 CLI 실행 호환성 강화 및 상태 스냅샷 성능 최적화**: Claude Code와 Codex의 비대화형 권한 호환성, CLI 옵션 비호환 안내, 동시 실행 상한 및 종료 작업 연동 회수를 강화하고, 상태 폴링 중 반복 디스크 스캔과 락 내부 시스템 호출을 제거했습니다.
+  - `core/cli_runner.rs`와 `service.rs`에서 Claude `WorkspaceAuto`에 `--allowedTools mcp__muselink__*`, Codex `WorkspaceAuto`에 `-c approval_policy="never"`를 적용하고, `NO_COLOR=1`/`FORCE_COLOR=0` 주입 및 `output_tail` ANSI 제어 문자 제거, 빠른 비정상 종료 시 옵션 호환 안내, 자동 실행 동시 상한(`MAX_CONCURRENT_AUTO_RUNS = 2`)·빈 슬롯 자동 보충 및 종료 상태 작업의 하위 프로세스 트리 회수를 구현했습니다.
+  - `core/agent_tasks/runtime.rs`에서 `archived_bytes`를 60초 TTL로 캐싱해 매 스냅샷의 재귀 디스크 집계를 제거하고, `core/access_runtime.rs`에서 `network_root_aliases`를 사전 캐싱해 락 내부 macOS `statfs` 호출 위험을 없앴으며, `service.rs`의 SCM 조회 및 로그 용량 집계에도 15초 캐시(로그 삭제 시 즉시 무효화)를 추가했습니다.
 - **Muse가 역방향 인계 결과를 로컬 Agent에 돌려줄 수 있도록 개선** ([#63](https://github.com/Aenvo/MuseLink/pull/63), [@sukesan666](https://github.com/sukesan666) 기여): 로컬 Agent가 보낸 역방향 인계를 마치면(또는 완료하지 못하면) Muse가 같은 작업에 결과 요약을 돌려줄 수 있습니다. 로컬 Agent는 결과를 기다릴 수 있고, 데스크톱 작업 상세에도 표시됩니다.
   - `POST /agent/v1/agent-tasks/{task_id}/muse-result`를 추가했습니다(`{"summary","outcome":"completed"|"failed"}`, 요약 최대 16 KiB, 한 번만 제출 가능, 같은 내용 재전송은 멱등, 수령 전이면 수령 확인도 함께 처리). 결과는 `muse_result`로 상태, 상세, MCP `muselink_get_task` / `muselink_poll_reply`에 나타나며, `muselink_poll_reply`는 수령 확인 후에도 결과가 올 때까지 기다립니다. 작업 상태(`muse_acked`), 의존성 판정, 토큰 공개 범위는 바뀌지 않았고, 4개 언어 Muse 연결 안내와 MCP 도구 설명도 갱신했습니다. Muse 처리 대기 중인 역방향 인계에는 목록과 상태에 다음에 호출할 API를 알려 주는 `respond_hint`를 붙여, 연결 안내가 오래된 Muse도 따를 수 있도록 했습니다.
 

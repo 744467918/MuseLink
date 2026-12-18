@@ -6,7 +6,21 @@
 
 ## [Unreleased]
 
-### 新增功能
+### 新增与优化
+- **支持为本机 CLI 执行工具手动指定可执行文件路径**（[#61](https://github.com/Aenvo/MuseLink/issues/61)，感谢 [@AiLee77](https://github.com/AiLee77) 建议）：在「连接 Agent」页的自动执行区域新增「自定义路径」面板，便携版 Codex（如 Codex Desktop 便携包中的 `resources\codex.exe`）或未加入系统 `PATH` 的 Claude Code / Codex CLI 现可直接选择并验证底层命令行文件，随时一键恢复自动检测。
+  - 在 `profile.rs` 新增 `DesktopState.agent_task_cli_paths`（仅限桌面端本地配置，不暴露给 `/agent/v1` 或 `/approval`）；在 `cli_runner.rs` 新增静态安全校验（强制绝对路径、拒绝网络共享路径与非法文件类型）与 4 秒无窗口只读探针（`codex exec --help` / `claude --version`，绑定 Windows `ChildJob` / Unix `setsid`+`killpg` 进程树清理），防止误选桌面 GUI 启动器或挂起程序，且自定义路径失效时显式提示而不静默回退至 `PATH`。
+  - 在 `access_runtime.rs` 将动态写保护按来源拆分为外部搜索与自定义 CLI 两组互不覆盖，自动将已配置的自定义 CLI 可执行文件及其规范化真实目标纳入写保护，防止远端令牌篡改提权；扩展 `pick_executable` 支持对应标题与 Windows 可执行文件筛选，并同步四语界面文案。
+- **支持 macOS 网络挂载卷自动识别与安全隔离**：macOS 上通过 Finder 或命令行挂载的 SMB / NFS / AFP / WebDAV 等网络卷现可自动识别为网络目录，默认禁止命令执行、不进行后台常驻扫描，并在卷卸载离线时保持隔离而不阻塞本机磁盘与启动。
+  - 在 `core/access.rs` 为 macOS 实现基于 `libc::statfs` 的 `f_fstypename` 与 `MNT_LOCAL` 检测（排除本地 APFS / HFS+ / ExFAT 及常见本地 FUSE 卷，且卸载后不回溯至 `/Volumes` 本地卷）；在 `core/access_runtime.rs` 对已登记的 `network_roots` 持久化维持网络属性，在 `lib.rs` 的 `resolve_network_folder` 与前端 `file-access-panel.tsx` 中同步开放 macOS 网络目录入口与徽标展示。
+- **修复外部手动解决合并冲突后受管副本状态未同步的问题**：当受管 Git Worktree 自动合并遇到冲突、用户在终端手动解冲突并提交后，MuseLink 现会自动识别该任务分支已并入主仓库并同步标记为已合并，避免归档或清理时仍被误判为未合并。
+  - 在 `core/agent_tasks/git_ops.rs` 新增 `is_worktree_branch_merged`（要求无未完成 `MERGE_HEAD`、副本无未提交变更且任务提交确为当前 `HEAD` 祖先），并接入 `runtime.rs` 的任务详情读取、合并、清理及移入回收站流程与 `worktree_has_unmerged_changes` 判定。
+- **补全入口自检连接失败（`stage=connect`）回环排查提示**（[#39](https://github.com/Aenvo/MuseLink/issues/39)）：入口健康自检在连接阶段失败时，现会明确提示先执行 `ping 127.0.0.1` 检查本机回环；Windows 端同时补充通过管理员权限关闭再重新开启 Windows 防火墙以重建 WFP 过滤表的修复建议。
+  - 在 `lib.rs` 中新增 `stage_connect_error_message` 并同步中、英、日、韩四语提示及单元测试。
+- **扩展本机 Agent 品牌图标库与精准识别**：在「连接 Agent」与协作任务界面新增 CodeBuddy、WorkBuddy、CommandCode、Hermes、Ollama、OMP、Pi、Qwen、ZCode、Zhipu 与 Anthropic 等 11 款品牌图标，并提升客户端接入识别准确率与暗色主题适配。
+  - 在 `core/mcp_server.rs` 中补读 `clientInfo.title`（泛化 SDK 名称自动回退至标题）并扩展 `User-Agent` 词元识别表；在 `brand-logos.tsx` 中升级 `resolveAgentBrand` 为长词优先加词元边界匹配（防止 `copilot`/`api` 误命中 `pi` 等短名），将多色/复杂 SVG（含 `antigravity.svg` 与 `hermes.svg`）以独立静态资源渲染以消除渐变 ID 冲突与滤镜重复合成开销。
+- **本地 CLI 托管执行兼容性加固与状态快照性能优化**：强化 Claude Code 与 Codex CLI 在无头自动执行模式下的工具审批兼容、版本参数报错提示、并发限流与终态子进程回收，同时消除状态轮询期间的重复磁盘扫描与锁内系统调用。
+  - 在 `core/cli_runner.rs` 与 `service.rs` 中为 Claude `WorkspaceAuto` 精准补充 `--allowedTools mcp__muselink__*`、为 Codex `WorkspaceAuto` 补充 `-c approval_policy="never"`，统一注入 `NO_COLOR=1`/`FORCE_COLOR=0` 并剥离 `output_tail` 中的 ANSI 控制序列，增加快速参数失败四语诊断、自动派发并发上限（`MAX_CONCURRENT_AUTO_RUNS = 2`）与空闲自动补位及终态任务子进程树联动清理。
+  - 在 `core/agent_tasks/runtime.rs` 中为 `archived_bytes` 增加目录签名 + 60 秒缓存，避免每次 `snapshot()` 同步递归统计所有已归档 Worktree；在 `core/access_runtime.rs` 中预缓存 `network_root_aliases` 消除 `snapshot_revision` 持锁区内调用 macOS `statfs` 的阻塞风险；在 `service.rs` 中为 SCM 查询与日志磁盘占用增加 15 秒短缓存（清空日志时即时失效）。
 - **Muse 可把反向交接的处理结果交回本机 Agent**（[#63](https://github.com/Aenvo/MuseLink/pull/63)，感谢 [@sukesan666](https://github.com/sukesan666)）：Muse 完成（或无法完成）本机 Agent 发来的反向交接后，可以把结果摘要交回同一任务；本机 Agent 可一直等待结果，桌面端任务详情也会显示。
   - 新增 `POST /agent/v1/agent-tasks/{task_id}/muse-result`（`{"summary","outcome":"completed"|"failed"}`，摘要最多 16 KiB，只能提交一次，相同内容重试幂等，未签收时一并签收）；结果以 `muse_result` 出现在状态、详情与 MCP `muselink_get_task` / `muselink_poll_reply` 中，`muselink_poll_reply` 会在签收后继续等待结果。任务状态（`muse_acked`）与依赖判定不变，令牌可见范围不变；四语 Muse 接入说明与 MCP 工具说明同步更新。尚待 Muse 处理的反向交接在列表与状态中附带 `respond_hint`，写明下一步要调用的接口，接入说明较旧的 Muse 也能照做。
 
