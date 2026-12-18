@@ -1,11 +1,14 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import {
   AlertTriangle,
   ArrowRight,
   Check,
+  ChevronDown,
+  ChevronUp,
   Clipboard,
   Copy,
+  FolderOpen,
   KeyRound,
   RefreshCw,
   ShieldCheck,
@@ -17,7 +20,9 @@ import { useLanguage, type Language, type Translate } from "@/lib/i18n";
 import { CopyLabel } from "@/components/copy-label";
 import { AgentBrandLogo } from "@/components/tasks/brand-logos";
 import type { Confirmation } from "@/components/feedback";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import {
   Card,
   CardAction,
@@ -295,6 +300,9 @@ export function LocalMcpPage({
   const autoRunTool: LocalCliTool | null =
     cliRunner?.auto_run_tool ?? availableCliTools[0]?.tool ?? null;
   const cliPermissionMode: CliPermissionMode = cliRunner?.permission_mode ?? "workspace_auto";
+  const isWindows = snapshot.platform === "windows";
+  const hasBrokenCustomCliPath = detectedCliTools.some((item) => Boolean(item.custom_path_error));
+  const hasAnyCustomCliPath = detectedCliTools.some((item) => Boolean(item.custom_path));
   const busy = Boolean(bridge.busy);
 
   const eligibleMuseCount = (snapshot.agent_tokens ?? []).filter(
@@ -304,6 +312,39 @@ export function LocalMcpPage({
   const [preset, setPreset] = useState<ClientPreset>("claude");
   const [mcpConfig, setMcpConfig] = useState<LocalMcpConfigView | null>(null);
   const [copiedKind, setCopiedKind] = useState<"config" | "brief" | "cli" | null>(null);
+  const [customPathsOpen, setCustomPathsOpen] = useState<boolean>(hasBrokenCustomCliPath);
+  const savedClaudePath =
+    detectedCliTools.find((item) => item.tool === "claude")?.custom_path ?? "";
+  const savedCodexPath =
+    detectedCliTools.find((item) => item.tool === "codex")?.custom_path ?? "";
+  const [pathDrafts, setPathDrafts] = useState<Record<LocalCliTool, string>>({
+    claude: savedClaudePath,
+    codex: savedCodexPath,
+  });
+  const prevSavedPathsRef = useRef<Record<LocalCliTool, string>>({
+    claude: savedClaudePath,
+    codex: savedCodexPath,
+  });
+  const [savingTool, setSavingTool] = useState<LocalCliTool | null>(null);
+  const [pickingTool, setPickingTool] = useState<LocalCliTool | null>(null);
+  const [toolErrors, setToolErrors] = useState<Partial<Record<LocalCliTool, string | null>>>({});
+
+  useEffect(() => {
+    const prev = prevSavedPathsRef.current;
+    if (prev.claude !== savedClaudePath || prev.codex !== savedCodexPath) {
+      setPathDrafts((current) => ({
+        claude: prev.claude !== savedClaudePath ? savedClaudePath : current.claude,
+        codex: prev.codex !== savedCodexPath ? savedCodexPath : current.codex,
+      }));
+      prevSavedPathsRef.current = { claude: savedClaudePath, codex: savedCodexPath };
+    }
+  }, [savedClaudePath, savedCodexPath]);
+
+  useEffect(() => {
+    if (hasBrokenCustomCliPath) {
+      setCustomPathsOpen(true);
+    }
+  }, [hasBrokenCustomCliPath]);
 
   useEffect(() => {
     if (!enabled || !isTauri()) {
@@ -371,6 +412,72 @@ export function LocalMcpPage({
       undefined,
       t("已完成本机工具检测"),
     );
+  };
+
+  const pickCliExecutable = async (tool: LocalCliTool) => {
+    if (!isTauri() || busy || savingTool !== null || pickingTool !== null) return;
+    setPickingTool(tool);
+    try {
+      const picked = await invoke<string | null>("pick_executable", {
+        kind: tool === "codex" ? "cli_codex" : "cli_claude",
+      });
+      if (picked) {
+        setPathDrafts((prev) => ({ ...prev, [tool]: picked }));
+        setToolErrors((prev) => ({ ...prev, [tool]: null }));
+      }
+    } catch (err) {
+      setToolErrors((prev) => ({
+        ...prev,
+        [tool]: diagnostic(err instanceof Error ? err.message : String(err)),
+      }));
+    } finally {
+      setPickingTool(null);
+    }
+  };
+
+  const saveCliPath = async (tool: LocalCliTool, label: string) => {
+    const draft = (pathDrafts[tool] ?? "").trim();
+    if (!draft) {
+      setToolErrors((prev) => ({ ...prev, [tool]: t("请先填写或选择可执行文件路径。") }));
+      return;
+    }
+    setSavingTool(tool);
+    setToolErrors((prev) => ({ ...prev, [tool]: null }));
+    try {
+      const res = await bridge.run(
+        t("正在验证并保存命令行路径"),
+        "set_agent_task_cli_path",
+        { tool, path: draft },
+        t("已保存 {0} 自定义路径", label),
+        false,
+      );
+      if (!res.ok) {
+        setToolErrors((prev) => ({ ...prev, [tool]: diagnostic(res.error) }));
+      }
+    } finally {
+      setSavingTool(null);
+    }
+  };
+
+  const clearCliPath = async (tool: LocalCliTool, label: string) => {
+    setSavingTool(tool);
+    setToolErrors((prev) => ({ ...prev, [tool]: null }));
+    try {
+      const res = await bridge.run(
+        t("正在恢复自动检测"),
+        "set_agent_task_cli_path",
+        { tool, path: null },
+        t("已恢复 {0} 自动检测", label),
+        false,
+      );
+      if (res.ok) {
+        setPathDrafts((prev) => ({ ...prev, [tool]: "" }));
+      } else {
+        setToolErrors((prev) => ({ ...prev, [tool]: diagnostic(res.error) }));
+      }
+    } finally {
+      setSavingTool(null);
+    }
   };
 
   const rotateToken = () => {
@@ -809,43 +916,216 @@ export function LocalMcpPage({
                     />
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/80 bg-muted/20 px-3 py-2 text-xs">
-                    <div className="flex flex-wrap items-center gap-3">
-                      {detectedCliTools.length > 0 ? (
-                        detectedCliTools.map((item) => (
-                          <span
-                            key={item.tool}
-                            title={item.executable ?? undefined}
-                            className="inline-flex items-center gap-1.5 text-muted-foreground"
-                          >
-                            <span
-                              className={`size-1.5 rounded-full ${item.available ? "bg-status-success" : "bg-muted-foreground/45"}`}
-                              aria-hidden="true"
-                            />
-                            <span className={item.available ? "text-foreground" : "text-muted-foreground"}>
-                              {item.label}
-                            </span>
-                            <span className="text-[11px] opacity-75">
-                              {item.available ? t("可用") : t("未安装")}
-                            </span>
+                  <div className="flex flex-col gap-2 rounded-lg border border-border/80 bg-muted/20 px-3 py-2 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-3">
+                        {detectedCliTools.length > 0 ? (
+                          detectedCliTools.map((item) => {
+                            const dotClass = item.available
+                              ? "bg-status-success"
+                              : item.custom_path_error
+                                ? "bg-status-warning"
+                                : "bg-muted-foreground/45";
+                            const statusLabel = item.available
+                              ? item.source === "custom"
+                                ? t("可用 · 自定义")
+                                : t("可用")
+                              : item.custom_path_error
+                                ? t("路径不可用")
+                                : t("未安装");
+                            return (
+                              <span
+                                key={item.tool}
+                                title={item.executable ?? item.custom_path ?? undefined}
+                                className="inline-flex items-center gap-1.5 text-muted-foreground"
+                              >
+                                <span
+                                  className={`size-1.5 rounded-full ${dotClass}`}
+                                  aria-hidden="true"
+                                />
+                                <span className={item.available ? "text-foreground" : "text-muted-foreground"}>
+                                  {item.label}
+                                </span>
+                                <span
+                                  className={`text-[11px] ${
+                                    item.custom_path_error ? "text-status-warning" : "opacity-75"
+                                  }`}
+                                >
+                                  {statusLabel}
+                                </span>
+                              </span>
+                            );
+                          })
+                        ) : (
+                          <span className="text-muted-foreground">
+                            {t("需先在本机安装 Claude Code 或 Codex 命令行工具，才支持自动拉起执行。")}
                           </span>
-                        ))
-                      ) : (
-                        <span className="text-muted-foreground">
-                          {t("需先在本机安装 Claude Code 或 Codex 命令行工具，才支持自动拉起执行。")}
-                        </span>
-                      )}
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1">
+                        {detectedCliTools.length > 0 ? (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                            disabled={busy}
+                            onClick={() => setCustomPathsOpen((open) => !open)}
+                          >
+                            {t("自定义路径")}
+                            {hasAnyCustomCliPath ? (
+                              <span
+                                className={`ml-1 size-1.5 rounded-full ${
+                                  hasBrokenCustomCliPath ? "bg-status-warning" : "bg-status-success"
+                                }`}
+                                aria-hidden="true"
+                              />
+                            ) : null}
+                            {customPathsOpen ? (
+                              <ChevronUp data-icon="inline-end" className="size-3" />
+                            ) : (
+                              <ChevronDown data-icon="inline-end" className="size-3" />
+                            )}
+                          </Button>
+                        ) : null}
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                          disabled={busy}
+                          onClick={refreshCliTools}
+                        >
+                          <RefreshCw data-icon="inline-start" className="size-3" />
+                          {t("重新检测")}
+                        </Button>
+                      </div>
                     </div>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 px-2 text-[11px] text-muted-foreground hover:text-foreground"
-                      disabled={busy}
-                      onClick={refreshCliTools}
-                    >
-                      <RefreshCw data-icon="inline-start" className="size-3" />
-                      {t("重新检测")}
-                    </Button>
+
+                    {customPathsOpen && detectedCliTools.length > 0 ? (
+                      <div className="flex flex-col gap-3 border-t border-border/60 pt-2.5">
+                        <p className="text-[11px] leading-relaxed text-muted-foreground">
+                          {t("便携版或未加入系统 PATH 的工具可在此直接指定底层命令行文件，保存前会自动验证可执行性。")}
+                        </p>
+                        {detectedCliTools.map((item) => {
+                          const savedCustom = item.custom_path ?? "";
+                          const draft = pathDrafts[item.tool] ?? "";
+                          const trimmedDraft = draft.trim();
+                          const isSavingThis = savingTool === item.tool;
+                          const isPickingThis = pickingTool === item.tool;
+                          const isBusyThis = busy || savingTool !== null || isPickingThis;
+                          const inlineError = toolErrors[item.tool] ?? item.custom_path_error ?? null;
+                          const placeholder =
+                            item.tool === "codex"
+                              ? isWindows
+                                ? "D:\\CodexPortable\\app\\resources\\codex.exe"
+                                : "/usr/local/bin/codex"
+                              : isWindows
+                                ? "C:\\Users\\you\\.local\\bin\\claude.exe"
+                                : "/usr/local/bin/claude";
+                          return (
+                            <div
+                              key={item.tool}
+                              className="flex flex-col gap-1.5 rounded-md border border-border/70 bg-background/60 p-2.5"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-2">
+                                  <span className="text-xs font-medium text-foreground">
+                                    {item.label}
+                                  </span>
+                                  {item.custom_path_error ? (
+                                    <Badge variant="warning" className="text-[10px]">
+                                      {t("路径不可用")}
+                                    </Badge>
+                                  ) : item.source === "custom" ? (
+                                    <Badge variant="outline" className="text-[10px]">
+                                      {t("自定义路径")}
+                                    </Badge>
+                                  ) : item.available ? (
+                                    <Badge variant="secondary" className="text-[10px]">
+                                      {t("自动检测")}
+                                    </Badge>
+                                  ) : null}
+                                </div>
+                                {item.available && item.executable ? (
+                                  <span
+                                    title={item.executable}
+                                    className="max-w-full truncate font-mono text-[11px] text-muted-foreground"
+                                  >
+                                    {t("当前使用：{0}", item.executable)}
+                                  </span>
+                                ) : null}
+                              </div>
+
+                              <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center">
+                                <Input
+                                  value={draft}
+                                  disabled={isBusyThis}
+                                  placeholder={placeholder}
+                                  className="h-8 flex-1 font-mono text-xs"
+                                  onChange={(e) => {
+                                    const next = e.target.value;
+                                    setPathDrafts((prev) => ({ ...prev, [item.tool]: next }));
+                                    if (toolErrors[item.tool]) {
+                                      setToolErrors((prev) => ({ ...prev, [item.tool]: null }));
+                                    }
+                                  }}
+                                />
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-8 px-2.5 text-xs"
+                                    disabled={isBusyThis}
+                                    onClick={() => void pickCliExecutable(item.tool)}
+                                  >
+                                    <FolderOpen data-icon="inline-start" className="size-3.5" />
+                                    {t("选择文件")}
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    className="h-8 px-2.5 text-xs"
+                                    disabled={
+                                      isBusyThis ||
+                                      !trimmedDraft ||
+                                      (trimmedDraft === savedCustom && !item.custom_path_error)
+                                    }
+                                    onClick={() => void saveCliPath(item.tool, item.label)}
+                                  >
+                                    {isSavingThis ? t("验证中…") : t("保存并验证")}
+                                  </Button>
+                                  {savedCustom ? (
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="ghost"
+                                      className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground"
+                                      disabled={isBusyThis}
+                                      onClick={() => void clearCliPath(item.tool, item.label)}
+                                    >
+                                      {t("恢复自动检测")}
+                                    </Button>
+                                  ) : null}
+                                </div>
+                              </div>
+
+                              {item.tool === "codex" ? (
+                                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                                  {t("请指向底层命令行程序而非桌面启动器（例如 Codex Desktop 便携包通常位于 resources\\codex.exe）。")}
+                                </p>
+                              ) : null}
+
+                              {inlineError ? (
+                                <p className="flex items-start gap-1.5 text-[11px] leading-relaxed text-status-warning">
+                                  <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                                  <span>{inlineError}</span>
+                                </p>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : null}
                   </div>
 
                   {availableCliTools.length > 0 ? (

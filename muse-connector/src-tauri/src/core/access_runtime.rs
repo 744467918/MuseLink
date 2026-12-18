@@ -73,6 +73,7 @@ struct AccessSettings {
 
 struct ActiveAccess {
     policy: Option<AccessPolicy>,
+    cached_network_aliases: Vec<String>,
     preserve_legacy_read_only: bool,
     tokens: Vec<LoadedAgentToken>,
     tokens_version: u64,
@@ -121,12 +122,32 @@ pub struct AuthorizedFolderNode {
     pub has_children: bool,
 }
 
+#[derive(Default)]
+struct DynamicWriteProtected {
+    search: Vec<PathBuf>,
+    cli: Vec<PathBuf>,
+}
+
+impl DynamicWriteProtected {
+    fn is_empty(&self) -> bool {
+        self.search.is_empty() && self.cli.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.search.len() + self.cli.len()
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        protected_path(path, &self.search) || protected_path(path, &self.cli)
+    }
+}
+
 pub(crate) struct AccessRuntime {
     settings_path: PathBuf,
     agent_tokens_path: PathBuf,
     protected: Vec<PathBuf>,
     write_protected: Vec<PathBuf>,
-    dynamic_write_protected: RwLock<Vec<PathBuf>>,
+    dynamic_write_protected: RwLock<DynamicWriteProtected>,
     search_excluded: Vec<PathBuf>,
     development_home: Option<PathBuf>,
     active: RwLock<ActiveAccess>,
@@ -363,10 +384,11 @@ impl AccessRuntime {
                 agent_tokens_path,
                 protected,
                 write_protected,
-                dynamic_write_protected: RwLock::new(Vec::new()),
+                dynamic_write_protected: RwLock::new(DynamicWriteProtected::default()),
                 search_excluded,
                 development_home,
                 active: RwLock::new(ActiveAccess {
+                    cached_network_aliases: compute_network_root_aliases(policy.as_ref()),
                     policy,
                     preserve_legacy_read_only,
                     tokens,
@@ -644,7 +666,7 @@ impl AccessRuntime {
         push_field(record.token_hash.as_bytes());
         let mut local_count = 0usize;
         for (alias, path) in &write_roots {
-            if !super::access::is_network_path(path) && read_roots.get(alias) == Some(path) {
+            if !policy.is_network_root_entry(alias, path) && read_roots.get(alias) == Some(path) {
                 push_field(alias.as_bytes());
                 push_field(path.as_os_str().as_encoded_bytes());
                 local_count += 1;
@@ -680,12 +702,14 @@ impl AccessRuntime {
             && record.enabled
             && principal.allows_exec()
             && write_roots.iter().any(|(alias, path)| {
-                !super::access::is_network_path(path) && read_roots.get(alias) == Some(path)
+                !policy.is_some_and(|p| p.is_network_root_entry(alias, path))
+                    && read_roots.get(alias) == Some(path)
             });
         let effective_agent_tasks = record.enabled
             && principal.allows_agent_tasks()
             && write_roots.iter().any(|(alias, path)| {
-                !super::access::is_network_path(path) && read_roots.get(alias) == Some(path)
+                !policy.is_some_and(|p| p.is_network_root_entry(alias, path))
+                    && read_roots.get(alias) == Some(path)
             });
         let mut union = BTreeSet::new();
         for alias in search_roots
@@ -717,7 +741,9 @@ impl AccessRuntime {
         push_field(record.muse_name.as_deref().unwrap_or_default().as_bytes());
         push_field(record.note.as_bytes());
         for (alias, path) in &write_roots {
-            if !super::access::is_network_path(path) && read_roots.get(alias) == Some(path) {
+            if !policy.is_some_and(|p| p.is_network_root_entry(alias, path))
+                && read_roots.get(alias) == Some(path)
+            {
                 push_field(alias.as_bytes());
                 push_field(path.as_os_str().as_encoded_bytes());
             }
@@ -1332,6 +1358,7 @@ impl AccessRuntime {
         if !principal.allows_exec() {
             return false;
         }
+        let policy = self.policy();
         let read = self
             .agent_roots_for(principal, Operation::Read)
             .unwrap_or_default();
@@ -1339,7 +1366,10 @@ impl AccessRuntime {
             .unwrap_or_default()
             .iter()
             .any(|(alias, path)| {
-                !super::access::is_network_path(path) && read.get(alias) == Some(path)
+                !policy
+                    .as_ref()
+                    .is_some_and(|p| p.is_network_root_entry(alias, path))
+                    && read.get(alias) == Some(path)
             })
     }
 
@@ -1347,11 +1377,15 @@ impl AccessRuntime {
         let (root_alias, _) = agent_tokens::split_root_scope(alias);
         let active = self.active.read().unwrap();
         active.policy.as_ref().is_some_and(|p| {
-            p.roots
-                .get(root_alias)
-                .or_else(|| p.network_roots.get(root_alias))
-                .is_some_and(|path| super::access::is_network_path(path))
+            p.network_roots.contains_key(root_alias)
+                || p.roots
+                    .get(root_alias)
+                    .is_some_and(|path| super::access::is_network_path(path))
         })
+    }
+
+    pub(crate) fn network_root_aliases(&self) -> Vec<String> {
+        self.active.read().unwrap().cached_network_aliases.clone()
     }
 
     /// Return `(exec_cwd_required_roots, network_roots)` visible to `principal` so
@@ -1362,6 +1396,7 @@ impl AccessRuntime {
         &self,
         principal: &AgentPrincipal,
     ) -> (Vec<String>, Vec<String>) {
+        let policy = self.policy();
         let mut combined = BTreeMap::new();
         for op in [Operation::Search, Operation::Read, Operation::Write] {
             if let Some(roots) = self.agent_roots_for(principal, op) {
@@ -1373,7 +1408,10 @@ impl AccessRuntime {
         let mut drive_roots = Vec::new();
         let mut network_roots = Vec::new();
         for (alias, path) in combined {
-            if super::access::is_network_path(&path) {
+            if policy
+                .as_ref()
+                .is_some_and(|p| p.is_network_root_entry(&alias, &path))
+            {
                 network_roots.push(alias);
             } else if super::access::is_drive_root(&path) {
                 drive_roots.push(alias);
@@ -1399,7 +1437,8 @@ impl AccessRuntime {
         }
         let mut combined = Vec::with_capacity(self.write_protected.len() + extra.len());
         combined.extend(self.write_protected.iter().cloned());
-        combined.extend(extra.iter().cloned());
+        combined.extend(extra.search.iter().cloned());
+        combined.extend(extra.cli.iter().cloned());
         combined
     }
 
@@ -1779,7 +1818,11 @@ impl AccessRuntime {
             return true;
         }
         let extra = self.dynamic_write_protected.read().unwrap();
-        protected_path(path, &extra)
+        extra.contains(path)
+    }
+
+    pub(crate) fn apply_cli_write_protection(&self, paths: Vec<PathBuf>) {
+        self.dynamic_write_protected.write().unwrap().cli = paths;
     }
 
     pub(crate) fn agent_listing_entry_allowed(&self, path: &Path) -> bool {
@@ -2021,8 +2064,10 @@ impl AccessRuntime {
             previous.roots_for(Operation::Search, &local)
                 != policy.roots_for(Operation::Search, &local)
         });
+        let next_network_aliases = compute_network_root_aliases(Some(&policy));
         self.invalidate_search(&mut access);
         access.policy = Some(policy);
+        access.cached_network_aliases = next_network_aliases;
         access.preserve_legacy_read_only = preserve_legacy_read_only;
         access.blocked = false;
         drop(access);
@@ -2064,8 +2109,8 @@ impl AccessRuntime {
             else {
                 return;
             };
-            // Never prewarm/crawl SMB network shares in the background.
-            roots.retain(|_, path| !super::access::is_network_path(path));
+            // Never prewarm/crawl SMB/NFS network shares in the background.
+            roots.retain(|alias, path| !policy.is_network_root_entry(alias, path));
             if roots.is_empty() {
                 return;
             }
@@ -2273,7 +2318,7 @@ impl AccessRuntime {
             // 立即停掉并回收托管 Everything / Spotlight 后台进程以释放内存。
             self.stop_search_engine();
         }
-        *self.dynamic_write_protected.write().unwrap() = protected;
+        self.dynamic_write_protected.write().unwrap().search = protected;
         *self.search_backend.write().unwrap() = normalized.clone();
         self.index.clear_external_pages();
         self.mixed_pages.clear();
@@ -2304,11 +2349,12 @@ impl AccessRuntime {
             .policy()
             .and_then(|policy| {
                 let local = self.operation_roots(&policy, Operation::Search);
-                policy.roots_for(Operation::Search, &local)
-            })
-            .map(|mut roots| {
-                roots.retain(|_, path| !super::access::is_network_path(path));
-                roots
+                policy
+                    .roots_for(Operation::Search, &local)
+                    .map(|mut roots| {
+                        roots.retain(|alias, path| !policy.is_network_root_entry(alias, path));
+                        roots
+                    })
             })
             .unwrap_or_default();
 
@@ -3422,6 +3468,19 @@ fn inside(path: &Path, root: &Path) -> bool {
 /// 仅对 MuseLink 自管的任务副本（`<home>/worktrees/<task_id>/...`，排除 `.git`）与
 /// 任务交接目录（`<home>/agent-tasks/tasks/<task_id>/handoff/...`）返回允许的只读根路径，
 /// 避免与受保护的根级凭证/配置文件混淆。
+fn compute_network_root_aliases(policy: Option<&AccessPolicy>) -> Vec<String> {
+    let Some(policy) = policy else {
+        return Vec::new();
+    };
+    let mut aliases: BTreeSet<String> = policy.network_roots.keys().cloned().collect();
+    for (alias, path) in &policy.roots {
+        if super::access::is_network_path(path) {
+            aliases.insert(alias.clone());
+        }
+    }
+    aliases.into_iter().collect()
+}
+
 fn resolve_managed_task_artifact_base(canonical: &Path, bridge_home: &Path) -> Option<PathBuf> {
     if let Ok(canon_wt) = std::fs::canonicalize(bridge_home.join("worktrees"))
         && let Ok(rel) = canonical.strip_prefix(&canon_wt)
@@ -5349,6 +5408,78 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(temp_png);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn dynamic_write_protection_keeps_search_and_cli_paths_independent() {
+        let base = std::env::temp_dir().join(format!(
+            "muse-dynamic-wp-{}",
+            crate::core::token::generate()
+        ));
+        let home = base.join("home");
+        let tools_dir = base.join("tools");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&tools_dir).unwrap();
+
+        let search_bin = tools_dir.join(if cfg!(windows) { "arke.cmd" } else { "arke.sh" });
+        let cli_bin = tools_dir.join(if cfg!(windows) {
+            "codex.cmd"
+        } else {
+            "codex.sh"
+        });
+        std::fs::write(&search_bin, "echo ok").unwrap();
+        std::fs::write(&cli_bin, "echo ok").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&search_bin, &cli_bin] {
+                let mut perms = std::fs::metadata(p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(p, perms).unwrap();
+            }
+        }
+
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        };
+        let (runtime, _) = AccessRuntime::open(&profile);
+
+        runtime.apply_cli_write_protection(vec![cli_bin.clone()]);
+        assert!(runtime.is_write_protected_path(&cli_bin));
+
+        // Applying search backend must NOT wipe CLI write protection.
+        let search_cfg = crate::profile::SearchBackendSettings {
+            mode: crate::profile::SearchBackendMode::ExternalCommand,
+            external: crate::profile::ExternalSearchConfig {
+                executable: search_bin.to_string_lossy().into_owned(),
+                args: vec![],
+                fallback_to_built_in: true,
+            },
+        };
+        runtime.apply_search_backend(search_cfg, true).unwrap();
+        assert!(runtime.is_write_protected_path(&cli_bin));
+        assert!(runtime.is_write_protected_path(&search_bin));
+
+        // Switching search backend back to BuiltIn must keep CLI write protection intact.
+        runtime
+            .apply_search_backend(
+                crate::profile::SearchBackendSettings {
+                    mode: crate::profile::SearchBackendMode::BuiltIn,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        assert!(runtime.is_write_protected_path(&cli_bin));
+        assert!(!runtime.is_write_protected_path(&search_bin));
+
+        // Clearing CLI write protection removes only CLI paths.
+        runtime.apply_cli_write_protection(Vec::new());
+        assert!(!runtime.is_write_protected_path(&cli_bin));
+
         let _ = std::fs::remove_dir_all(base);
     }
 }

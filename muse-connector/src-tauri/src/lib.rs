@@ -450,6 +450,14 @@ async fn set_agent_task_cli_settings(
         .await
 }
 #[tauri::command]
+async fn set_agent_task_cli_path(
+    tool: core::cli_runner::LocalCliTool,
+    path: Option<String>,
+    state: tauri::State<'_, Services>,
+) -> Result<Vec<core::cli_runner::DetectedCliTool>, String> {
+    state.set_agent_task_cli_path(tool, path).await
+}
+#[tauri::command]
 async fn refresh_local_cli_tools(
     state: tauri::State<'_, Services>,
 ) -> Result<Vec<core::cli_runner::DetectedCliTool>, String> {
@@ -991,17 +999,51 @@ async fn test_external_search(
 }
 #[tauri::command]
 async fn pick_executable(
+    kind: Option<String>,
     app: tauri::AppHandle,
     state: tauri::State<'_, Services>,
 ) -> Result<Option<String>, String> {
     let language = state.desktop_state().language;
     tauri::async_runtime::spawn_blocking(move || {
-        let dialog = app.dialog().file().set_title(language.text(
-            "选择外部搜索可执行文件",
-            "Choose external search executable",
-            "外部検索の実行ファイルを選択",
-            "외부 검색 실행 파일 선택",
-        ));
+        let title = match kind.as_deref() {
+            Some("cli_codex") => language.text(
+                "选择 Codex 命令行可执行文件",
+                "Choose Codex CLI executable",
+                "Codex CLI 実行ファイルを選択",
+                "Codex CLI 실행 파일 선택",
+            ),
+            Some("cli_claude") => language.text(
+                "选择 Claude Code 命令行可执行文件",
+                "Choose Claude Code CLI executable",
+                "Claude Code CLI 実行ファイルを選択",
+                "Claude Code CLI 실행 파일 선택",
+            ),
+            _ => language.text(
+                "选择外部搜索可执行文件",
+                "Choose external search executable",
+                "外部検索の実行ファイルを選択",
+                "외부 검색 실행 파일 선택",
+            ),
+        };
+        #[allow(unused_mut)]
+        let mut dialog = app.dialog().file().set_title(title);
+        #[cfg(windows)]
+        if matches!(kind.as_deref(), Some("cli_codex" | "cli_claude")) {
+            dialog = dialog
+                .add_filter(
+                    language.text(
+                        "可执行文件 (*.exe; *.cmd; *.bat)",
+                        "Executables (*.exe; *.cmd; *.bat)",
+                        "実行ファイル (*.exe; *.cmd; *.bat)",
+                        "실행 파일 (*.exe; *.cmd; *.bat)",
+                    ),
+                    &["exe", "cmd", "bat"],
+                )
+                .add_filter(
+                    language.text("所有文件", "All files", "すべてのファイル", "모든 파일"),
+                    &["*"],
+                );
+        }
         dialog
             .blocking_pick_file()
             .map(|p| {
@@ -1179,19 +1221,19 @@ async fn resolve_network_folder(
     let profile = state.profile.clone();
     let language = state.desktop_state().language;
     tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         {
             let _ = (path, existing, profile);
             return Err(language
                 .text(
-                    "网络共享文件夹目前仅支持 Windows",
-                    "Network shared folders are currently supported on Windows only",
-                    "ネットワーク共有フォルダーは現在 Windows のみ対応しています",
-                    "네트워크 공유 폴더는 현재 Windows에서만 지원됩니다",
+                    "网络共享文件夹目前支持 Windows 与 macOS",
+                    "Network shared folders are currently supported on Windows and macOS",
+                    "ネットワーク共有フォルダーは現在 Windows と macOS に対応しています",
+                    "네트워크 공유 폴더는 현재 Windows와 macOS에서 지원됩니다",
                 )
                 .to_owned());
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             if profile.is_development() {
                 return Err(language
@@ -1205,26 +1247,48 @@ async fn resolve_network_folder(
             }
             let trimmed = path.trim().trim_matches('"').trim();
             if trimmed.is_empty() {
-                return Err(language
-                    .text(
-                        "请输入网络共享路径（例如 \\\\server\\share\\folder）",
-                        "Enter a network share path (for example \\\\server\\share\\folder)",
-                        "ネットワーク共有パスを入力してください（例: \\\\server\\share\\folder）",
-                        "네트워크 공유 경로를 입력하세요(예: \\\\server\\share\\folder)",
-                    )
-                    .to_owned());
+                return Err(if cfg!(target_os = "macos") {
+                    language
+                        .text(
+                            "请输入已挂载的网络共享路径（例如 /Volumes/Share/folder）",
+                            "Enter a mounted network share path (for example /Volumes/Share/folder)",
+                            "マウント済みのネットワーク共有パスを入力してください（例: /Volumes/Share/folder）",
+                            "마운트된 네트워크 공유 경로를 입력하세요(예: /Volumes/Share/folder)",
+                        )
+                        .to_owned()
+                } else {
+                    language
+                        .text(
+                            "请输入网络共享路径（例如 \\\\server\\share\\folder）",
+                            "Enter a network share path (for example \\\\server\\share\\folder)",
+                            "ネットワーク共有パスを入力してください（例: \\\\server\\share\\folder）",
+                            "네트워크 공유 경로를 입력하세요(예: \\\\server\\share\\folder)",
+                        )
+                        .to_owned()
+                });
             }
             let candidate = std::path::PathBuf::from(trimmed);
             let normalized = core::access::normalize_network_root(&candidate);
             if !core::access::is_network_path(&normalized) {
-                return Err(language
-                    .text(
-                        "请输入有效的 UNC 网络路径（如 \\\\server\\share\\folder）或已映射的网络盘符路径",
-                        "Enter a valid UNC network path (such as \\\\server\\share\\folder) or a mapped network drive path",
-                        "有効な UNC ネットワークパス（例: \\\\server\\share\\folder）または割り当て済みネットワークドライブのパスを入力してください",
-                        "유효한 UNC 네트워크 경로(예: \\\\server\\share\\folder) 또는 연결된 네트워크 드라이브 경로를 입력하세요",
-                    )
-                    .to_owned());
+                return Err(if cfg!(target_os = "macos") {
+                    language
+                        .text(
+                            "请输入已挂载的网络共享目录路径（例如 SMB / NFS / WebDAV 挂载在 /Volumes/... 下的目录）",
+                            "Enter a mounted network share folder path (for example an SMB, NFS, or WebDAV volume under /Volumes/...)",
+                            "マウント済みのネットワーク共有フォルダーパスを入力してください（例: /Volumes/... 配下の SMB / NFS / WebDAV ボリューム）",
+                            "마운트된 네트워크 공유 폴더 경로를 입력하세요(예: /Volumes/... 아래의 SMB / NFS / WebDAV 볼륨)",
+                        )
+                        .to_owned()
+                } else {
+                    language
+                        .text(
+                            "请输入有效的 UNC 网络路径（如 \\\\server\\share\\folder）或已映射的网络盘符路径",
+                            "Enter a valid UNC network path (such as \\\\server\\share\\folder) or a mapped network drive path",
+                            "有効な UNC ネットワークパス（例: \\\\server\\share\\folder）または割り当て済みネットワークドライブのパスを入力してください",
+                            "유효한 UNC 네트워크 경로(예: \\\\server\\share\\folder) 또는 연결된 네트워크 드라이브 경로를 입력하세요",
+                        )
+                        .to_owned()
+                });
             }
             if !normalized.is_dir() {
                 return Err(language
@@ -2054,6 +2118,63 @@ async fn cloudflare_action(
         )),
     }
 }
+fn stage_connect_error_message(agent_mode: bool, tailnet_only: bool, is_windows: bool) -> String {
+    let base = if agent_mode {
+        if tailnet_only {
+            profile::msg(
+                "本机自检未能确认 Tailnet 入口（常见于本机代理/VPN 分流或回环限制，不代表对端不可达），请直接由 Muse 实测",
+                "Local self-check could not confirm the tailnet entry (often due to local proxy/VPN routing or loopback limits, not peer unreachability); verify directly from Muse",
+                "ローカル自己チェックで Tailnet エントリを確認できませんでした（ローカルのプロキシ／VPN ルーティングやループバック制限によることが多く、外部から到達不能とは限りません）。Muse から直接接続して確認してください",
+                "로컬 자가 진단으로 Tailnet 진입점을 확인하지 못했습니다(로컬 프록시/VPN 라우팅이나 루프백 제한 때문인 경우가 많으며 원격 접속 불가를 의미하지 않습니다). Muse에서 직접 연결해 확인하세요",
+            )
+        } else {
+            profile::msg(
+                "本机自检未能确认公网入口（常见于本机代理/VPN 或路由器不支持回流，不代表对端不可达），请直接由 Muse 实测",
+                "Local self-check could not confirm the public entry (often due to local proxy/VPN or lack of NAT hairpinning, not peer unreachability); verify directly from Muse",
+                "ローカル自己チェックで公開エントリを確認できませんでした（ローカルのプロキシ／VPN やルーターのヘアピン非対応によることが多く、外部から到達不能とは限りません）。Muse から直接接続して確認してください",
+                "로컬 자가 진단으로 공용 진입점을 확인하지 못했습니다(로컬 프록시/VPN 또는 라우터 NAT 헤어핀 미지원 때문인 경우가 많으며 원격 접속 불가를 의미하지 않습니다). Muse에서 직접 연결해 확인하세요",
+            )
+        }
+    } else if tailnet_only {
+        profile::msg(
+            "Tailnet 请求失败，请检查 Tailscale 登录、DNS 和证书",
+            "The tailnet request failed; check the Tailscale sign-in, DNS, and certificate",
+            "Tailnet へのリクエストに失敗しました。Tailscale のサインイン、DNS、証明書を確認してください",
+            "Tailnet 요청에 실패했습니다. Tailscale 로그인, DNS, 인증서를 확인하세요",
+        )
+    } else {
+        profile::msg(
+            "公网请求失败，请检查网络、DNS 和证书",
+            "The public request failed; check the network, DNS, and certificate",
+            "パブリックへのリクエストに失敗しました。ネットワーク、DNS、証明書を確認してください",
+            "공용 요청에 실패했습니다. 네트워크, DNS, 인증서를 확인하세요",
+        )
+    };
+
+    let loopback_hint = if is_windows {
+        profile::msg(
+            "若 Muse 端也无法访问，先运行 ping 127.0.0.1 检查本机回环；若回环不通，可用管理员权限关闭再重新开启 Windows 防火墙以重建 WFP 过滤表。",
+            "If Muse cannot reach it either, run ping 127.0.0.1 first to check loopback; if loopback fails, toggle Windows Firewall off and back on as administrator to rebuild the WFP filter table.",
+            "Muse 側からも到達できない場合は、まず ping 127.0.0.1 でローカルループバックを確認し、疎通しない場合は管理者権限で Windows ファイアウォールをオフ→オンにして WFP フィルターテーブルを再構築してください。",
+            "Muse 쪽에서도 연결되지 않으면 먼저 ping 127.0.0.1로 로컬 루프백을 확인하고, 루프백 자체가 응답하지 않으면 관리자 권한으로 Windows 방화벽을 껐다가 다시 켜서 WFP 필터 테이블을 재구성하세요.",
+        )
+    } else {
+        profile::msg(
+            "若 Muse 端也无法访问，请先运行 ping 127.0.0.1 检查本机回环。",
+            "If Muse cannot reach it either, run ping 127.0.0.1 first to check local loopback.",
+            "Muse 側からも到達できない場合は、まず ping 127.0.0.1 でローカルループバックを確認してください。",
+            "Muse 쪽에서도 연결되지 않으면 먼저 ping 127.0.0.1로 로컬 루프백을 확인하세요.",
+        )
+    };
+
+    let trimmed_base = base.trim_end_matches(['。', '.']);
+    let sep = match profile::current_language() {
+        profile::Language::Chinese | profile::Language::Japanese => "。",
+        profile::Language::English | profile::Language::Korean => ". ",
+    };
+    format!("{trimmed_base}{sep}{loopback_hint}")
+}
+
 #[tauri::command]
 async fn test_public_connection(
     agent: Option<bool>,
@@ -2163,29 +2284,11 @@ async fn test_public_connection(
             .send()
             .await
             .map_err(|err| {
-                let msg = if agent_context.is_some() {
-                    pick2(
-                        "本机自检未能确认 Tailnet 入口（常见于本机代理/VPN 分流或回环限制，不代表对端不可达），请直接由 Muse 实测",
-                        "Local self-check could not confirm the tailnet entry (often due to local proxy/VPN routing or loopback limits, not peer unreachability); verify directly from Muse",
-                        "ローカル自己チェックで Tailnet エントリを確認できませんでした（ローカルのプロキシ／VPN ルーティングやループバック制限によることが多く、外部から到達不能とは限りません）。Muse から直接接続して確認してください",
-                        "로컬 자가 진단으로 Tailnet 진입점을 확인하지 못했습니다(로컬 프록시/VPN 라우팅이나 루프백 제한 때문인 경우가 많으며 원격 접속 불가를 의미하지 않습니다). Muse에서 직접 연결해 확인하세요",
-                        "本机自检未能确认公网入口（常见于本机代理/VPN 或路由器不支持回流，不代表对端不可达），请直接由 Muse 实测",
-                        "Local self-check could not confirm the public entry (often due to local proxy/VPN or lack of NAT hairpinning, not peer unreachability); verify directly from Muse",
-                        "ローカル自己チェックで公開エントリを確認できませんでした（ローカルのプロキシ／VPN やルーターのヘアピン非対応によることが多く、外部から到達不能とは限りません）。Muse から直接接続して確認してください",
-                        "로컬 자가 진단으로 공용 진입점을 확인하지 못했습니다(로컬 프록시/VPN 또는 라우터 NAT 헤어핀 미지원 때문인 경우가 많으며 원격 접속 불가를 의미하지 않습니다). Muse에서 직접 연결해 확인하세요",
-                    )
-                } else {
-                    pick2(
-                        "Tailnet 请求失败，请检查 Tailscale 登录、DNS 和证书",
-                        "The tailnet request failed; check the Tailscale sign-in, DNS, and certificate",
-                        "Tailnet へのリクエストに失敗しました。Tailscale のサインイン、DNS、証明書を確認してください",
-                        "Tailnet 요청에 실패했습니다. Tailscale 로그인, DNS, 인증서를 확인하세요",
-                        "公网请求失败，请检查网络、DNS 和证书",
-                        "The public request failed; check the network, DNS, and certificate",
-                        "パブリックへのリクエストに失敗しました。ネットワーク、DNS、証明書を確認してください",
-                        "공용 요청에 실패했습니다. 네트워크, DNS, 인증서를 확인하세요",
-                    )
-                };
+                let msg = stage_connect_error_message(
+                    agent_context.is_some(),
+                    tailnet_only,
+                    cfg!(windows),
+                );
                 (
                     msg,
                     format!(
@@ -2534,6 +2637,39 @@ mod updater_tests {
         assert!(visibility.set_visible(true));
         assert!(visibility.set_visible(false));
         assert!(!visibility.is_visible());
+    }
+
+    #[test]
+    fn stage_connect_error_message_guides_loopback_and_windows_wfp() {
+        for lang in [
+            profile::Language::Chinese,
+            profile::Language::English,
+            profile::Language::Japanese,
+            profile::Language::Korean,
+        ] {
+            profile::set_current_language(lang);
+            let win_msg = stage_connect_error_message(true, true, true);
+            assert!(
+                win_msg.contains("ping 127.0.0.1"),
+                "lang={lang:?} msg={win_msg}"
+            );
+            assert!(win_msg.contains("WFP"), "lang={lang:?} msg={win_msg}");
+            assert!(
+                !win_msg.contains("。。") && !win_msg.contains(".."),
+                "lang={lang:?} msg={win_msg}"
+            );
+
+            let unix_msg = stage_connect_error_message(false, false, false);
+            assert!(
+                unix_msg.contains("ping 127.0.0.1"),
+                "lang={lang:?} msg={unix_msg}"
+            );
+            assert!(!unix_msg.contains("WFP"), "lang={lang:?} msg={unix_msg}");
+            assert!(
+                !unix_msg.contains("。。") && !unix_msg.contains(".."),
+                "lang={lang:?} msg={unix_msg}"
+            );
+        }
     }
 }
 
@@ -3152,6 +3288,7 @@ pub fn run() {
             unblock_agent_task,
             cancel_agent_task,
             set_agent_task_cli_settings,
+            set_agent_task_cli_path,
             refresh_local_cli_tools,
             run_agent_task_with_cli,
             stop_agent_task_cli_run,

@@ -98,6 +98,13 @@ impl AccessPolicy {
         }
     }
 
+    /// 判断给定 `(alias, path)` 是否为网络根目录：
+    /// 除了实时 `is_network_path(path)` 探测（Windows UNC、macOS `statfs` 远程挂载卷），
+    /// 已登记在 `network_roots` 中的别名在 macOS 卸载离线期间仍保持网络根属性，避免误判为本地卷。
+    pub(crate) fn is_network_root_entry(&self, alias: &str, path: &Path) -> bool {
+        self.network_roots.contains_key(alias) || is_network_path(path)
+    }
+
     pub fn grant(&self, operation: Operation) -> GrantScope {
         match operation {
             Operation::Search => self.search,
@@ -481,10 +488,10 @@ fn is_valid_root_alias(alias: &str) -> bool {
 
 fn is_preserved_network_path(path: &Path, saved: Option<&AccessPolicy>) -> bool {
     saved.is_some_and(|prev| {
-        prev.roots
+        prev.network_roots
             .values()
-            .chain(prev.network_roots.values())
-            .any(|existing| {
+            .any(|existing| within(path, existing) && within(existing, path))
+            || prev.roots.values().any(|existing| {
                 is_network_path(existing) && within(path, existing) && within(existing, path)
             })
     })
@@ -608,7 +615,7 @@ fn validate_network_root_entry(
             "네트워크 폴더 별칭이 기존 디스크 또는 폴더와 충돌합니다",
         ));
     }
-    if !is_directory_path(path) || !is_network_path(path) {
+    if !is_directory_path(path) {
         return Err(crate::profile::msg(
             "附加网络目录必须是有效的网络共享路径",
             "An additional network folder must be a valid network share path",
@@ -620,7 +627,30 @@ fn validate_network_root_entry(
         return Err(ERR_PROTECTED.to_string());
     }
     if allow_offline_network || is_preserved_network_path(path, saved) {
+        // Windows UNC shares remain recognizable by prefix even when offline.
+        // On macOS, an unmounted `/Volumes/<Share>` disappears from `statfs`; if the path
+        // currently exists on disk, still verify via `statfs` that it is not a local volume.
+        #[cfg(target_os = "macos")]
+        let offline_allowed = is_network_path(path) || !path.exists();
+        #[cfg(not(target_os = "macos"))]
+        let offline_allowed = is_network_path(path);
+        if !offline_allowed {
+            return Err(crate::profile::msg(
+                "附加网络目录必须是有效的网络共享路径",
+                "An additional network folder must be a valid network share path",
+                "追加ネットワークフォルダーは有効なネットワーク共有パスである必要があります",
+                "추가 네트워크 폴더는 유효한 네트워크 공유 경로여야 합니다",
+            ));
+        }
         return Ok(());
+    }
+    if !is_network_path(path) {
+        return Err(crate::profile::msg(
+            "附加网络目录必须是有效的网络共享路径",
+            "An additional network folder must be a valid network share path",
+            "追加ネットワークフォルダーは有効なネットワーク共有パスである必要があります",
+            "추가 네트워크 폴더는 유효한 네트워크 공유 경로여야 합니다",
+        ));
     }
     if !path.is_dir() {
         return Err(crate::profile::msg(
@@ -746,6 +776,83 @@ fn long_path_spelling(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// macOS `<sys/mount.h>` `MNT_LOCAL` flag (`0x0000_1000`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MACOS_MNT_LOCAL: u32 = 0x0000_1000;
+
+/// 纯逻辑判定：根据 macOS `statfs.f_fstypename` 与 `f_flags` 判断挂载卷是否为网络文件系统。
+/// - 明确识别 `smbfs` / `nfs` / `afpfs` / `webdav` / `cifs` / `ftp` / `ncpfs` / `sshfs` / `davfs` / `acfs` / `cvfs`；
+/// - 带 `MNT_LOCAL` 的卷一律视为本机卷（APFS / HFS+ / ExFAT / MSDOS / NTFS 等）；
+/// - 其余无 `MNT_LOCAL` 标志但非已知本地虚拟/FUSE 文件系统的卷保守判为网络卷。
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_macos_network_fstype(fstype: &str, flags: u32) -> bool {
+    let lower = fstype.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if matches!(
+        lower.as_str(),
+        "smbfs"
+            | "nfs"
+            | "afpfs"
+            | "webdav"
+            | "cifs"
+            | "ftp"
+            | "ncpfs"
+            | "sshfs"
+            | "davfs"
+            | "acfs"
+            | "cvfs"
+    ) {
+        return true;
+    }
+    if flags & MACOS_MNT_LOCAL != 0 {
+        return false;
+    }
+    !matches!(
+        lower.as_str(),
+        "devfs"
+            | "autofs"
+            | "volfs"
+            | "fdesc"
+            | "nullfs"
+            | "synthfs"
+            | "lifs"
+            | "tmpfs"
+            | "apfs"
+            | "hfs"
+            | "exfat"
+            | "msdos"
+            | "ntfs"
+            | "udf"
+            | "cd9660"
+            | "macfuse"
+            | "osxfuse"
+            | "fusefs"
+            | "fuse-t"
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn statfs_probe_path(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut current = path;
+    loop {
+        if current.exists() {
+            return Some(current.to_path_buf());
+        }
+        let parent = current.parent()?;
+        // Never fall back across `/Volumes` or `/` onto the local root volume,
+        // otherwise an unmounted `/Volumes/MyNAS/sub` would be misclassified as local APFS.
+        if parent == Path::new("/") || parent == Path::new("/Volumes") {
+            return None;
+        }
+        current = parent;
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn is_network_path(path: &Path) -> bool {
     use std::path::{Component, Prefix};
@@ -756,7 +863,27 @@ pub(crate) fn is_network_path(path: &Path) -> bool {
     )
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn is_network_path(path: &Path) -> bool {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    let Some(probe) = statfs_probe_path(path) else {
+        return false;
+    };
+    let Ok(c_path) = CString::new(probe.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return false;
+    }
+    let fstype = unsafe { CStr::from_ptr(stat.f_fstypename.as_ptr()) }.to_string_lossy();
+    is_macos_network_fstype(&fstype, stat.f_flags)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn is_network_path(_path: &Path) -> bool {
     false
 }
@@ -786,7 +913,18 @@ pub(crate) fn normalize_network_root(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(crate) fn normalize_network_root(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        PathBuf::from("/")
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 pub(crate) fn normalize_network_root(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
@@ -913,6 +1051,10 @@ pub(crate) fn reject_network_root_reparse(root: &Path) -> Result<(), &'static st
         .skip(1)
         .take_while(|path| path.is_absolute())
     {
+        #[cfg(target_os = "macos")]
+        if matches!(ancestor.to_str(), Some("/etc" | "/tmp" | "/var")) {
+            continue;
+        }
         match ancestor.symlink_metadata() {
             Ok(metadata) if is_reparse(&metadata) => return Err(ERR_REPARSE),
             Ok(_) => (),
@@ -1542,5 +1684,32 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn macos_network_fstype_distinguishes_remote_shares_from_local_volumes() {
+        for remote in ["smbfs", "SMBFS", "nfs", "afpfs", "webdav", "cifs", "sshfs"] {
+            assert!(
+                is_macos_network_fstype(remote, 0),
+                "expected {remote} to be classified as network volume"
+            );
+            // Even if flags carry MNT_LOCAL unexpectedly, explicit network fstypes stay remote.
+            assert!(is_macos_network_fstype(remote, MACOS_MNT_LOCAL));
+        }
+        for local in ["apfs", "hfs", "exfat", "msdos", "ntfs"] {
+            assert!(
+                !is_macos_network_fstype(local, MACOS_MNT_LOCAL),
+                "expected local {local} to stay local"
+            );
+        }
+        for virtual_or_local_fuse in ["devfs", "autofs", "volfs", "macfuse", "fuse-t"] {
+            assert!(
+                !is_macos_network_fstype(virtual_or_local_fuse, 0),
+                "expected {virtual_or_local_fuse} not to be misclassified as network share"
+            );
+        }
+        assert!(!is_macos_network_fstype("", 0));
+        // Unknown non-local filesystem without MNT_LOCAL fails safe as network volume.
+        assert!(is_macos_network_fstype("customnetfs", 0));
     }
 }

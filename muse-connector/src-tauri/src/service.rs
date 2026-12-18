@@ -14,6 +14,8 @@ use crate::core::{
     audit::{Audit, AuditEntry, RuntimeLogCategory, now_iso},
     cli_runner::{
         CliPermissionMode, CliRunView, CliRunner, CliRunnerSnapshot, DetectedCliTool, LocalCliTool,
+        MAX_CONCURRENT_AUTO_RUNS, probe_custom_cli_executable, protected_cli_write_paths,
+        validate_custom_cli_path,
     },
     config::BridgeConfig,
     exec_runtime::{
@@ -129,6 +131,7 @@ pub struct Snapshot {
     pub fresh_setup: bool,
     pub setup_error: Option<String>,
     pub file_access_warnings: Vec<String>,
+    pub file_access_network_aliases: Vec<String>,
     pub file_token_version: Option<String>,
     pub home: String,
     pub config: BridgeConfig,
@@ -209,6 +212,7 @@ pub struct ServiceController {
     fresh_setup: bool,
     setup_error: RwLock<Option<String>>,
     tools: std::sync::Mutex<Option<(Instant, Value)>>,
+    snapshot_io_cache: std::sync::Mutex<Option<(Instant, Option<bool>, Option<String>, u64)>>,
     tailscale_preflight: std::sync::Mutex<Option<(Instant, crate::tunnel::TailscalePreflight)>>,
     last_peer_notify: std::sync::Mutex<Option<Instant>>,
     snapshot_revision: std::sync::Mutex<u64>,
@@ -381,6 +385,7 @@ impl ServiceController {
         );
         access.attach_runtime_logs(logs.clone());
         let _ = access.apply_search_backend(desktop.search_backend.clone(), false);
+        access.apply_cli_write_protection(protected_cli_write_paths(&desktop.agent_task_cli_paths));
         if let Some(err) = setup_error
             .as_deref()
             .filter(|m| !(fresh_setup && *m == select_open_dir.as_str()))
@@ -439,9 +444,12 @@ impl ServiceController {
             ..Default::default()
         });
         let status_for_cli = status.clone();
-        let cli_runner = Arc::new(CliRunner::new(Arc::new(move || {
-            status_for_cli.send_modify(|_| {});
-        })));
+        let cli_runner = Arc::new(CliRunner::new(
+            desktop.agent_task_cli_paths.clone(),
+            Arc::new(move || {
+                status_for_cli.send_modify(|_| {});
+            }),
+        ));
         let controller = Arc::new(Self {
             profile,
             api,
@@ -471,6 +479,7 @@ impl ServiceController {
             fresh_setup,
             setup_error: RwLock::new(setup_error),
             tools: std::sync::Mutex::new(None),
+            snapshot_io_cache: std::sync::Mutex::new(None),
             tailscale_preflight: std::sync::Mutex::new(None),
             last_peer_notify: std::sync::Mutex::new(None),
             snapshot_revision: std::sync::Mutex::new(0),
@@ -487,7 +496,18 @@ impl ServiceController {
             controller.agent_tasks.set_on_change(Arc::new(move || {
                 if let Some(ctrl) = weak_tasks.upgrade() {
                     ctrl.exec.bump_external_event();
+                    ctrl.reconcile_terminal_cli_runs();
                     ctrl.schedule_auto_cli_dispatch();
+                }
+            }));
+        }
+        {
+            let weak_cli = Arc::downgrade(&controller);
+            controller.cli_runner.set_on_finished(Arc::new(move || {
+                if let Some(ctrl) = weak_cli.upgrade() {
+                    tauri::async_runtime::spawn(async move {
+                        ctrl.schedule_auto_cli_dispatch();
+                    });
                 }
             }));
         }
@@ -509,9 +529,32 @@ impl ServiceController {
     }
     pub fn snapshot(&self) -> Snapshot {
         // Gather slow/external diagnostics (SCM, disk stats, PATH tool checks)
-        // outside `snapshot_revision` so main-thread / Tokio callers never stall
-        // behind slow I/O while keeping fast in-memory state strictly ordered.
-        let ntfs_search_service = self.access.ntfs_search_service();
+        // outside `snapshot_revision` with a short TTL cache so fast polling
+        // never hammers Windows SCM or enumerates log directories repeatedly.
+        const SNAPSHOT_IO_TTL: Duration = Duration::from_secs(15);
+        let (ntfs_search_service, suggested_device_name, log_bytes) = {
+            let cached = self
+                .snapshot_io_cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|(at, _, _, _)| at.elapsed() < SNAPSHOT_IO_TTL)
+                .map(|(_, ntfs, dev, bytes)| (*ntfs, dev.clone(), *bytes));
+            if let Some(hit) = cached {
+                hit
+            } else {
+                let ntfs = self.access.ntfs_search_service();
+                let dev = suggested_device_name();
+                let bytes = self
+                    .api
+                    .audit()
+                    .disk_bytes()
+                    .saturating_add(self.logs.disk_bytes());
+                *self.snapshot_io_cache.lock().unwrap() =
+                    Some((Instant::now(), ntfs, dev.clone(), bytes));
+                (ntfs, dev, bytes)
+            }
+        };
         let service_running = ntfs_search_service == Some(true);
         if service_running && !self.ntfs_service_observed.swap(true, Ordering::AcqRel) {
             self.prewarm_file_search();
@@ -519,13 +562,7 @@ impl ServiceController {
             self.ntfs_service_observed.store(false, Ordering::Release);
         }
         let index_status = self.access.index_status();
-        let suggested_device_name = suggested_device_name();
         let dependencies = self.tool_status();
-        let log_bytes = self
-            .api
-            .audit()
-            .disk_bytes()
-            .saturating_add(self.logs.disk_bytes());
         let file_token_version_if_legacy =
             if self.api.legacy_api_enabled() && self.initialized.load(Ordering::Relaxed) {
                 token::file_version(&self.api.paths().token)
@@ -552,6 +589,7 @@ impl ServiceController {
             pending_connection_switch,
             remote_approval,
             file_access_warnings,
+            file_access_network_aliases,
             config,
             desktop,
             status,
@@ -579,6 +617,7 @@ impl ServiceController {
             let pending_connection_switch = self.connection_switch.pending_view();
             let remote_approval = self.remote_approval.snapshot();
             let file_access_warnings = self.access.load_warnings_snapshot();
+            let file_access_network_aliases = self.access.network_root_aliases();
             let config = self.api.file_view();
             let desktop = self.desktop_state();
             let status = self.status();
@@ -606,6 +645,7 @@ impl ServiceController {
                 pending_connection_switch,
                 remote_approval,
                 file_access_warnings,
+                file_access_network_aliases,
                 config,
                 desktop,
                 status,
@@ -665,6 +705,7 @@ impl ServiceController {
             remote_approval,
             setup_error,
             file_access_warnings,
+            file_access_network_aliases,
             file_token_version: if legacy_active {
                 file_token_version_if_legacy
             } else {
@@ -1616,7 +1657,7 @@ impl ServiceController {
         self.history.close(None);
         let api = self.api.clone();
         let runtime = self.logs.clone();
-        match scope {
+        let outcome = match scope {
             ClearLogsScope::All => tokio::task::spawn_blocking(move || {
                 let audit = api.audit().prepare_clear()?;
                 let logs = runtime.prepare_clear()?;
@@ -1651,7 +1692,11 @@ impl ServiceController {
                     )
                 })?
             }
+        };
+        if outcome.is_ok() {
+            *self.snapshot_io_cache.lock().unwrap() = None;
         }
+        outcome
     }
 
     pub async fn rebuild_search_index(&self) -> Result<(), String> {
@@ -2785,20 +2830,31 @@ impl ServiceController {
         permission_mode: CliPermissionMode,
     ) -> Result<(), String> {
         let mut next = self.desktop_state();
-        let resolved_tool = auto_run_tool.or_else(|| {
-            self.cli_runner
-                .detected_tools()
-                .into_iter()
-                .find(|t| t.available)
-                .map(|t| t.tool)
-        });
-        if auto_run_enabled && resolved_tool.is_none() {
-            return Err(msg(
-                "未检测到已安装的 Claude Code 或 Codex 命令行工具",
-                "Neither Claude Code nor Codex CLI was detected on this computer",
-                "Claude Code または Codex CLI が見つかりませんでした",
-                "이 컴퓨터에서 Claude Code 또는 Codex CLI를 찾지 못했습니다",
-            ));
+        let detected = self.cli_runner.detected_tools();
+        let resolved_tool =
+            auto_run_tool.or_else(|| detected.iter().find(|t| t.available).map(|t| t.tool));
+        if auto_run_enabled {
+            let Some(chosen) = resolved_tool else {
+                return Err(msg(
+                    "未检测到已安装的 Claude Code 或 Codex 命令行工具",
+                    "Neither Claude Code nor Codex CLI was detected on this computer",
+                    "Claude Code または Codex CLI が見つかりませんでした",
+                    "이 컴퓨터에서 Claude Code 또는 Codex CLI를 찾지 못했습니다",
+                ));
+            };
+            if let Some(item) = detected.iter().find(|t| t.tool == chosen)
+                && !item.available
+            {
+                if let Some(ref err) = item.custom_path_error {
+                    return Err(err.clone());
+                }
+                return Err(msg(
+                    "选定的命令行工具当前不可用，请检查安装或自定义路径",
+                    "The selected CLI tool is currently unavailable; check its installation or custom path",
+                    "選択された CLI ツールは現在利用できません。インストール状態またはカスタムパスを確認してください",
+                    "선택한 CLI 도구를 현재 사용할 수 없습니다. 설치 상태나 사용자 지정 경로를 확인하세요",
+                ));
+            }
         }
         next.agent_task_auto_run_enabled = auto_run_enabled;
         next.agent_task_auto_run_tool = resolved_tool;
@@ -2810,6 +2866,70 @@ impl ServiceController {
             self.schedule_auto_cli_dispatch();
         }
         Ok(())
+    }
+
+    pub async fn set_agent_task_cli_path(
+        &self,
+        tool: LocalCliTool,
+        path: Option<String>,
+    ) -> Result<Vec<DetectedCliTool>, String> {
+        let trimmed = path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let probe_summary = if let Some(ref raw) = trimmed {
+            let raw_owned = raw.clone();
+            let valid_path =
+                tauri::async_runtime::spawn_blocking(move || validate_custom_cli_path(&raw_owned))
+                    .await
+                    .map_err(|_| "failed to validate CLI path".to_owned())??;
+            probe_custom_cli_executable(tool, &valid_path).await?
+        } else {
+            None
+        };
+
+        let mut next = self.desktop_state();
+        if let Some(ref custom) = trimmed {
+            next.agent_task_cli_paths.insert(tool, custom.clone());
+        } else {
+            next.agent_task_cli_paths.remove(&tool);
+        }
+        self.profile.save_desktop(&next)?;
+        let saved_paths = next.agent_task_cli_paths.clone();
+        let should_dispatch =
+            next.agent_task_auto_run_enabled && next.agent_task_auto_run_tool == Some(tool);
+        *self.desktop.write().unwrap() = next;
+        self.access
+            .apply_cli_write_protection(protected_cli_write_paths(&saved_paths));
+        let tools = self.cli_runner.set_custom_paths(saved_paths);
+        if let Some(custom) = trimmed {
+            let detail = match probe_summary {
+                Some(summary) if !summary.is_empty() => format!(
+                    "Saved custom {} CLI path: {} ({summary})",
+                    tool.label(),
+                    custom
+                ),
+                _ => format!("Saved custom {} CLI path: {}", tool.label(), custom),
+            };
+            self.logs
+                .runtime_event(RuntimeLogCategory::Service, "info", &detail);
+        } else {
+            self.logs.runtime_event(
+                RuntimeLogCategory::Service,
+                "info",
+                &format!(
+                    "Cleared custom {} CLI path; restored auto-detection",
+                    tool.label()
+                ),
+            );
+        }
+        self.status.send_modify(|_| {});
+        if should_dispatch {
+            self.schedule_auto_cli_dispatch();
+        }
+        Ok(tools)
     }
 
     pub fn refresh_local_cli_tools(&self) -> Vec<DetectedCliTool> {
@@ -2920,6 +3040,14 @@ impl ServiceController {
         stopped
     }
 
+    fn reconcile_terminal_cli_runs(&self) {
+        for task_id in self.cli_runner.active_task_ids() {
+            if self.agent_tasks.is_task_terminal(&task_id) {
+                self.cli_runner.stop_run(&task_id);
+            }
+        }
+    }
+
     fn schedule_auto_cli_dispatch(&self) {
         if self.exiting.load(Ordering::Relaxed) || self.maintenance.load(Ordering::Relaxed) {
             return;
@@ -2935,8 +3063,15 @@ impl ServiceController {
         if !snap.enabled || !snap.mcp_running {
             return;
         }
+        let mut active_runs = self.cli_runner.active_count();
+        if active_runs >= MAX_CONCURRENT_AUTO_RUNS {
+            return;
+        }
         let tasks = self.agent_tasks.list_space_tasks(None);
         for task in tasks {
+            if active_runs >= MAX_CONCURRENT_AUTO_RUNS {
+                break;
+            }
             if task.archived
                 || task.direction == crate::core::agent_tasks::model::TaskDirection::AgentToMuse
                 || task.status != crate::core::agent_tasks::AgentTaskStatus::Queued
@@ -2950,7 +3085,12 @@ impl ServiceController {
             {
                 continue;
             }
-            let _ = self.launch_cli_for_task(&task, tool, desktop.agent_task_cli_permission_mode);
+            if self
+                .launch_cli_for_task(&task, tool, desktop.agent_task_cli_permission_mode)
+                .is_ok()
+            {
+                active_runs += 1;
+            }
         }
     }
 
