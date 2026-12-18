@@ -166,10 +166,15 @@ struct RuntimeState {
     change_seq: u64,
 }
 
+type ArchivedBytesCacheEntry = (Vec<(String, Option<PathBuf>)>, std::time::Instant, u64);
+
+const ARCHIVED_BYTES_CACHE_TTL: Duration = Duration::from_secs(60);
+
 pub struct AgentTaskRuntime {
     store: TaskStore,
     access: Arc<AccessRuntime>,
     state: Mutex<RuntimeState>,
+    archived_bytes_cache: Mutex<Option<ArchivedBytesCacheEntry>>,
     writer: Mutex<u64>,
     write_turn: Condvar,
     handoff_writer: Mutex<()>,
@@ -207,6 +212,7 @@ impl AgentTaskRuntime {
         let runtime = Arc::new(Self {
             store,
             access,
+            archived_bytes_cache: Mutex::new(None),
             writer: Mutex::new(change_seq),
             write_turn: Condvar::new(),
             handoff_writer: Mutex::new(()),
@@ -604,11 +610,39 @@ impl AgentTaskRuntime {
             archived_bytes: 0,
         };
         drop(st);
-        for (id, wt) in archived_dirs {
-            let usage = self.store.compute_task_disk_usage(&id, wt.as_deref());
-            snapshot.archived_bytes = snapshot.archived_bytes.saturating_add(usage.total_bytes);
+        if !archived_dirs.is_empty() {
+            archived_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+            let cached = {
+                let guard = self.archived_bytes_cache.lock().unwrap();
+                guard.as_ref().and_then(|(dirs, at, bytes)| {
+                    if *dirs == archived_dirs && at.elapsed() < ARCHIVED_BYTES_CACHE_TTL {
+                        Some(*bytes)
+                    } else {
+                        None
+                    }
+                })
+            };
+            snapshot.archived_bytes = if let Some(bytes) = cached {
+                bytes
+            } else {
+                let mut total = 0u64;
+                for (id, wt) in &archived_dirs {
+                    let usage = self.store.compute_task_disk_usage(id, wt.as_deref());
+                    total = total.saturating_add(usage.total_bytes);
+                }
+                *self.archived_bytes_cache.lock().unwrap() =
+                    Some((archived_dirs, std::time::Instant::now(), total));
+                total
+            };
+        } else {
+            *self.archived_bytes_cache.lock().unwrap() = None;
         }
         snapshot
+    }
+
+    pub fn is_task_terminal(&self, task_id: &str) -> bool {
+        let st = self.state.lock().unwrap();
+        st.tasks.get(task_id).is_none_or(|t| t.status.is_terminal())
     }
 
     pub fn attention_counts(&self) -> (usize, usize) {
@@ -660,10 +694,58 @@ impl AgentTaskRuntime {
     }
 
     pub fn get_task_detail(&self, task_id: &str) -> Option<TaskDetailView> {
+        self.sync_managed_worktree_merged(task_id);
         let st = self.current_state();
         let record = st.tasks.get(task_id)?.clone();
         drop(st);
         Some(self.detail_view_of(&record))
+    }
+
+    /// 若已验收任务的受管 Worktree 已被用户在外部手动合并（含手动解冲突后提交），自动将 `managed_worktree.merged` 同步为 `true`。
+    fn sync_managed_worktree_merged(&self, task_id: &str) -> bool {
+        let candidate = {
+            let st = self.state.lock().unwrap();
+            st.tasks.get(task_id).and_then(|record| {
+                let wt = record.managed_worktree.as_ref()?;
+                if wt.merged || wt.cleaned || record.status != AgentTaskStatus::Completed {
+                    return None;
+                }
+                let head_commit = record
+                    .latest_result
+                    .as_ref()
+                    .and_then(|res| res.git_evidence.head_commit.clone());
+                Some((wt.clone(), head_commit))
+            })
+        };
+        let Some((wt, head_commit)) = candidate else {
+            return false;
+        };
+        if !git_ops::is_worktree_branch_merged(&wt, head_commit.as_deref()) {
+            return false;
+        }
+        let mut st = self.state.lock().unwrap();
+        let mut updated = false;
+        if let Some(record) = st.tasks.get_mut(task_id)
+            && let Some(mwt) = record.managed_worktree.as_mut()
+            && !mwt.merged
+            && !mwt.cleaned
+        {
+            mwt.merged = true;
+            record.updated_at = now_iso();
+            let detail = format!("{} (detected external merge)", wt.branch);
+            self.push_event(
+                record,
+                "worktree_merged",
+                "system:git-sync",
+                None,
+                Some(detail),
+            );
+            updated = true;
+        }
+        if updated {
+            let _ = self.finish(st);
+        }
+        updated
     }
 
     // ---------- Space Management ----------
@@ -2085,6 +2167,9 @@ impl AgentTaskRuntime {
     // ---------- Managed Worktree Actions (Desktop UI) ----------
 
     pub fn merge_worktree(&self, task_id: &str) -> Result<String, TaskError> {
+        if self.sync_managed_worktree_merged(task_id) {
+            return Ok("Already merged into primary repository".to_owned());
+        }
         let (wt, title) = {
             let st = self.state.lock().unwrap();
             let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
@@ -2093,6 +2178,9 @@ impl AgentTaskRuntime {
             })?;
             (wt, record.spec.title.clone())
         };
+        if wt.merged {
+            return Ok("Already merged into primary repository".to_owned());
+        }
         let output = git_ops::merge_managed_worktree_with_title(&wt, Some(&title))
             .map_err(TaskError::Conflict)?;
         let mut st = self.state.lock().unwrap();
@@ -2114,6 +2202,7 @@ impl AgentTaskRuntime {
     }
 
     pub fn discard_worktree(&self, task_id: &str) -> Result<(), TaskError> {
+        self.sync_managed_worktree_merged(task_id);
         let wt = {
             let st = self.state.lock().unwrap();
             let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
@@ -2423,6 +2512,7 @@ impl AgentTaskRuntime {
         include_worktree: bool,
         force_unmerged_worktree: bool,
     ) -> Result<TaskDeleteOutcome, TaskError> {
+        self.sync_managed_worktree_merged(task_id);
         let (title, managed_wt, usage) =
             {
                 let st = self.current_state();
@@ -4968,6 +5058,140 @@ mod tests {
                 .iter()
                 .any(|f| f.rel_path == "notes.md")
         );
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn external_manual_conflict_resolution_syncs_worktree_merged_state() {
+        let (base, project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::StrictApproval);
+
+        let mut req = sample_req(
+            "manual-conflict-sync-1",
+            Some(WorkspaceMode::ManagedWorktree),
+        );
+        req.require_plan_review = false;
+        let (_, view) = rt.submit_task(&principal, req, "127.0.0.1").unwrap();
+        rt.decide_approval(&view.task_id, true, "desktop:local", None)
+            .unwrap();
+        let w = worker();
+        let wid = w.worker_id.clone();
+        let claimed = rt.claim_task(&view.task_id, w, None).unwrap();
+        let wt_cwd = PathBuf::from(&claimed.effective_cwd);
+
+        // Agent edits README.md in worktree and commits.
+        std::fs::write(wt_cwd.join("README.md"), "agent-side change\n").unwrap();
+        let run_git = |dir: &Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {:?} failed in {:?}", args, dir);
+        };
+        run_git(&wt_cwd, &["add", "README.md"]);
+        run_git(
+            &wt_cwd,
+            &[
+                "-c",
+                "user.name=Agent",
+                "-c",
+                "user.email=agent@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "agent change",
+            ],
+        );
+
+        rt.submit_result(
+            &view.task_id,
+            &wid,
+            ResultSubmitInput {
+                summary: "Updated README".into(),
+                verification_runs: vec![],
+                checklist: vec![],
+                external_ref: None,
+                self_reported_usage: None,
+            },
+        )
+        .unwrap();
+        rt.reply_task(
+            None,
+            "desktop:local",
+            &view.task_id,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::Accept,
+                message: None,
+                failed_criteria: vec![],
+            },
+        )
+        .unwrap();
+
+        // Create a conflicting commit on the primary repository branch.
+        std::fs::write(project_dir.join("README.md"), "main-side conflict\n").unwrap();
+        run_git(&project_dir, &["add", "README.md"]);
+        run_git(
+            &project_dir,
+            &[
+                "-c",
+                "user.name=Owner",
+                "-c",
+                "user.email=owner@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "main conflicting edit",
+            ],
+        );
+
+        // Automated merge fails on conflict and leaves merged = false.
+        assert!(rt.merge_worktree(&view.task_id).is_err());
+        let before = rt.get_task_detail(&view.task_id).unwrap();
+        assert!(!before.worktree_merged);
+        let branch = before.worktree_branch.clone().unwrap();
+
+        // User resolves the conflict manually in the primary repo and commits.
+        let merge_start = std::process::Command::new("git")
+            .args(["merge", &branch])
+            .current_dir(&project_dir)
+            .output()
+            .unwrap();
+        assert!(
+            !merge_start.status.success(),
+            "expected real merge conflict"
+        );
+        // Mid-merge (MERGE_HEAD present) must NOT falsely mark merged.
+        let mid = rt.get_task_detail(&view.task_id).unwrap();
+        assert!(!mid.worktree_merged);
+
+        std::fs::write(
+            project_dir.join("README.md"),
+            "resolved both main and agent changes\n",
+        )
+        .unwrap();
+        run_git(&project_dir, &["add", "README.md"]);
+        run_git(
+            &project_dir,
+            &[
+                "-c",
+                "user.name=Owner",
+                "-c",
+                "user.email=owner@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--no-edit",
+            ],
+        );
+
+        // Opening task details automatically syncs merged = true.
+        let after = rt.get_task_detail(&view.task_id).unwrap();
+        assert!(after.worktree_merged);
+        // Clicking merge again succeeds idempotently instead of failing.
+        assert!(rt.merge_worktree(&view.task_id).is_ok());
 
         let _ = std::fs::remove_dir_all(base);
     }

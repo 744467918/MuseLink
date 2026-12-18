@@ -513,9 +513,71 @@ pub fn export_unmerged_patch(wt: &ManagedWorktreeState) -> Option<String> {
     }
 }
 
+/// 检查受管 Worktree 的提交是否已通过外部手动合并（例如手动解冲突后提交）并入主仓库当前 HEAD。
+/// - 主仓库正处于未完成合并（存在 `MERGE_HEAD`）或副本内仍有未提交改动时返回 `false`；
+/// - 要求分支顶端提交（或已删除分支时传入的 `fallback_head_commit`）确实异于 `base_commit` 且是主仓库 `HEAD` 的祖先。
+pub fn is_worktree_branch_merged(
+    wt: &ManagedWorktreeState,
+    fallback_head_commit: Option<&str>,
+) -> bool {
+    if wt.merged {
+        return true;
+    }
+    if wt.cleaned || !wt.repo_root.is_dir() {
+        return false;
+    }
+    // Main repository is still mid-merge (unresolved conflicts not yet committed).
+    if let Ok(out) = git_cmd(
+        &wt.repo_root,
+        &["rev-parse", "-q", "--verify", "MERGE_HEAD"],
+    ) && out.status.success()
+    {
+        return false;
+    }
+    // Worktree still has uncommitted changes not yet merged back.
+    if wt.worktree_dir.exists()
+        && let Ok(out) = git_cmd(&wt.worktree_dir, &["status", "--porcelain=v1"])
+        && (!out.status.success() || !String::from_utf8_lossy(&out.stdout).trim().is_empty())
+    {
+        return false;
+    }
+    let branch_ref = format!("refs/heads/{}", wt.branch);
+    let target_oid = match git_cmd(&wt.repo_root, &["rev-parse", "-q", "--verify", &branch_ref]) {
+        Ok(out) if out.status.success() => {
+            let oid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if oid.is_empty() { None } else { Some(oid) }
+        }
+        _ => fallback_head_commit
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|oid| {
+                let spec = format!("{oid}^{{commit}}");
+                git_cmd(&wt.repo_root, &["rev-parse", "-q", "--verify", &spec])
+                    .ok()
+                    .filter(|out| out.status.success())
+                    .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            }),
+    };
+    let Some(oid) = target_oid else {
+        return false;
+    };
+    if oid == wt.base_commit {
+        return false;
+    }
+    git_cmd(
+        &wt.repo_root,
+        &["merge-base", "--is-ancestor", &oid, "HEAD"],
+    )
+    .is_ok_and(|out| out.status.success())
+}
+
 /// 检测受管 Worktree 是否包含未合并提交或未提交改动。
 pub fn worktree_has_unmerged_changes(wt: &ManagedWorktreeState) -> bool {
     if wt.cleaned || wt.merged || !wt.worktree_dir.exists() {
+        return false;
+    }
+    if is_worktree_branch_merged(wt, None) {
         return false;
     }
     let range = format!("{}..HEAD", wt.base_commit);
