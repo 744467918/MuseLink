@@ -7222,7 +7222,12 @@ mod tests {
         };
         let fwd = find(forward);
         assert_eq!(fwd["status"], "awaiting_review");
-        for key in ["summary", "summary_truncated", "handoff_files"] {
+        for key in [
+            "summary",
+            "summary_truncated",
+            "handoff_files",
+            "respond_hint",
+        ] {
             assert!(fwd.get(key).is_none(), "{key}: {fwd}");
         }
         assert!(!list.to_string().contains("worker-only summary"));
@@ -7254,6 +7259,10 @@ mod tests {
         let handoff = e.handoff("result").await;
         let id = handoff["task_id"].as_str().unwrap();
         let path = format!("/{id}/muse-result");
+        let pending = e.http(a, "?direction=agent_to_muse", None, 200).await;
+        let hint = pending["tasks"][0]["respond_hint"].as_str().unwrap();
+        assert!(hint.contains(&format!("POST /agent/v1/agent-tasks/{id}/muse-result")));
+        assert!(hint.contains(&format!("POST /agent/v1/agent-tasks/{id}/ack")));
         // 签收后：状态终止但仍提示可交回结果，本机 Agent 的长轮询等待结果到达。
         let acked = e
             .http(a, &format!("/{id}/ack"), Some(json!({"note":"on it"})), 200)
@@ -7264,6 +7273,12 @@ mod tests {
         assert_eq!(
             listed["tasks"][0]["available_actions"],
             json!(["submit_result"])
+        );
+        assert!(
+            listed["tasks"][0]["respond_hint"]
+                .as_str()
+                .unwrap()
+                .contains("muse-result")
         );
         e.http(b, &path, Some(json!({"summary":"x"})), 404).await;
         e.http(a, &path, Some(json!({"summary":"   "})), 400).await;
@@ -7323,6 +7338,7 @@ mod tests {
         assert!(quick.elapsed().as_secs() < 2);
         let listed = e.http(a, "?direction=agent_to_muse", None, 200).await;
         assert_eq!(listed["tasks"][0]["available_actions"], json!([]));
+        assert!(listed["tasks"][0].get("respond_hint").is_none());
 
         // 未签收时直接交回结果：一并签收。
         let direct = e.handoff("direct").await;

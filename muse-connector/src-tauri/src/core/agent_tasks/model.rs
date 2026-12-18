@@ -703,6 +703,26 @@ impl TaskRecord {
             || (self.status != AgentTaskStatus::AwaitingApproval && self.approved_by.is_some())
     }
 
+    /// 逆向交接仍待 Muse 处理时给出下一步要调用的接口，接入说明较旧的 Muse 也能照做。
+    pub fn muse_respond_hint(&self) -> Option<String> {
+        if self.direction != TaskDirection::AgentToMuse {
+            return None;
+        }
+        let id = &self.task_id;
+        let result = format!(
+            "POST /agent/v1/agent-tasks/{id}/muse-result with {{\"summary\":\"<what you did or found>\",\"outcome\":\"completed\"}} (use \"failed\" if you could not finish)"
+        );
+        match self.status {
+            AgentTaskStatus::AwaitingMuseAck => Some(format!(
+                "Read summary and handoff_files (GET /agent/v1/agent-tasks/{id}/handoff?path=<rel_path>). When the work is done, {result}; this also acknowledges the handoff. If there is nothing to return, POST /agent/v1/agent-tasks/{id}/ack instead."
+            )),
+            AgentTaskStatus::MuseAcked if self.muse_result.is_none() => {
+                Some(format!("Acknowledged. When the work is done, {result}."))
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn visible_for(&self, token: &str) -> bool {
         self.token_id == token && self.visible_to_muse()
     }
@@ -905,6 +925,9 @@ pub struct AgentTaskStatusView {
     pub drift_warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal_reason: Option<String>,
+    /// 仅逆向交接：仍待 Muse 处理时的下一步接口提示。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub respond_hint: Option<String>,
     /// 仅逆向交接（`agent_to_muse`）：交接正文与附带文件，供 Muse 在 ack 前后直接阅读。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,

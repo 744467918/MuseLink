@@ -3158,6 +3158,7 @@ fn status_view_of(
         latest_revision_feedback: record.revisions.last().cloned(),
         drift_warnings,
         terminal_reason: record.terminal_reason.clone(),
+        respond_hint: record.muse_respond_hint(),
         summary: handoff.map(|r| r.summary.clone()),
         summary_truncated: handoff.map(|r| r.summary_truncated),
         handoff_files: handoff.map(|r| r.handoff_files.clone()),
