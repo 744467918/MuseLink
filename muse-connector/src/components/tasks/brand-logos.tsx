@@ -86,6 +86,7 @@ export function resolveAgentBrand(
   const tokenSet = new Set(tokens);
   const compact = tokens.join("");
 
+  // 具体客户端 / IDE 品牌优先于底层模型厂商名（避免如 "ZCode GLM" 误落到 zhipu）
   if (raw.includes("claude")) return "claude";
   if (raw.includes("codex") || raw.includes("openai") || raw.includes("chatgpt") || tokenSet.has("gpt")) {
     return "openai";
@@ -98,13 +99,18 @@ export function resolveAgentBrand(
   if (compact.includes("opencode")) return "opencode";
   if (compact.includes("openclaw")) return "openclaw";
   if (raw.includes("copilot")) return "copilot";
+  if (raw.includes("qoder")) return "qoder";
+  if (tokenSet.has("zcode") || compact === "zcode") return "zcode";
+  if (tokenSet.has("cline") || raw.includes("roocline")) return "cline";
+  if (raw.includes("hermes")) return "hermes";
+  if (tokenSet.has("omp") || compact.includes("ohmypi")) return "omp";
+  if (tokenSet.has("pi")) return "pi";
+  if (raw.includes("ollama")) return "ollama";
   if (raw.includes("gemini")) return "gemini";
   if (raw.includes("deepseek") || tokenSet.has("dsh")) return "deepseek";
   if (raw.includes("kimi") || raw.includes("moonshot")) return "kimi";
   if (raw.includes("minimax") || tokenSet.has("mcode")) return "minimax";
   if (raw.includes("grok") || tokenSet.has("xai")) return "grok";
-  if (raw.includes("qoder")) return "qoder";
-  if (tokenSet.has("cline") || raw.includes("roocline")) return "cline";
   if (raw.includes("qwen") || raw.includes("tongyi")) return "qwen";
   if (
     raw.includes("zhipu") ||
@@ -114,11 +120,6 @@ export function resolveAgentBrand(
   ) {
     return "zhipu";
   }
-  if (tokenSet.has("zcode") || compact === "zcode") return "zcode";
-  if (raw.includes("ollama")) return "ollama";
-  if (raw.includes("hermes")) return "hermes";
-  if (tokenSet.has("omp") || compact.includes("ohmypi")) return "omp";
-  if (tokenSet.has("pi")) return "pi";
   if (raw.includes("anthropic")) return "anthropic";
   return "mcp";
 }

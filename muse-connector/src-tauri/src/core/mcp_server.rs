@@ -907,6 +907,7 @@ fn infer_client_from_user_agent(headers: &HeaderMap) -> Option<String> {
         .collect();
     let compact: String = tokens.concat();
 
+    // 具体客户端 / IDE 品牌优先于底层模型厂商名（与前端 resolveAgentBrand 保持一致）
     for (needle, label) in [
         ("claude", "Claude"),
         ("codex", "Codex"),
@@ -918,37 +919,46 @@ fn infer_client_from_user_agent(headers: &HeaderMap) -> Option<String> {
         ("opencode", "OpenCode"),
         ("openclaw", "OpenClaw"),
         ("copilot", "Copilot"),
-        ("gemini", "Gemini CLI"),
-        ("deepseek", "DeepSeek"),
-        ("kimi", "Kimi"),
-        ("moonshot", "Kimi"),
-        ("minimax", "MiniMax"),
-        ("grok", "Grok"),
         ("qoder", "Qoder"),
-        ("qwen", "Qwen"),
-        ("tongyi", "Qwen"),
-        ("zhipu", "Zhipu"),
-        ("chatglm", "Zhipu"),
-        ("autoglm", "Zhipu"),
-        ("ollama", "Ollama"),
+        ("roocline", "Cline"),
         ("hermes", "Hermes"),
         ("ohmypi", "OMP"),
-        ("anthropic", "Anthropic"),
+        ("ollama", "Ollama"),
     ] {
         if lower.contains(needle) || compact.contains(needle) {
             return Some(label.to_owned());
         }
     }
     for (token, label) in [
-        ("cline", "Cline"),
         ("zcode", "ZCode"),
-        ("glm", "Zhipu"),
+        ("cline", "Cline"),
         ("omp", "OMP"),
         ("pi", "Pi"),
     ] {
         if tokens.contains(&token) {
             return Some(label.to_owned());
         }
+    }
+    for (needle, label) in [
+        ("gemini", "Gemini CLI"),
+        ("deepseek", "DeepSeek"),
+        ("kimi", "Kimi"),
+        ("moonshot", "Kimi"),
+        ("minimax", "MiniMax"),
+        ("grok", "Grok"),
+        ("qwen", "Qwen"),
+        ("tongyi", "Qwen"),
+        ("zhipu", "Zhipu"),
+        ("chatglm", "Zhipu"),
+        ("autoglm", "Zhipu"),
+        ("anthropic", "Anthropic"),
+    ] {
+        if lower.contains(needle) || compact.contains(needle) {
+            return Some(label.to_owned());
+        }
+    }
+    if tokens.contains(&"glm") {
+        return Some("Zhipu".to_owned());
     }
     let first = raw.split_whitespace().next().unwrap_or("");
     let product = first.split('/').next().unwrap_or("").trim();
@@ -1336,6 +1346,8 @@ mod tests {
         assert_eq!(infer("oh-my-pi/1.0").as_deref(), Some("OMP"));
         assert_eq!(infer("pi-coding-agent/1.0").as_deref(), Some("Pi"));
         assert_eq!(infer("zcode/1.0").as_deref(), Some("ZCode"));
+        // Specific client/IDE names must take priority over underlying model vendor tokens.
+        assert_eq!(infer("ZCode GLM/1.0").as_deref(), Some("ZCode"));
         // Must not falsely match short tokens `pi` or `omp` inside unrelated words.
         assert_eq!(infer("github-copilot/1.0").as_deref(), Some("Copilot"));
         assert_ne!(infer("api-companion/1.0").as_deref(), Some("Pi"));

@@ -446,7 +446,7 @@ pub(crate) fn write_with(
     };
     let original = identity()?;
 
-    let mut temp = (0..4)
+    let temp = (0..4)
         .find_map(|_| {
             let name = format!(".muse-{}.tmp", crate::core::token::generate());
             match open_relative(

@@ -69,10 +69,13 @@ struct AccessSettings {
     policy: AccessPolicy,
     #[serde(default)]
     preserve_legacy_read_only: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    folder_network_aliases: BTreeSet<String>,
 }
 
 struct ActiveAccess {
     policy: Option<AccessPolicy>,
+    folder_network_aliases: BTreeSet<String>,
     cached_network_aliases: Vec<String>,
     preserve_legacy_read_only: bool,
     tokens: Vec<LoadedAgentToken>,
@@ -307,68 +310,79 @@ impl AccessRuntime {
             )
         };
         let mut load_warnings = Vec::new();
-        let (policy, preserve_legacy_read_only, error) = match Self::load_settings(&settings_path) {
-            Ok(mut settings) => {
-                for root in settings
-                    .policy
-                    .roots
-                    .values_mut()
-                    .chain(settings.policy.network_roots.values_mut())
-                {
-                    let normalized = super::config::normalize_host_home_prefix(root.clone());
-                    *root = if super::access::is_network_path(&normalized) {
-                        super::access::normalize_network_root(&normalized)
-                    } else {
-                        normalized
-                    };
-                }
-                match settings
-                    .policy
-                    .sanitize_loaded(&protected, development_home.as_deref())
-                {
-                    Ok(removed) => {
-                        for issue in removed {
-                            let display_path = clean_display_path(&issue.path);
-                            load_warnings.push(crate::profile::msgf(
-                                "已跳过失效或无效的授权目录 {}（{}）：{}；其余授权继续生效，请在「文件权限」页修复保存",
-                                "Skipped stale or invalid authorized folder {} ({}): {}; remaining permissions stay active — repair and save on the File Access page",
-                                "無効または利用できない許可フォルダー {}（{}）をスキップしました: {}。残りの権限は引き続き有効です。「ファイル権限」ページで修復して保存してください",
-                                "만료되었거나 올바르지 않은 승인 폴더 {}({})을(를) 건너뛰었습니다: {}. 나머지 권한은 계속 유지되며 '파일 권한' 페이지에서 복구 후 저장하세요",
-                                &[&issue.alias, &display_path, &issue.reason],
-                            ));
-                        }
-                        (
-                            Some(settings.policy),
-                            settings.preserve_legacy_read_only,
-                            None,
-                        )
+        let (policy, folder_network_aliases, preserve_legacy_read_only, error) =
+            match Self::load_settings(&settings_path) {
+                Ok(mut settings) => {
+                    for root in settings
+                        .policy
+                        .roots
+                        .values_mut()
+                        .chain(settings.policy.network_roots.values_mut())
+                    {
+                        let normalized = super::config::normalize_host_home_prefix(root.clone());
+                        *root = if super::access::is_network_path(&normalized) {
+                            super::access::normalize_network_root(&normalized)
+                        } else {
+                            normalized
+                        };
                     }
-                    Err(error) => (
-                        None,
-                        false,
-                        Some(crate::profile::msgf(
-                            "文件授权配置需要修复：{}",
-                            "The file authorization configuration needs repair: {}",
-                            "ファイル認可設定の修復が必要です: {}",
-                            "파일 권한 구성을 복구해야 합니다: {}",
-                            &[&error],
-                        )),
-                    ),
+                    match settings.policy.sanitize_loaded_with_known_network(
+                        &protected,
+                        development_home.as_deref(),
+                        &settings.folder_network_aliases,
+                    ) {
+                        Ok(removed) => {
+                            for issue in removed {
+                                let display_path = clean_display_path(&issue.path);
+                                load_warnings.push(crate::profile::msgf(
+                                    "已跳过失效或无效的授权目录 {}（{}）：{}；其余授权继续生效，请在「文件权限」页修复保存",
+                                    "Skipped stale or invalid authorized folder {} ({}): {}; remaining permissions stay active — repair and save on the File Access page",
+                                    "無効または利用できない許可フォルダー {}（{}）をスキップしました: {}。残りの権限は引き続き有効です。「ファイル権限」ページで修復して保存してください",
+                                    "만료되었거나 올바르지 않은 승인 폴더 {}({})을(를) 건너뛰었습니다: {}. 나머지 권한은 계속 유지되며 '파일 권한' 페이지에서 복구 후 저장하세요",
+                                    &[&issue.alias, &display_path, &issue.reason],
+                                ));
+                            }
+                            let known_net = compute_folder_network_aliases(
+                                &settings.policy,
+                                &settings.folder_network_aliases,
+                            );
+                            (
+                                Some(settings.policy),
+                                known_net,
+                                settings.preserve_legacy_read_only,
+                                None,
+                            )
+                        }
+                        Err(error) => (
+                            None,
+                            BTreeSet::new(),
+                            false,
+                            Some(crate::profile::msgf(
+                                "文件授权配置需要修复：{}",
+                                "The file authorization configuration needs repair: {}",
+                                "ファイル認可設定の修復が必要です: {}",
+                                "파일 권한 구성을 복구해야 합니다: {}",
+                                &[&error],
+                            )),
+                        ),
+                    }
                 }
-            }
 
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (None, false, None),
-            Err(_) => (
-                None,
-                false,
-                Some(crate::profile::msg(
-                    "无法读取本机文件授权配置",
-                    "Could not read the local file authorization configuration",
-                    "ローカルファイルの認可設定を読み取れませんでした",
-                    "로컬 파일 권한 구성을 읽을 수 없습니다",
-                )),
-            ),
-        };
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    (None, BTreeSet::new(), false, None)
+                }
+                Err(_) => (
+                    None,
+                    BTreeSet::new(),
+                    false,
+                    Some(crate::profile::msg(
+                        "无法读取本机文件授权配置",
+                        "Could not read the local file authorization configuration",
+                        "ローカルファイルの認可設定を読み取れませんでした",
+                        "로컬 파일 권한 구성을 읽을 수 없습니다",
+                    )),
+                ),
+            };
         let store_state = if credential_error.is_some() {
             "invalid"
         } else if store_missing {
@@ -388,8 +402,12 @@ impl AccessRuntime {
                 search_excluded,
                 development_home,
                 active: RwLock::new(ActiveAccess {
-                    cached_network_aliases: compute_network_root_aliases(policy.as_ref()),
+                    cached_network_aliases: compute_network_root_aliases(
+                        policy.as_ref(),
+                        &folder_network_aliases,
+                    ),
                     policy,
+                    folder_network_aliases,
                     preserve_legacy_read_only,
                     tokens,
                     tokens_version: initial_version,
@@ -666,7 +684,11 @@ impl AccessRuntime {
         push_field(record.token_hash.as_bytes());
         let mut local_count = 0usize;
         for (alias, path) in &write_roots {
-            if !policy.is_network_root_entry(alias, path) && read_roots.get(alias) == Some(path) {
+            let is_known_net = active.folder_network_aliases.contains(alias);
+            if !is_known_net
+                && !policy.is_network_root_entry(alias, path)
+                && read_roots.get(alias) == Some(path)
+            {
                 push_field(alias.as_bytes());
                 push_field(path.as_os_str().as_encoded_bytes());
                 local_count += 1;
@@ -1358,7 +1380,10 @@ impl AccessRuntime {
         if !principal.allows_exec() {
             return false;
         }
-        let policy = self.policy();
+        let (policy, folder_network_aliases) = {
+            let active = self.active.read().unwrap();
+            (active.policy.clone(), active.folder_network_aliases.clone())
+        };
         let read = self
             .agent_roots_for(principal, Operation::Read)
             .unwrap_or_default();
@@ -1366,9 +1391,10 @@ impl AccessRuntime {
             .unwrap_or_default()
             .iter()
             .any(|(alias, path)| {
-                !policy
-                    .as_ref()
-                    .is_some_and(|p| p.is_network_root_entry(alias, path))
+                !folder_network_aliases.contains(alias)
+                    && !policy
+                        .as_ref()
+                        .is_some_and(|p| p.is_network_root_entry(alias, path))
                     && read.get(alias) == Some(path)
             })
     }
@@ -1376,12 +1402,13 @@ impl AccessRuntime {
     pub(crate) fn is_network_root_alias(&self, alias: &str) -> bool {
         let (root_alias, _) = agent_tokens::split_root_scope(alias);
         let active = self.active.read().unwrap();
-        active.policy.as_ref().is_some_and(|p| {
-            p.network_roots.contains_key(root_alias)
-                || p.roots
-                    .get(root_alias)
-                    .is_some_and(|path| super::access::is_network_path(path))
-        })
+        active.folder_network_aliases.contains(root_alias)
+            || active.policy.as_ref().is_some_and(|p| {
+                p.network_roots.contains_key(root_alias)
+                    || p.roots
+                        .get(root_alias)
+                        .is_some_and(|path| super::access::is_network_path(path))
+            })
     }
 
     pub(crate) fn network_root_aliases(&self) -> Vec<String> {
@@ -1396,7 +1423,10 @@ impl AccessRuntime {
         &self,
         principal: &AgentPrincipal,
     ) -> (Vec<String>, Vec<String>) {
-        let policy = self.policy();
+        let (policy, folder_network_aliases) = {
+            let active = self.active.read().unwrap();
+            (active.policy.clone(), active.folder_network_aliases.clone())
+        };
         let mut combined = BTreeMap::new();
         for op in [Operation::Search, Operation::Read, Operation::Write] {
             if let Some(roots) = self.agent_roots_for(principal, op) {
@@ -1408,9 +1438,10 @@ impl AccessRuntime {
         let mut drive_roots = Vec::new();
         let mut network_roots = Vec::new();
         for (alias, path) in combined {
-            if policy
-                .as_ref()
-                .is_some_and(|p| p.is_network_root_entry(&alias, &path))
+            if folder_network_aliases.contains(&alias)
+                || policy
+                    .as_ref()
+                    .is_some_and(|p| p.is_network_root_entry(&alias, &path))
             {
                 network_roots.push(alias);
             } else if super::access::is_drive_root(&path) {
@@ -1450,6 +1481,19 @@ impl AccessRuntime {
     ) -> Result<super::path_guard::Resolved, &'static str> {
         let active = self.active.read().unwrap();
         let policy = active.policy.as_ref().ok_or(ERR_NOT_AUTHORIZED)?;
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(root) = policy.network_roots.get(alias).or_else(|| {
+                active
+                    .folder_network_aliases
+                    .contains(alias)
+                    .then(|| policy.roots.get(alias))
+                    .flatten()
+            }) && !super::access::is_network_path(root)
+            {
+                return Err(ERR_NOT_AUTHORIZED);
+            }
+        }
         let roots = self.operation_roots(policy, op);
         match op {
             Operation::Write => {
@@ -1519,6 +1563,14 @@ impl AccessRuntime {
         &self,
         raw_path: &str,
     ) -> Result<super::path_guard::Resolved, &'static str> {
+        self.resolve_local_handoff_source_with_temp_dir(raw_path, &std::env::temp_dir())
+    }
+
+    fn resolve_local_handoff_source_with_temp_dir(
+        &self,
+        raw_path: &str,
+        temp_dir: &Path,
+    ) -> Result<super::path_guard::Resolved, &'static str> {
         let trimmed = raw_path.trim();
         if trimmed.is_empty()
             || trimmed.contains('\0')
@@ -1554,7 +1606,7 @@ impl AccessRuntime {
         if let Some(base) = task_artifact_base {
             allowed_bases.push(base);
         }
-        allowed_bases.push(std::env::temp_dir());
+        allowed_bases.push(temp_dir.to_path_buf());
 
         for base in allowed_bases {
             let Ok(canon_base) = std::fs::canonicalize(&base) else {
@@ -1916,18 +1968,29 @@ impl AccessRuntime {
         policy: &AccessPolicy,
         saved: Option<&AccessPolicy>,
     ) -> Result<(), String> {
-        policy.validate_with_saved(&self.protected, self.development_home.as_deref(), saved)?;
+        let known_network_aliases = self.active.read().unwrap().folder_network_aliases.clone();
+        policy.validate_with_saved_known_network(
+            &self.protected,
+            self.development_home.as_deref(),
+            saved,
+            Some(&known_network_aliases),
+        )?;
         let mut seen_ids = std::collections::BTreeSet::new();
         let mut seen_network_paths = std::collections::BTreeSet::new();
-        for path in policy.roots.values().chain(policy.network_roots.values()) {
-            if super::access::is_network_path(path) {
+        for (alias, path) in policy.roots.iter().chain(policy.network_roots.iter()) {
+            let is_known_net =
+                policy.network_roots.contains_key(alias) || known_network_aliases.contains(alias);
+            if is_known_net || super::access::is_network_path(path) {
                 let preserved = saved.is_some_and(|prev| {
-                    prev.roots
-                        .values()
-                        .chain(prev.network_roots.values())
-                        .any(|existing| {
-                            super::access::is_network_path(existing) && same_path(path, existing)
-                        })
+                    prev.network_roots.values().any(|existing| {
+                        super::access::within(path, existing)
+                            && super::access::within(existing, path)
+                    }) || prev.roots.iter().any(|(prev_alias, existing)| {
+                        (known_network_aliases.contains(prev_alias)
+                            || super::access::is_network_path(existing))
+                            && super::access::within(path, existing)
+                            && super::access::within(existing, path)
+                    })
                 });
                 let key = if preserved {
                     clean_display_path(path).to_lowercase()
@@ -2038,10 +2101,13 @@ impl AccessRuntime {
         let mut access = self.active.write().unwrap();
         let preserve_legacy_read_only =
             access.preserve_legacy_read_only || access.policy.is_none() && legacy_read_only;
+        let next_folder_network_aliases =
+            compute_folder_network_aliases(&policy, &access.folder_network_aliases);
         let bytes = serde_json::to_vec_pretty(&AccessSettings {
             version: VERSION,
             policy: policy.clone(),
             preserve_legacy_read_only,
+            folder_network_aliases: next_folder_network_aliases.clone(),
         })
         .map_err(|_| {
             crate::profile::msg(
@@ -2064,9 +2130,11 @@ impl AccessRuntime {
             previous.roots_for(Operation::Search, &local)
                 != policy.roots_for(Operation::Search, &local)
         });
-        let next_network_aliases = compute_network_root_aliases(Some(&policy));
+        let next_network_aliases =
+            compute_network_root_aliases(Some(&policy), &next_folder_network_aliases);
         self.invalidate_search(&mut access);
         access.policy = Some(policy);
+        access.folder_network_aliases = next_folder_network_aliases;
         access.cached_network_aliases = next_network_aliases;
         access.preserve_legacy_read_only = preserve_legacy_read_only;
         access.blocked = false;
@@ -3468,11 +3536,36 @@ fn inside(path: &Path, root: &Path) -> bool {
 /// 仅对 MuseLink 自管的任务副本（`<home>/worktrees/<task_id>/...`，排除 `.git`）与
 /// 任务交接目录（`<home>/agent-tasks/tasks/<task_id>/handoff/...`）返回允许的只读根路径，
 /// 避免与受保护的根级凭证/配置文件混淆。
-fn compute_network_root_aliases(policy: Option<&AccessPolicy>) -> Vec<String> {
+fn compute_folder_network_aliases(
+    policy: &AccessPolicy,
+    previous: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut next = BTreeSet::new();
+    for (alias, path) in &policy.roots {
+        if super::access::is_network_path(path) {
+            next.insert(alias.clone());
+        } else if previous.contains(alias) && !path.exists() {
+            // Preserve previously identified network-mounted folder aliases across offline restarts
+            // (especially macOS `/Volumes/<Share>` mounts that vanish from `statfs` when unmounted).
+            next.insert(alias.clone());
+        }
+    }
+    next
+}
+
+fn compute_network_root_aliases(
+    policy: Option<&AccessPolicy>,
+    folder_network_aliases: &BTreeSet<String>,
+) -> Vec<String> {
     let Some(policy) = policy else {
         return Vec::new();
     };
     let mut aliases: BTreeSet<String> = policy.network_roots.keys().cloned().collect();
+    for alias in folder_network_aliases {
+        if policy.roots.contains_key(alias) {
+            aliases.insert(alias.clone());
+        }
+    }
     for (alias, path) in &policy.roots {
         if super::access::is_network_path(path) {
             aliases.insert(alias.clone());
@@ -4424,6 +4517,7 @@ mod tests {
                 write: GrantScope::Folders,
             },
             preserve_legacy_read_only: false,
+            folder_network_aliases: BTreeSet::new(),
         };
         std::fs::write(
             home.join("file-access.json"),
@@ -4570,6 +4664,7 @@ mod tests {
                 write: GrantScope::AllLocal,
             },
             preserve_legacy_read_only: false,
+            folder_network_aliases: BTreeSet::new(),
         };
         std::fs::write(
             home.join("file-access.json"),
@@ -4699,6 +4794,7 @@ mod tests {
                 write: GrantScope::Folders,
             },
             preserve_legacy_read_only: false,
+            folder_network_aliases: BTreeSet::new(),
         };
         std::fs::write(
             home.join("file-access.json"),
@@ -5277,8 +5373,9 @@ mod tests {
         std::fs::write(&outside_png, b"\x89PNG\r\n\x1a\n").unwrap();
         std::fs::write(&home_secret, b"secret").unwrap();
 
-        let temp_png =
-            std::env::temp_dir().join(format!("muselink-handoff-qa-{}.png", token::generate()));
+        let temp_root = base.join("qa-temp");
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let temp_png = temp_root.join(format!("muselink-handoff-qa-{}.png", token::generate()));
         std::fs::write(&temp_png, b"\x89PNG\r\n\x1a\n").unwrap();
 
         let profile = RuntimeProfile {
@@ -5323,14 +5420,17 @@ mod tests {
 
         // 1) File inside an authorized readable folder succeeds.
         let resolved_allowed = runtime
-            .resolve_local_handoff_source(&allowed_png.to_string_lossy())
+            .resolve_local_handoff_source_with_temp_dir(&allowed_png.to_string_lossy(), &temp_root)
             .expect("readable authorized folder file should be allowed");
         assert!(resolved_allowed.reject_reparse);
 
         // 2) File inside a folder without read grant is rejected.
         assert_eq!(
             runtime
-                .resolve_local_handoff_source(&write_only_png.to_string_lossy())
+                .resolve_local_handoff_source_with_temp_dir(
+                    &write_only_png.to_string_lossy(),
+                    &temp_root
+                )
                 .err(),
             Some(ERR_NOT_AUTHORIZED)
         );
@@ -5338,21 +5438,27 @@ mod tests {
         // 3) File outside authorized folders is rejected.
         assert_eq!(
             runtime
-                .resolve_local_handoff_source(&outside_png.to_string_lossy())
+                .resolve_local_handoff_source_with_temp_dir(
+                    &outside_png.to_string_lossy(),
+                    &temp_root
+                )
                 .err(),
             Some(ERR_NOT_AUTHORIZED)
         );
 
-        // 4) File inside system temp_dir succeeds.
+        // 4) File inside isolated temp_dir succeeds.
         let resolved_temp = runtime
-            .resolve_local_handoff_source(&temp_png.to_string_lossy())
+            .resolve_local_handoff_source_with_temp_dir(&temp_png.to_string_lossy(), &temp_root)
             .expect("system temp dir file should be allowed");
         assert!(resolved_temp.reject_reparse);
 
         // 5) Protected app data path is rejected with ERR_PROTECTED.
         assert_eq!(
             runtime
-                .resolve_local_handoff_source(&home_secret.to_string_lossy())
+                .resolve_local_handoff_source_with_temp_dir(
+                    &home_secret.to_string_lossy(),
+                    &temp_root
+                )
                 .err(),
             Some(crate::core::access::ERR_PROTECTED)
         );
@@ -5386,28 +5492,119 @@ mod tests {
 
         assert!(
             runtime
-                .resolve_local_handoff_source(&wt_png.to_string_lossy())
+                .resolve_local_handoff_source_with_temp_dir(&wt_png.to_string_lossy(), &temp_root)
                 .is_ok()
         );
         assert!(
             runtime
-                .resolve_local_handoff_source(&handoff_md.to_string_lossy())
+                .resolve_local_handoff_source_with_temp_dir(
+                    &handoff_md.to_string_lossy(),
+                    &temp_root
+                )
                 .is_ok()
         );
         assert_eq!(
             runtime
-                .resolve_local_handoff_source(&wt_git.to_string_lossy())
+                .resolve_local_handoff_source_with_temp_dir(&wt_git.to_string_lossy(), &temp_root)
                 .err(),
             Some(crate::core::access::ERR_PROTECTED)
         );
         assert_eq!(
             runtime
-                .resolve_local_handoff_source(&record_json.to_string_lossy())
+                .resolve_local_handoff_source_with_temp_dir(
+                    &record_json.to_string_lossy(),
+                    &temp_root
+                )
                 .err(),
             Some(crate::core::access::ERR_PROTECTED)
         );
 
-        let _ = std::fs::remove_file(temp_png);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn offline_known_network_folder_alias_is_preserved_across_reload() {
+        let base = std::env::temp_dir().join(format!(
+            "muse-offline-net-folder-{}",
+            crate::core::token::generate()
+        ));
+        let home = base.join("home");
+        let local_root = base.join("local");
+        let offline_nas = base.join("missing-nas-share");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&local_root).unwrap();
+
+        let settings = AccessSettings {
+            version: VERSION,
+            policy: AccessPolicy {
+                mode: ScopeMode::Folders,
+                roots: BTreeMap::from([
+                    ("local".into(), local_root.clone()),
+                    ("nas".into(), offline_nas.clone()),
+                ]),
+                network_roots: BTreeMap::new(),
+                folder_grants: Some(BTreeMap::from([
+                    (
+                        "local".into(),
+                        crate::core::access::FolderGrant {
+                            search: true,
+                            read: true,
+                            write: true,
+                        },
+                    ),
+                    (
+                        "nas".into(),
+                        crate::core::access::FolderGrant {
+                            search: true,
+                            read: true,
+                            write: false,
+                        },
+                    ),
+                ])),
+                disks: None,
+                search: GrantScope::Folders,
+                read: GrantScope::Folders,
+                write: GrantScope::Folders,
+            },
+            preserve_legacy_read_only: false,
+            folder_network_aliases: BTreeSet::from(["nas".to_owned()]),
+        };
+        let settings_path = home.join("file-access.json");
+        std::fs::write(
+            &settings_path,
+            serde_json::to_vec_pretty(&settings).unwrap(),
+        )
+        .unwrap();
+
+        let profile = RuntimeProfile {
+            kind: crate::profile::ProfileKind::Production,
+            onboarding_qa: false,
+            home: home.clone(),
+        };
+        let (runtime, open_error) = AccessRuntime::open(&profile);
+        assert!(
+            open_error.is_none(),
+            "unexpected open error: {open_error:?}"
+        );
+        let loaded = runtime.policy().expect("policy should load");
+        assert!(
+            loaded.roots.contains_key("nas"),
+            "offline known network folder alias should be preserved across reload"
+        );
+        assert!(
+            loaded
+                .folder_grants
+                .as_ref()
+                .is_some_and(|g| g.contains_key("nas"))
+        );
+        assert!(runtime.is_network_root_alias("nas"));
+        assert!(runtime.network_root_aliases().contains(&"nas".to_owned()));
+
+        // Saving unrelated changes while the network folder is still offline must also succeed.
+        runtime
+            .validate_with_saved(&loaded, Some(&loaded))
+            .expect("saving while known network folder is offline should succeed");
+
         let _ = std::fs::remove_dir_all(base);
     }
 
