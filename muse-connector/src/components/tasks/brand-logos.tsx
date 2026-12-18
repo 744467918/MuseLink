@@ -1,6 +1,15 @@
 import { useId } from "react";
 import { useLanguage } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import antigravityLogoUrl from "@/assets/agent-logos/antigravity.svg";
+import commandcodeLogoUrl from "@/assets/agent-logos/commandcode.svg";
+import hermesLogoUrl from "@/assets/agent-logos/hermes.svg";
+import ompLogoUrl from "@/assets/agent-logos/omp.svg";
+import piLogoUrl from "@/assets/agent-logos/pi.svg";
+import qwenLogoUrl from "@/assets/agent-logos/qwen.svg";
+import workbuddyLogoUrl from "@/assets/agent-logos/workbuddy.svg";
+import zcodeLogoUrl from "@/assets/agent-logos/zcode.svg";
+import zhipuLogoUrl from "@/assets/agent-logos/zhipu.svg";
 
 export function MuseLogo({ className = "size-4" }: { className?: string }) {
   const gradId = useId();
@@ -35,6 +44,7 @@ export function MuseLogo({ className = "size-4" }: { className?: string }) {
 
 export type AgentBrandKey =
   | "claude"
+  | "anthropic"
   | "openai"
   | "antigravity"
   | "cursor"
@@ -48,180 +58,80 @@ export type AgentBrandKey =
   | "grok"
   | "qoder"
   | "cline"
+  | "codebuddy"
+  | "workbuddy"
+  | "commandcode"
+  | "hermes"
+  | "ollama"
+  | "omp"
+  | "pi"
+  | "qwen"
+  | "zcode"
+  | "zhipu"
   | "mcp";
 
+/**
+ * 根据 MCP 客户端名 / worker_kind / worker_name 精准匹配品牌图标。
+ * - 长/复合品牌名优先匹配；
+ * - 短品牌名（如 `pi`、`omp`、`cline`、`agy`、`glm`、`zcode`、`dsh`、`xai`）严格走词元边界匹配，
+ *   防止 `copilot`/`api`/`mcp-inspector` 误命中 `pi` 或 `companion` 误命中 `omp`。
+ */
 export function resolveAgentBrand(
   workerKind?: string | null,
   workerName?: string | null,
 ): AgentBrandKey {
   const raw = `${workerKind ?? ""} ${workerName ?? ""}`.trim().toLowerCase();
   if (!raw) return "mcp";
-  if (raw.includes("claude") || raw.includes("anthropic")) return "claude";
-  if (raw.includes("codex") || raw.includes("openai") || raw.includes("gpt")) return "openai";
-  if (raw.includes("antigravity") || raw.includes("agy")) return "antigravity";
+  const tokens = raw.split(/[^a-z0-9]+/).filter(Boolean);
+  const tokenSet = new Set(tokens);
+  const compact = tokens.join("");
+
+  if (raw.includes("claude")) return "claude";
+  if (raw.includes("codex") || raw.includes("openai") || raw.includes("chatgpt") || tokenSet.has("gpt")) {
+    return "openai";
+  }
+  if (raw.includes("antigravity") || tokenSet.has("agy")) return "antigravity";
   if (raw.includes("cursor")) return "cursor";
-  if (raw.includes("gemini")) return "gemini";
-  if (raw.includes("opencode")) return "opencode";
-  if (raw.includes("openclaw")) return "openclaw";
+  if (compact.includes("codebuddy")) return "codebuddy";
+  if (compact.includes("workbuddy")) return "workbuddy";
+  if (compact.includes("commandcode")) return "commandcode";
+  if (compact.includes("opencode")) return "opencode";
+  if (compact.includes("openclaw")) return "openclaw";
   if (raw.includes("copilot")) return "copilot";
-  if (raw.includes("deepseek") || raw.includes("dsh")) return "deepseek";
-  if (raw.includes("kimi")) return "kimi";
-  if (raw.includes("minimax") || raw.includes("mcode")) return "minimax";
-  if (raw.includes("grok")) return "grok";
+  if (raw.includes("gemini")) return "gemini";
+  if (raw.includes("deepseek") || tokenSet.has("dsh")) return "deepseek";
+  if (raw.includes("kimi") || raw.includes("moonshot")) return "kimi";
+  if (raw.includes("minimax") || tokenSet.has("mcode")) return "minimax";
+  if (raw.includes("grok") || tokenSet.has("xai")) return "grok";
   if (raw.includes("qoder")) return "qoder";
-  if (raw.includes("cline")) return "cline";
+  if (tokenSet.has("cline") || raw.includes("roocline")) return "cline";
+  if (raw.includes("qwen") || raw.includes("tongyi")) return "qwen";
+  if (
+    raw.includes("zhipu") ||
+    raw.includes("chatglm") ||
+    raw.includes("autoglm") ||
+    tokenSet.has("glm")
+  ) {
+    return "zhipu";
+  }
+  if (tokenSet.has("zcode") || compact === "zcode") return "zcode";
+  if (raw.includes("ollama")) return "ollama";
+  if (raw.includes("hermes")) return "hermes";
+  if (tokenSet.has("omp") || compact.includes("ohmypi")) return "omp";
+  if (tokenSet.has("pi")) return "pi";
+  if (raw.includes("anthropic")) return "anthropic";
   return "mcp";
 }
 
-function AntigravityMark({ className }: { className: string }) {
-  const uid = useId().replace(/:/g, "");
+function StaticBrandImg({ src, className }: { src: string; className: string }) {
   return (
-    <svg viewBox="0 0 48 48" fill="none" aria-hidden="true" className={className}>
-      <g clipPath={`url(#${uid}-clip)`}>
-        <mask
-          id={`${uid}-m`}
-          style={{ maskType: "luminance" }}
-          maskUnits="userSpaceOnUse"
-          x="4"
-          y="5"
-          width="40"
-          height="38"
-        >
-          <path
-            d="M40.2517 41.6783C42.485 43.3533 45.835 42.2367 42.765 39.165C33.55 30.2333 35.5067 5.66667 24.0617 5.66667C12.6167 5.66667 14.57 30.2333 5.35834 39.1667C2.00834 42.515 5.63667 43.3517 7.87 41.6767C16.5233 35.815 15.965 25.4867 24.0617 25.4867C32.1567 25.4867 31.5983 35.815 40.2517 41.6783Z"
-            fill="white"
-          />
-        </mask>
-        <g mask={`url(#${uid}-m)`}>
-          <g filter={`url(#${uid}-f0)`}>
-            <path
-              d="M2.30339 -2.65334C1.62339 3.33166 6.78005 8.82999 13.8201 9.62999C20.8617 10.43 27.1201 6.22499 27.7984 0.241659C28.4784 -5.74167 23.3217 -11.2417 16.2817 -12.0417C9.24005 -12.84 2.98172 -8.63667 2.30339 -2.65334Z"
-              fill="#FFE432"
-            />
-          </g>
-          <g filter={`url(#${uid}-f1)`}>
-            <path
-              d="M29.4484 16.9117C31.2117 24.5067 38.9334 29.2017 46.695 27.4C54.4567 25.5967 59.32 17.9783 57.555 10.3833C55.7917 2.79 48.07 -1.90667 40.3084 -0.103333C32.5467 1.7 27.6834 9.31833 29.4484 16.9133V16.9117Z"
-              fill="#FC413D"
-            />
-          </g>
-          <g filter={`url(#${uid}-f2)`}>
-            <path
-              d="M-16.7383 22.0067C-14.5083 29.845 -4.47164 33.8567 5.68336 30.97C15.8367 28.0817 22.2617 19.3867 20.0334 11.55C17.8034 3.71166 7.7667 -0.300007 -2.38831 2.58666C-12.5416 5.47333 -18.9666 14.1667 -16.7383 22.0067Z"
-              fill="#00B95C"
-            />
-          </g>
-          <g filter={`url(#${uid}-f3)`}>
-            <path
-              d="M-16.7383 22.0067C-14.5083 29.845 -4.47164 33.8567 5.68336 30.97C15.8367 28.0817 22.2617 19.3867 20.0334 11.55C17.8034 3.71166 7.7667 -0.300007 -2.38831 2.58666C-12.5416 5.47333 -18.9666 14.1667 -16.7383 22.0067Z"
-              fill="#00B95C"
-            />
-          </g>
-          <g filter={`url(#${uid}-f4)`}>
-            <path
-              d="M-8.67998 28.505C-3.09331 34.2117 6.53002 33.8517 12.8134 27.7C19.0967 21.55 19.66 11.935 14.0734 6.22833C8.48335 0.521667 -1.13831 0.881668 -7.42165 7.03333C-13.705 13.1833 -14.2683 22.7967 -8.67998 28.505Z"
-              fill="#00B95C"
-            />
-          </g>
-          <g filter={`url(#${uid}-f5)`}>
-            <path
-              d="M20.5533 50.0284C22.2867 57.4984 29.5267 62.2 36.72 60.5284C43.9133 58.8584 48.3383 51.4483 46.6033 43.9783C44.87 36.5067 37.63 31.805 30.4367 33.4767C23.2433 35.1467 18.8183 42.5567 20.5533 50.0267V50.0284Z"
-              fill="#3186FF"
-            />
-          </g>
-          <g filter={`url(#${uid}-f6)`}>
-            <path
-              d="M8.28668 -9.64167C4.65334 -1.54833 8.63001 8.12 17.1667 11.9517C25.7033 15.785 35.57 12.33 39.2033 4.235C42.8367 -3.85667 38.8617 -13.525 30.325 -17.3567C21.7883 -21.19 11.9217 -17.735 8.28834 -9.64L8.28668 -9.64167Z"
-              fill="#FBBC04"
-            />
-          </g>
-          <g filter={`url(#${uid}-f7)`}>
-            <path
-              d="M-1.44495 68.4767C-10.24 65.0233 4.79171 36.615 8.52838 27.0933C12.2667 17.5733 22.4284 12.6533 31.2217 16.1067C40.0184 19.5583 50.4434 38.5767 46.705 48.0983C42.9684 57.62 7.35005 71.9283 -1.44495 68.4767Z"
-              fill="#3186FF"
-            />
-          </g>
-          <g filter={`url(#${uid}-f8)`}>
-            <path
-              d="M51.85 33.1183C49.495 35.8667 43.35 34.465 38.1233 29.9883C32.8983 25.51 30.5717 19.6533 32.9267 16.905C35.28 14.1567 41.4267 15.5583 46.6517 20.035C51.8767 24.5117 54.205 30.3683 51.85 33.1183Z"
-              fill="#749BFF"
-            />
-          </g>
-          <g filter={`url(#${uid}-f9)`}>
-            <path
-              d="M34.2717 19.1283C43.955 25.6783 55.1083 26.1117 59.1817 20.09C63.2533 14.07 58.7033 3.87833 49.0183 -2.67333C39.335 -9.225 28.1817 -9.65667 24.1083 -3.635C20.0367 2.385 24.5867 12.5767 34.2717 19.1283Z"
-              fill="#FC413D"
-            />
-          </g>
-          <g filter={`url(#${uid}-f10)`}>
-            <path
-              d="M2.47504 8.47334C0.0750381 14.2617 0.858371 20.085 4.22504 21.48C7.5917 22.875 12.265 19.3133 14.665 13.5267C17.065 7.73833 16.2817 1.915 12.915 0.520001C9.54837 -0.874999 4.87504 2.68667 2.47504 8.47334Z"
-              fill="#FFEE48"
-            />
-          </g>
-        </g>
-      </g>
-      <defs>
-        <filter id={`${uid}-f0`} x="-2.22484" y="-16.6069" width="34.5514" height="30.8026" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
-          <feFlood floodOpacity="0" result="BackgroundImageFix" />
-          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
-          <feGaussianBlur stdDeviation="2.234" />
-        </filter>
-        <filter id={`${uid}-f1`} x="7.48655" y="-22.0888" width="72.0303" height="71.4737" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
-          <feFlood floodOpacity="0" result="BackgroundImageFix" />
-          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
-          <feGaussianBlur stdDeviation="10.8" />
-        </filter>
-        <filter id={`${uid}-f2`} x="-35.5438" y="-16.7136" width="74.3827" height="66.9839" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
-          <feFlood floodOpacity="0" result="BackgroundImageFix" />
-          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
-          <feGaussianBlur stdDeviation="9.182" />
-        </filter>
-        <filter id={`${uid}-f3`} x="-35.5438" y="-16.7136" width="74.3827" height="66.9839" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
-          <feFlood floodOpacity="0" result="BackgroundImageFix" />
-          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
-          <feGaussianBlur stdDeviation="9.182" />
-        </filter>
-        <filter id={`${uid}-f4`} x="-30.8929" y="-16.1908" width="67.1777" height="67.1149" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
-          <feFlood floodOpacity="0" result="BackgroundImageFix" />
-          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
-          <feGaussianBlur stdDeviation="9.182" />
-        </filter>
-        <filter id={`${uid}-f5`} x="2.72476" y="15.6872" width="61.7072" height="62.6306" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
-          <feFlood floodOpacity="0" result="BackgroundImageFix" />
-          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
-          <feGaussianBlur stdDeviation="8.726" />
-        </filter>
-        <filter id={`${uid}-f6`} x="-8.87514" y="-34.7368" width="65.2406" height="64.0686" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
-          <feFlood floodOpacity="0" result="BackgroundImageFix" />
-          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
-          <feGaussianBlur stdDeviation="7.908" />
-        </filter>
-        <filter id={`${uid}-f7`} x="-18.288" y="0.878869" width="79.8981" height="82.2478" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
-          <feFlood floodOpacity="0" result="BackgroundImageFix" />
-          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
-          <feGaussianBlur stdDeviation="7.062" />
-        </filter>
-        <filter id={`${uid}-f8`} x="19.3716" y="2.86217" width="46.0332" height="44.299" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
-          <feFlood floodOpacity="0" result="BackgroundImageFix" />
-          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
-          <feGaussianBlur stdDeviation="6.318" />
-        </filter>
-        <filter id={`${uid}-f9`} x="11.9406" y="-18.5596" width="59.4088" height="53.5737" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
-          <feFlood floodOpacity="0" result="BackgroundImageFix" />
-          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
-          <feGaussianBlur stdDeviation="5.338" />
-        </filter>
-        <filter id={`${uid}-f10`} x="-12.128" y="-12.9945" width="41.3961" height="47.9891" filterUnits="userSpaceOnUse" colorInterpolationFilters="sRGB">
-          <feFlood floodOpacity="0" result="BackgroundImageFix" />
-          <feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape" />
-          <feGaussianBlur stdDeviation="6.606" />
-        </filter>
-        <clipPath id={`${uid}-clip`}>
-          <rect width="40" height="40" fill="white" transform="translate(4 4)" />
-        </clipPath>
-      </defs>
-    </svg>
+    <img
+      src={src}
+      alt=""
+      aria-hidden="true"
+      draggable={false}
+      className={cn("select-none object-contain", className)}
+    />
   );
 }
 
@@ -251,6 +161,16 @@ export function AgentBrandLogo({
           />
         </svg>
       );
+    case "anthropic":
+      return (
+        <svg viewBox="0 0 48 48" fill="currentColor" aria-hidden="true" className={cls}>
+          <path
+            d="M27.045 9.86664H33.05L44 37.3333H37.995L27.045 9.86664ZM14.9483 9.86664H21.2267L32.1767 37.3333H26.0533L23.815 31.565H12.3617L10.1217 37.3316H4L14.95 9.86997L14.9483 9.86664ZM21.835 26.465L18.0883 16.8116L14.3417 26.4666H21.8333L21.835 26.465Z"
+            fillRule="evenodd"
+            clipRule="evenodd"
+          />
+        </svg>
+      );
     case "openai":
       return (
         <svg viewBox="0 0 24 24" fill="currentColor" fillRule="evenodd" aria-hidden="true" className={cls}>
@@ -258,7 +178,7 @@ export function AgentBrandLogo({
         </svg>
       );
     case "antigravity":
-      return <AntigravityMark className={cls} />;
+      return <StaticBrandImg src={antigravityLogoUrl} className={cls} />;
     case "cursor":
       return (
         <svg viewBox="0 0 16 16" fill="none" aria-hidden="true" className={cls}>
@@ -363,6 +283,47 @@ export function AgentBrandLogo({
           <rect x="37.3" y="49.8" width="9.6" height="28.8" rx="4.8" />
         </svg>
       );
+    case "codebuddy":
+      return (
+        <svg viewBox="0 0 48 48" fill="currentColor" aria-hidden="true" className={cls}>
+          <path
+            d="M35.295 6.74502C35.7616 6.71169 36.1883 6.93502 36.915 7.59502C38.6116 9.13835 40.9766 12.3084 42.445 15.015L43.0116 16.0667L43.815 16.4667L43.9983 16.5667V22.63C42.8551 21.5008 41.4209 20.7112 39.8553 20.3493C38.2898 19.9873 36.6545 20.0672 35.1316 20.58C34.3133 20.8567 33.43 21.365 31.665 22.3834L21.515 28.2434C19.7533 29.26 18.8716 29.77 18.2233 30.3417C16.9397 31.4722 16.0187 32.9568 15.5759 34.609C15.1332 36.2613 15.1886 38.0075 15.735 39.6284C16.01 40.445 16.52 41.3284 17.5383 43.095L18.0633 44H12.63C11.4883 44 10.3966 43.775 9.39831 43.3717C9.11665 41.7784 9.38331 40.39 10.18 39.48C10.4433 39.18 10.4533 39.165 10.3966 38.6584C10.2962 37.7113 10.2645 36.7583 10.3016 35.8067L10.335 35.0667L9.22331 33.1C7.49998 30.0367 6.40831 27.4634 5.98665 25.5C5.76498 24.4217 5.77831 23.9434 6.05331 23.59C6.21998 23.3767 6.76498 23.155 7.42331 23.0334C9.07998 22.7417 12.6933 23.005 16.715 23.7167L17.1316 23.7884L18.05 22.9767C19.575 21.6267 20.5866 20.87 22.4516 19.7067C24.3966 18.49 26.5916 17.4884 29.0633 16.695L29.8566 16.4417L30.2916 15.295C31.8533 11.1767 33.4516 8.14002 34.5916 7.12835C34.9833 6.77835 35.0083 6.76169 35.295 6.74502Z"
+            fillRule="evenodd"
+            clipRule="evenodd"
+          />
+          <path
+            d="M24.2317 34.3333C24.6919 34.0681 25.2386 33.9964 25.7517 34.1338C26.2648 34.2713 26.7024 34.6068 26.9683 35.0666L29.1283 38.805C29.3655 39.2634 29.417 39.7956 29.272 40.291C29.127 40.7863 28.7967 41.2068 28.3497 41.4649C27.9027 41.7231 27.3735 41.799 26.872 41.6771C26.3704 41.5551 25.9352 41.2446 25.6567 40.81L23.4967 37.0717C23.3648 36.8436 23.2792 36.5918 23.2447 36.3307C23.2102 36.0695 23.2275 35.8042 23.2956 35.5497C23.3637 35.2952 23.4813 35.0567 23.6416 34.8477C23.8019 34.6387 24.0019 34.4633 24.23 34.3316L24.2317 34.3333ZM35.0483 28.0867C35.5086 27.8214 36.0553 27.7497 36.5684 27.8872C37.0815 28.0247 37.519 28.3602 37.785 28.82L39.9433 32.56C40.0818 32.7882 40.1734 33.0418 40.2126 33.3059C40.2518 33.57 40.2378 33.8392 40.1716 34.0978C40.1053 34.3564 39.9881 34.5992 39.8267 34.8119C39.6654 35.0246 39.4632 35.203 39.232 35.3365C39.0009 35.47 38.7453 35.556 38.4805 35.5895C38.2156 35.6229 37.9467 35.6031 37.6896 35.5312C37.4325 35.4594 37.1923 35.3369 36.9832 35.171C36.774 35.005 36.6001 34.799 36.4717 34.565L34.3133 30.8267C34.1815 30.5986 34.0959 30.3468 34.0614 30.0857C34.0269 29.8245 34.0441 29.5592 34.1123 29.3047C34.1804 29.0502 34.2979 28.8117 34.4583 28.6027C34.6186 28.3937 34.8202 28.2183 35.0483 28.0867Z"
+            fillRule="evenodd"
+            clipRule="evenodd"
+          />
+        </svg>
+      );
+    case "ollama":
+      return (
+        <svg viewBox="0 0 48 48" fill="currentColor" aria-hidden="true" className={cls}>
+          <path
+            d="M17.175 5.81668C17.535 5.95834 17.86 6.19168 18.155 6.50001C18.6467 7.01001 19.0617 7.74001 19.3783 8.60501C19.6967 9.47501 19.9033 10.4383 19.9817 11.405C21.031 10.8114 22.1956 10.4499 23.3967 10.345L23.4817 10.3383C24.9317 10.2217 26.365 10.4833 27.615 11.1283C27.7833 11.2167 27.9483 11.3117 28.11 11.4117C28.1933 10.4633 28.3967 9.52168 28.71 8.67168C29.0267 7.80501 29.4417 7.07668 29.9317 6.56501C30.2055 6.26878 30.5405 6.03562 30.9133 5.88168C31.3417 5.71501 31.7967 5.68501 32.24 5.81168C32.9083 6.00168 33.4817 6.42501 33.9333 7.04001C34.3467 7.60168 34.6567 8.32168 34.8683 9.18501C35.2517 10.7417 35.3183 12.79 35.06 15.26L35.1483 15.3267L35.1917 15.3583C36.4533 16.3183 37.3317 17.6867 37.7967 19.275C38.5217 21.7533 38.1567 24.5333 36.9067 26.0883L36.8767 26.1233L36.88 26.1283C37.575 27.3983 37.9967 28.74 38.0867 30.1283L38.09 30.1783C38.1967 31.9533 37.7567 33.74 36.7333 35.495L36.7217 35.5117L36.7383 35.5517C37.525 37.48 37.7717 39.4217 37.4683 41.3617L37.4583 41.4267C37.4113 41.7101 37.2539 41.9632 37.0205 42.1307C36.7871 42.2982 36.4968 42.3662 36.2133 42.32C36.0729 42.2981 35.9383 42.2487 35.817 42.1746C35.6958 42.1006 35.5903 42.0033 35.5067 41.8884C35.4231 41.7736 35.363 41.6433 35.3298 41.5052C35.2966 41.367 35.291 41.2237 35.3133 41.0833C35.5917 39.3617 35.33 37.635 34.5133 35.8783C34.4371 35.7151 34.4033 35.5354 34.415 35.3556C34.4266 35.1759 34.4834 35.002 34.58 34.85L34.5867 34.84C35.5933 33.3 36.01 31.79 35.92 30.3067C35.8433 29.0083 35.3783 27.7333 34.5867 26.5183C34.4327 26.2821 34.3778 25.9948 34.434 25.7185C34.4901 25.4422 34.6527 25.1991 34.8867 25.0417L34.9017 25.0317C35.3067 24.7667 35.68 24.09 35.8683 23.165C36.0761 22.0712 36.0219 20.9438 35.71 19.875C35.3683 18.7083 34.7433 17.735 33.8683 17.07C32.8767 16.3133 31.5633 15.9483 29.9017 16.0533C29.6844 16.0675 29.4679 16.0161 29.2801 15.9059C29.0923 15.7956 28.9419 15.6316 28.8483 15.435C28.325 14.3267 27.5617 13.5333 26.61 13.0417C25.6963 12.5857 24.6734 12.394 23.6567 12.4883C21.5817 12.6533 19.7517 13.8233 19.2067 15.2983C19.1296 15.5059 18.9909 15.685 18.8092 15.8116C18.6275 15.9382 18.4114 16.0063 18.19 16.0067C16.4117 16.01 15.035 16.4267 14.0283 17.1783C13.1583 17.8283 12.565 18.7367 12.2517 19.825C11.9681 20.8494 11.9293 21.9262 12.1383 22.9683C12.325 23.8983 12.69 24.6683 13.1083 25.0833L13.1217 25.095C13.475 25.44 13.55 25.9783 13.3033 26.4033C12.7033 27.44 12.255 28.985 12.1817 30.47C12.0983 32.1667 12.4917 33.64 13.38 34.6967L13.4067 34.7283C13.5407 34.8846 13.6269 35.0761 13.655 35.28C13.6831 35.484 13.6518 35.6917 13.565 35.8783C12.605 37.9383 12.31 39.6317 12.6283 40.965C12.6855 41.2423 12.6323 41.5309 12.4799 41.7695C12.3276 42.0081 12.0881 42.1778 11.8125 42.2425C11.5369 42.3073 11.2469 42.2619 11.0043 42.116C10.7617 41.9702 10.5855 41.7354 10.5133 41.4617C10.1083 39.765 10.3833 37.8217 11.3017 35.6317L11.325 35.5733L11.3117 35.5533C10.8603 34.8867 10.5235 34.1493 10.315 33.3717L10.3067 33.34C10.0537 32.3698 9.95415 31.366 10.0117 30.365C10.085 28.8483 10.475 27.295 11.0483 26.0483L11.0683 26.005L11.065 26.0017C10.5767 25.305 10.215 24.4133 10.015 23.4267L10.0067 23.3867C9.73111 22.0104 9.78421 20.5885 10.1617 19.2367C10.5983 17.7117 11.4567 16.4017 12.7217 15.455C12.8217 15.38 12.9267 15.305 13.0317 15.235C12.7667 12.7467 12.8333 10.685 13.2183 9.11834C13.43 8.25501 13.7417 7.53501 14.155 6.97334C14.605 6.36001 15.1783 5.93668 15.8467 5.74501C16.29 5.61834 16.7467 5.64668 17.175 5.81501V5.81668ZM24.035 20.9667C25.595 20.9667 27.035 21.4883 28.1117 22.3917C29.1617 23.27 29.7867 24.45 29.7867 25.625C29.7867 27.105 29.11 28.2583 27.8983 28.995C26.865 29.62 25.48 29.9233 23.8933 29.9233C22.2117 29.9233 20.775 29.4917 19.7383 28.7C18.71 27.9167 18.1333 26.8167 18.1333 25.625C18.1333 24.4467 18.7967 23.2633 19.8933 22.3817C21.0067 21.4867 22.4767 20.9667 24.035 20.9667ZM24.035 22.46C22.8787 22.4499 21.7531 22.8318 20.8417 23.5433C20.0733 24.16 19.6383 24.935 19.6383 25.6267C19.6383 26.34 19.9883 27.0083 20.655 27.5167C21.4133 28.095 22.5283 28.43 23.8933 28.43C25.225 28.43 26.3483 28.185 27.1133 27.72C27.885 27.2533 28.28 26.5767 28.28 25.625C28.28 24.92 27.87 24.1417 27.1417 23.5317C26.335 22.8567 25.2417 22.46 24.035 22.46ZM25.1383 24.4767L25.145 24.4833C25.345 24.735 25.3033 25.1 25.0517 25.3L24.565 25.6833V26.4267C24.5641 26.5921 24.4976 26.7505 24.3802 26.8671C24.2627 26.9836 24.1038 27.0488 23.9383 27.0483C23.7729 27.0488 23.614 26.9836 23.4965 26.8671C23.379 26.7505 23.3125 26.5921 23.3117 26.4267V25.66L22.86 25.2967C22.8004 25.2489 22.7509 25.1899 22.7142 25.1229C22.6776 25.0559 22.6546 24.9823 22.6465 24.9064C22.6385 24.8305 22.6455 24.7537 22.6673 24.6805C22.6891 24.6073 22.7251 24.5392 22.7733 24.48C22.8717 24.3603 23.0134 24.2842 23.1675 24.2682C23.3217 24.2523 23.4759 24.2979 23.5967 24.395L23.955 24.6817L24.3217 24.3917C24.442 24.2966 24.5947 24.2523 24.7473 24.2682C24.8998 24.284 25.0401 24.3589 25.1383 24.4767ZM16.7383 21.2783C17.535 21.2783 18.1833 21.9283 18.1833 22.73C18.1838 23.1143 18.0317 23.483 17.7604 23.7552C17.4891 24.0274 17.1209 24.1808 16.7367 24.1817C16.353 24.1804 15.9854 24.027 15.7146 23.7552C15.4437 23.4834 15.2917 23.1154 15.2917 22.7317C15.2908 22.3474 15.4425 21.9785 15.7134 21.706C15.9844 21.4335 16.3541 21.2797 16.7383 21.2783ZM31.2483 21.2783C32.0483 21.2783 32.695 21.9283 32.695 22.73C32.6954 23.1143 32.5433 23.483 32.2721 23.7552C32.0008 24.0274 31.6326 24.1808 31.2483 24.1817C30.8646 24.1804 30.4971 24.027 30.2263 23.7552C29.9554 23.4834 29.8033 23.1154 29.8033 22.7317C29.8024 22.3474 29.9541 21.9785 30.2251 21.706C30.496 21.4335 30.8641 21.2797 31.2483 21.2783ZM16.4 7.83334L16.395 7.83668C16.2019 7.92064 16.037 8.05833 15.92 8.23334L15.9117 8.24334C15.6817 8.55834 15.4817 9.02168 15.3317 9.63001C15.0483 10.7833 14.9717 12.3483 15.125 14.2667C15.8417 14.0533 16.6233 13.92 17.465 13.8717L17.4817 13.87L17.5133 13.8133C17.59 13.6767 17.6717 13.545 17.76 13.415C17.965 12.13 17.7967 10.595 17.3383 9.34168C17.115 8.73501 16.8433 8.25834 16.5833 7.98668C16.5297 7.93019 16.4698 7.87988 16.405 7.83668L16.4 7.83334ZM31.69 7.90001L31.6867 7.90168C31.6218 7.94488 31.562 7.99519 31.5083 8.05168C31.2483 8.32334 30.975 8.80168 30.7533 9.40834C30.27 10.7317 30.1083 12.3683 30.37 13.695L30.4667 13.8567L30.48 13.88H30.53C31.3572 13.8802 32.18 13.9992 32.9733 14.2333C33.1167 12.36 33.0367 10.8283 32.76 9.69668C32.61 9.08834 32.41 8.62501 32.1783 8.31001L32.1717 8.30001C32.0549 8.12438 31.89 7.98609 31.6967 7.90168H31.69V7.90001Z"
+            fillRule="evenodd"
+            clipRule="evenodd"
+          />
+        </svg>
+      );
+    case "workbuddy":
+      return <StaticBrandImg src={workbuddyLogoUrl} className={cls} />;
+    case "commandcode":
+      return <StaticBrandImg src={commandcodeLogoUrl} className={cls} />;
+    case "hermes":
+      return <StaticBrandImg src={hermesLogoUrl} className={cls} />;
+    case "omp":
+      return <StaticBrandImg src={ompLogoUrl} className={cls} />;
+    case "pi":
+      return <StaticBrandImg src={piLogoUrl} className={cls} />;
+    case "qwen":
+      return <StaticBrandImg src={qwenLogoUrl} className={cls} />;
+    case "zcode":
+      return <StaticBrandImg src={zcodeLogoUrl} className={cls} />;
+    case "zhipu":
+      return <StaticBrandImg src={zhipuLogoUrl} className={cls} />;
     case "mcp":
     default:
       return (
