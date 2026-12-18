@@ -677,13 +677,11 @@ export function LocalMcpPage({
                         title={t("最近活跃 {0} · 调用 {1} 次", formatTime(client.last_seen_at, language), client.request_count)}
                         className="group/client flex items-center gap-2.5 rounded-[10px] border border-border bg-muted/20 px-3 py-2.5"
                       >
-                        <span className="flex size-8 shrink-0 items-center justify-center rounded-md border border-border bg-background">
-                          <AgentBrandLogo
-                            workerKind={client.worker_kind}
-                            workerName={client.name}
-                            className="size-4 text-foreground"
-                          />
-                        </span>
+                        <AgentBrandLogo
+                          workerKind={client.worker_kind}
+                          workerName={client.name}
+                          className="mx-1 size-6 text-foreground"
+                        />
                         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                           <div className="flex items-center gap-1.5">
                             <span

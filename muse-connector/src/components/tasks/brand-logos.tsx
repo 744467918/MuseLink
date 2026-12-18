@@ -336,7 +336,7 @@ export function AgentBrandLogo({
   }
 }
 
-/** 底部「连接 Agent」胶囊按钮：保留倾斜叠放的 OpenAI / Claude / Antigravity 品牌微卡片，并支持当前页选中态 */
+/** 侧栏底部的「连接 Agent」按钮，显示连接状态和品牌图标。 */
 export function ConnectAgentButton({
   onClick,
   active,
@@ -374,16 +374,10 @@ export function ConnectAgentButton({
         <span className={cn("size-1.5 shrink-0 rounded-full", dotClass)} aria-hidden="true" />
       ) : null}
       <span className="truncate whitespace-nowrap">{t("连接 Agent")}</span>
-      <span className="relative h-5 w-[56px] shrink-0" aria-hidden="true">
-        <span className="absolute top-[1px] left-0 flex size-[18px] -rotate-6 items-center justify-center rounded-[4px] border-[0.5px] border-border bg-segmented-bg">
-          <AgentBrandLogo brand="openai" className="size-3.5 text-foreground/95" />
-        </span>
-        <span className="absolute top-[1px] left-[18px] flex size-[18px] rotate-6 items-center justify-center rounded-[4px] border-[0.5px] border-border bg-segmented-bg">
-          <AgentBrandLogo brand="claude" className="size-3.5" />
-        </span>
-        <span className="absolute top-[1px] left-[36px] flex size-[18px] -rotate-6 items-center justify-center rounded-[4px] border-[0.5px] border-border bg-segmented-bg">
-          <AgentBrandLogo brand="antigravity" className="size-3.5" />
-        </span>
+      <span className="flex h-5 w-14 shrink-0 items-center gap-1 pl-0.5" aria-hidden="true">
+        <AgentBrandLogo brand="openai" className="size-3.5 -rotate-6 text-foreground/95" />
+        <AgentBrandLogo brand="claude" className="size-3.5 rotate-6" />
+        <AgentBrandLogo brand="antigravity" className="size-3.5 -rotate-6" />
       </span>
     </button>
   );
