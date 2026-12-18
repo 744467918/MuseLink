@@ -2581,7 +2581,7 @@ async fn agent_task_muse_result(
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
         };
-        let Some(tasks) = state.agent_tasks().filter(|t| t.available_for(&principal)) else {
+        let Some(tasks) = state.agent_tasks_for(&principal) else {
             return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
         };
         match tasks.submit_muse_result(&principal.token_id, &task_id, req.outcome, &req.summary) {
@@ -7598,6 +7598,13 @@ mod tests {
         .await;
         e.http(a, &format!("/{rev_id}/ack"), Some(Value::Null), 403)
             .await;
+        e.http(
+            a,
+            &format!("/{rev_id}/muse-result"),
+            Some(json!({"summary": "blocked"})),
+            403,
+        )
+        .await;
     }
 
     #[tokio::test]
