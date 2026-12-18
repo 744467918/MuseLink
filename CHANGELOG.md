@@ -7,23 +7,21 @@
 ## [Unreleased]
 
 ### 安全修复
-- **保留 macOS 网络目录授权** 共享卸载后，即使原路径出现同名本地目录，重启和保存其他目录也不会丢失网络标记，重新挂载后可继续使用原令牌。
-  - 两种模式均拒绝通过离线网络别名访问同名本地目录，并阻止将其中的文件用于反向交接。
 - **修复关闭令牌协作权限后仍可调用部分协作任务接口的授权缺口**：明确关闭某枚 Muse 令牌的「协作任务」权限（即使保留目录读写权）时，现会统一拦截派单及全部任务查询、结果读取、交接文件读取、回复与取消接口；单独收回该权限时也会立即取消该令牌的活动协作任务，并在长轮询等待返回前复核权限。
   - 在 `core/api.rs` 中新增 `ApiState::agent_tasks_for` 统一接入全部 8 个 `/agent/v1/agent-tasks*` 端点，`agent_task_status` 长轮询唤醒后在 `access_guard` 下重新校验令牌身份与 `available_for`（失败返回 401 且不回吐缓存内容）；在 `core/agent_tasks/runtime.rs` 中将 `available_for` 同步接入网络别名检查并在 `submit_task` 内增设纵深校验；在 `service.rs::update_agent_token` 中补齐单独关闭 `scopes.agent_tasks` 时按令牌调用 `revoke_token_tasks`。
 
 ### 新增与优化
-- **macOS 网络目录选择** 可在「权限」页选择已挂载共享中的文件夹、查看挂载状态，并按提示在访达中重新连接。
 - **支持为本机 CLI 执行工具手动指定可执行文件路径**（[#61](https://github.com/Aenvo/MuseLink/issues/61)，感谢 [@AiLee77](https://github.com/AiLee77) 建议）：在「连接 Agent」页的自动执行区域新增「自定义路径」面板，便携版 Codex（如 Codex Desktop 便携包中的 `resources\codex.exe`）或未加入系统 `PATH` 的 Claude Code / Codex CLI 现可直接选择并验证底层命令行文件，随时一键恢复自动检测。
   - 在 `profile.rs` 新增 `DesktopState.agent_task_cli_paths`（仅限桌面端本地配置，不暴露给 `/agent/v1` 或 `/approval`）；在 `cli_runner.rs` 新增静态安全校验（强制绝对路径、拒绝网络共享路径与非法文件类型）与 4 秒无窗口只读探针（`codex exec --help` / `claude --version`，绑定 Windows `ChildJob` / Unix `setsid`+`killpg` 进程树清理），防止误选桌面 GUI 启动器或挂起程序，且自定义路径失效时显式提示而不静默回退至 `PATH`。
   - 在 `access_runtime.rs` 与 `service.rs` 中将动态写保护按来源拆分为外部搜索与自定义 CLI 两组互不覆盖、串行化保存逻辑，并同时将自定义 CLI 原路径、Windows 长路径拼写及符号链接/重解析真实目标纳入写保护（无法解析目标或指向网络共享时一律 fail-closed 拒绝）；Windows 批处理脚本改用 `cmd.exe /D /S /C` 规范引号封装并拦截危险元字符，确保含空格批处理路径与参数稳定透传；扩展 `pick_executable` 支持对应标题与 Windows 可执行文件筛选，同步四语界面文案。
-- **支持 macOS 网络挂载卷自动识别与安全隔离**：macOS 上通过 Finder 或命令行挂载的 SMB / NFS / AFP / WebDAV 等网络卷现可自动识别为网络目录，默认禁止命令执行、不进行后台常驻扫描，并在卷卸载离线时保持隔离而不阻塞本机磁盘与启动。
-  - 在 `core/access.rs` 为 macOS 实现基于 `libc::statfs` 的有界 `f_fstypename` 与 `MNT_LOCAL` 检测（排除本地 APFS / HFS+ / ExFAT 及常见本地 FUSE 卷，且卸载后不回溯至 `/Volumes` 本地卷）；在 `core/access_runtime.rs` 中持久化并持续绑定 `network_roots` 与普通文件夹模式的 `folder_network_aliases`（即使卸载后同路径出现普通本地目录也不自动降级为本地授权，读写/搜索/交接与 `exec` 实时访问一律 fail-closed 拒绝）；在 `lib.rs` 的 `resolve_network_folder` 与前端 `file-access-panel.tsx` 中同步开放 macOS 网络目录入口与徽标展示。
+- **支持 macOS 网络挂载卷自动识别、可视化选择与安全隔离**：macOS 上通过访达或命令行挂载的 SMB / NFS / AFP / WebDAV 等网络卷现可在「权限」页直接浏览选择目录、查看实时挂载状态并按提示在访达中重连，支持可写 WebDAV 共享的新建与覆盖写入，默认禁止命令执行与常驻扫描，且卸载离线或出现同名本地目录时保持隔离而不丢失授权。
+  - 在 `core/access.rs` 为 macOS 实现基于 `libc::statfs` 的有界 `f_fstypename` 与 `MNT_LOCAL` 检测（排除本地 APFS / HFS+ / ExFAT 及常见本地 FUSE 卷，且卸载后不回溯至 `/Volumes` 本地卷）；在 `core/access_runtime.rs` 中持久化并持续绑定 `network_roots` 与普通文件夹模式的 `folder_network_aliases`（卸载后即使原路径出现同名本地目录也保留网络授权、重启或保存无关目录不丢别名，实时读写/搜索/反向交接/命令执行一律 fail-closed 拦截，原路径热重挂即自动恢复），持锁路径通过非阻塞 `getfsstat(MNT_NOWAIT)` 核对最深挂载点避免断网挂载阻塞界面。
+  - 在 `core/handle/unix.rs` 修复 macOS WebDAV 写入（仅当 `fstatfs` 确认目标为 WebDAV 且完整刷新返回 `ENOTTY` 时同句柄回退 `fsync`，释放写锁后经已验证父目录句柄以 `O_NOFOLLOW` 重开并复核设备/inode/大小后再执行原子替换）；在 `lib.rs` 与 `network-folders.tsx` 新增 `list_network_mounts`、`open_network_finder` 与已挂载网络存储选择弹窗。
 - **修复外部手动解决合并冲突后受管副本状态未同步的问题**：当受管 Git Worktree 自动合并遇到冲突、用户在终端手动解冲突并提交后，MuseLink 现会自动识别该任务分支已并入主仓库目标分支并同步更新任务列表与详情状态，避免归档或清理时仍被误判为未合并；主动合并也会在改动工作树前核验主仓库处于目标分支。
   - 在 `core/agent_tasks/git_ops.rs` 中为 `ManagedWorktreeState` 记录 `target_branch`：`is_worktree_branch_merged` 与 `merge_managed_worktree_with_title` 均显式拦截 `MERGE_HEAD` / `REBASE_HEAD` / `CHERRY_PICK_HEAD` / `REVERT_HEAD` / `rebase-merge` / `rebase-apply` 中间态与 detached HEAD（单次 `--git-dir` 本地存在性检测），主动合并前核验当前分支与 `target_branch` 一致并在合并后复核祖先关系；列表/详情复用当次同步结果、自动派发改用内存轻量候选列表以大幅降低 Git 子进程调用次数，并同步接入前端 `pages/tasks.tsx` 选中同步流程。
 - **补全入口自检连接失败（`stage=connect`）回环排查提示**（[#39](https://github.com/Aenvo/MuseLink/issues/39)）：入口健康自检在连接阶段失败时，现会明确提示先执行 `ping 127.0.0.1` 检查本机回环；Windows 端同时补充通过管理员权限关闭再重新开启 Windows 防火墙以重建 WFP 过滤表的修复建议。
   - 在 `lib.rs` 中新增 `stage_connect_error_message` 并同步中、英、日、韩四语提示及单元测试。
-- **扩展本机 Agent 品牌图标库与精准识别**：在「连接 Agent」与协作任务界面新增 CodeBuddy、WorkBuddy、CommandCode、Hermes、Ollama、OMP、Pi、Qwen、ZCode、Zhipu 与 Anthropic 等 11 款品牌图标，并提升客户端接入识别准确率与暗色主题适配。
+- **扩展本机 Agent 品牌图标库与精准识别**：在「连接 Agent」与协作任务界面新增 CodeBuddy、WorkBuddy、CommandCode、Hermes、Ollama、OMP、Pi、Qwen、ZCode、Zhipu 与 Anthropic 等 11 款品牌图标，已接入列表图标升级为 24px 无边框呈现并同步去掉侧栏图标底框，提升客户端识别准确率与暗色主题清晰度。
   - 在 `core/mcp_server.rs` 中补读 `clientInfo.title`（泛化 SDK 名称自动回退至标题）并扩展 `User-Agent` 词元识别表；前后端统一保持具体客户端/IDE 品牌优先于底层模型厂商名与词元边界匹配（防止 `copilot`/`api` 误命中 `pi` 或 `ZCode GLM` 误落入 `zhipu`），将多色/复杂 SVG（含 `antigravity.svg` 与 `hermes.svg`）以独立静态资源渲染以消除渐变 ID 冲突与滤镜重复合成开销。
 - **本地 CLI 托管执行兼容性加固与状态快照性能优化**：强化 Claude Code 与 Codex CLI 在无头自动执行模式下的工具审批兼容、未认领退出校验、并发限流与终态子进程回收，同时消除状态轮询期间的重复磁盘扫描与锁内系统调用。
   - 在 `core/cli_runner.rs`、`service.rs` 与 `local-mcp-card.tsx` 中为 Claude `WorkspaceAuto` 补充 `--allowedTools mcp__muselink__*`、为 Codex `WorkspaceAuto` 与默认配置片段补充 `-c approval_policy=never` 及仅限 `muselink` 服务的 `default_tools_approval_mode = "approve"`，退出码 `0` 后复核任务认领状态（未认领则转判失败并提示审批/配置排障）；统一注入 `NO_COLOR=1`/`FORCE_COLOR=0` 并剥离 ANSI 控制序列、支持 `stdin` 取消与管道收尾超时；自动派发在单临界区内原子占槽限流（`MAX_CONCURRENT_AUTO_RUNS = 2`）且对瞬时启动失败提供有上限重试。
@@ -32,9 +30,6 @@
   - 新增 `POST /agent/v1/agent-tasks/{task_id}/muse-result`（`{"summary","outcome":"completed"|"failed"}`，摘要最多 16 KiB，只能提交一次，相同内容重试幂等，未签收时一并签收）；结果以 `muse_result` 出现在状态、详情与 MCP `muselink_get_task` / `muselink_poll_reply` 中，`muselink_poll_reply` 会在签收后继续等待结果。任务状态（`muse_acked`）与依赖判定不变，令牌可见范围不变；四语 Muse 接入说明与 MCP 工具说明同步更新。尚待 Muse 处理的反向交接在列表与状态中附带 `respond_hint`，写明下一步要调用的接口，接入说明较旧的 Muse 也能照做。
 
 ### 优化与修复
-- **优化 Agent 图标** 放大了已接入列表中的图标，并去掉了列表和侧栏中图标的边框和底色。
-- **修复 macOS WebDAV 写入失败** 现在可以在有写入权限的共享中新建和覆盖文件。
-  - 仅当 WebDAV 临时文件不支持完整刷新并返回 `ENOTTY` 时，才在同一句柄上调用 `fsync`。释放写锁后，从已验证目录重新打开并核对临时文件，再执行原子替换。
 - **Muse 可在任务列表中直接读取反向交接正文**（[#62](https://github.com/Aenvo/MuseLink/pull/62)，感谢 [@sukesan666](https://github.com/sukesan666)）：本机 Agent 经批准发给 Muse 的反向交接，正文与附带文件清单现在会出现在任务列表、单任务状态和签收（ack）返回中，Muse 不再误以为正文只能在审批台查看；同步更新四语 Muse 接入说明，明确「先读正文与附件、签收后再开始处理」的流程。
   - 仅对 `agent_to_muse` 方向生效：`GET /agent/v1/agent-tasks` 每项新增 `summary`（超过 4 KiB 截断并标记 `summary_truncated`）与 `handoff_files`（相对路径），`GET /agent/v1/agent-tasks/{task_id}` 与 `POST .../ack` 新增完整 `summary`、`summary_truncated` 与 `handoff_files`（含大小与 SHA-256）；Muse → Agent 方向的结果正文仍只通过 feed 的 `result_summary`（待审查时）与 `/result` 提供，可见范围与令牌判定不变。
 

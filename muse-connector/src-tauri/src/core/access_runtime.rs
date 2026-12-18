@@ -1322,6 +1322,9 @@ impl AccessRuntime {
 
     // Filter before expanding subfolder scopes. A local directory at the mount
     // point must not make an offline token look usable or executable.
+    // On macOS, inspect the kernel mount table via `getfsstat(MNT_NOWAIT)` rather
+    // than calling blocking `statfs(2)` under `self.active.read()`, so a stalled
+    // SMB/NFS/WebDAV server cannot block UI snapshots or config saves.
     fn live_roots(
         &self,
         active: &ActiveAccess,
@@ -1330,6 +1333,29 @@ impl AccessRuntime {
         let policy = active.policy.as_ref()?;
         let local = self.operation_roots(policy, op);
         let mut roots = policy.roots_for(op, &local)?;
+        #[cfg(target_os = "macos")]
+        {
+            let has_known_network = roots.keys().any(|alias| {
+                policy.network_roots.contains_key(alias)
+                    || active.folder_network_aliases.contains(alias)
+            });
+            if has_known_network {
+                let mounts = mount_table_entries();
+                roots.retain(|alias, path| {
+                    if !(policy.network_roots.contains_key(alias)
+                        || active.folder_network_aliases.contains(alias))
+                    {
+                        return true;
+                    }
+                    let normalized = super::access::macos_alias_spelling(path);
+                    let candidate = normalized.as_deref().unwrap_or(path);
+                    mounts
+                        .as_deref()
+                        .is_some_and(|entries| path_is_on_network_mount(candidate, entries))
+                });
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         roots.retain(|alias, path| {
             !(policy.network_roots.contains_key(alias)
                 || active.folder_network_aliases.contains(alias))
@@ -3313,6 +3339,36 @@ fn mount_path(stat: &libc::statfs) -> PathBuf {
     // SAFETY: getfsstat writes a NUL-terminated mount point.
     let mount = unsafe { CStr::from_ptr(stat.f_mntonname.as_ptr()) };
     PathBuf::from(OsStr::from_bytes(mount.to_bytes()))
+}
+
+#[cfg(target_os = "macos")]
+fn mount_table_entries() -> Option<Vec<(PathBuf, String, u32)>> {
+    Some(
+        mount_table()?
+            .into_iter()
+            .map(|stat| {
+                let path = mount_path(&stat);
+                let kind = super::access::macos_mount_type(&stat);
+                (path, kind, stat.f_flags)
+            })
+            .collect(),
+    )
+}
+
+/// Pure deepest-mount resolver over a non-blocking `getfsstat(MNT_NOWAIT)` snapshot.
+/// Fails closed (`false`) if no mount matches or if the deepest mount is local.
+#[cfg(any(target_os = "macos", test))]
+fn path_is_on_network_mount(candidate: &Path, mounts: &[(PathBuf, String, u32)]) -> bool {
+    let mut best: Option<(usize, &str, u32)> = None;
+    for (mount, kind, flags) in mounts {
+        if super::access::within(candidate, mount) {
+            let depth = mount.components().count();
+            if best.is_none_or(|(best_depth, _, _)| depth > best_depth) {
+                best = Some((depth, kind.as_str(), *flags));
+            }
+        }
+    }
+    best.is_some_and(|(_, kind, flags)| super::access::is_macos_network_fstype(kind, flags))
 }
 
 // UI snapshot only. Never read f_mntfromname (it can contain account details).
@@ -5945,5 +6001,51 @@ mod tests {
         assert!(!runtime.is_write_protected_path(&cli_bin));
 
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn macos_nonblocking_mount_matcher_picks_deepest_mount_and_fails_closed() {
+        const MNT_LOCAL: u32 = 0x1000;
+        let mounts = vec![
+            (PathBuf::from("/"), "apfs".to_owned(), MNT_LOCAL),
+            (PathBuf::from("/Volumes/NAS"), "smbfs".to_owned(), 0),
+            (
+                PathBuf::from("/Volumes/NAS/LocalOverlay"),
+                "apfs".to_owned(),
+                MNT_LOCAL,
+            ),
+            (
+                PathBuf::from("/private/tmp/webdav-qa"),
+                "webdav".to_owned(),
+                0,
+            ),
+        ];
+
+        assert!(path_is_on_network_mount(Path::new("/Volumes/NAS"), &mounts));
+        assert!(path_is_on_network_mount(
+            Path::new("/Volumes/NAS/Design/specs"),
+            &mounts
+        ));
+        assert!(path_is_on_network_mount(
+            Path::new("/private/tmp/webdav-qa/sub"),
+            &mounts
+        ));
+        // Prefix collision must NOT match `/Volumes/NAS`.
+        assert!(!path_is_on_network_mount(
+            Path::new("/Volumes/NAS2/Design"),
+            &mounts
+        ));
+        // Unmounted share falling back to `/` local APFS fails closed.
+        assert!(!path_is_on_network_mount(
+            Path::new("/Volumes/OfflineShare/Design"),
+            &mounts
+        ));
+        // Deepest nested local mount overrides outer network mount.
+        assert!(!path_is_on_network_mount(
+            Path::new("/Volumes/NAS/LocalOverlay/file.txt"),
+            &mounts
+        ));
+        // Empty mount table fails closed.
+        assert!(!path_is_on_network_mount(Path::new("/Volumes/NAS"), &[]));
     }
 }

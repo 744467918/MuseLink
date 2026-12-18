@@ -37,10 +37,11 @@ type VolumeState = ReturnType<typeof useNetworkMounts>;
 function FinderButton({ reconnect = false }: { reconnect?: boolean }) {
   const { t } = useLanguage();
   const button = (
-    <Button type="button" size="sm" variant="outline" className={reconnect ? "h-8" : undefined} onClick={() => {
+    <Button type="button" size={reconnect ? "xs" : "sm"} variant="outline" onClick={() => {
       void invoke("open_network_finder").catch(() => toast.error(t("请打开访达，按 ⌘K 连接服务器。")));
     }}>
-      <FolderOpen />{t("打开访达")}
+      <FolderOpen data-icon="inline-start" />
+      {t("打开访达")}
     </Button>
   );
   if (!reconnect) return button;
@@ -62,12 +63,11 @@ export function NetworkStatus({ path, network, volumes }: { path: string; networ
       {network && <Badge variant="outline">{t("网络目录")}</Badge>}
     </>
   );
-  const { mounts, refresh } = volumes;
+  const { mounts } = volumes;
   const normalized = path.normalize().replace(/^\/(tmp|var|etc)(?=\/|$)/, "/private/$1");
   const mounted = mounts?.some(([root]) => normalized === root.normalize() || normalized.startsWith(root.normalize() + "/"));
   return (
     <>
-      <Network className="size-4 shrink-0 text-muted-foreground" />
       <span className="min-w-0 flex-1 truncate text-caption" title={path}>{path}</span>
       <Badge variant="outline">
         {mounted !== undefined && (
@@ -76,7 +76,6 @@ export function NetworkStatus({ path, network, volumes }: { path: string; networ
         {mounts === undefined ? t("正在加载") : mounts === null ? t("未能读取") : mounted ? t("已挂载") : t("未挂载")}
       </Badge>
       {mounted === false && <FinderButton reconnect />}
-      <Button type="button" size="icon-sm" variant="ghost" aria-label={t("刷新")} onClick={refresh}><RefreshCw /></Button>
     </>
   );
 }
@@ -104,14 +103,17 @@ export function NetworkFolderDialog({ volumes, value, onChange, onPick, onAdd, o
         <fieldset disabled={busy} className="flex min-w-0 flex-col gap-4">
           <div className="flex items-center justify-between">
             <span className="text-sm font-medium">{t("已挂载的网络存储")}</span>
-            <Button type="button" size="sm" variant="ghost" onClick={refresh}><RefreshCw />{t("刷新")}</Button>
+            <Button type="button" size="sm" variant="ghost" onClick={refresh}>
+              <RefreshCw data-icon="inline-start" />
+              {t("刷新")}
+            </Button>
           </div>
           <div className="max-h-52 divide-y overflow-y-auto rounded-lg border" aria-live="polite">
             {mounts?.length ? mounts.map(([path, kind]) => (
               <div key={path} className="flex items-center gap-3 p-3">
                 <Network className="size-5 shrink-0 text-muted-foreground" />
                 <div className="min-w-0 flex-1">
-                  <p className="truncate text-sm font-medium">{path.split("/").pop()}</p>
+                  <p className="truncate text-sm font-medium">{path.split("/").filter(Boolean).pop() || path}</p>
                   <p className="break-all text-caption text-muted-foreground">{kind === "smbfs" ? "SMB" : kind.toUpperCase()} · {path}</p>
                 </div>
                 <Button type="button" variant="outline" size="sm" onClick={() => onPick(path)}>{t("选择文件夹")}</Button>

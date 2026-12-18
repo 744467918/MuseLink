@@ -7,23 +7,21 @@
 ## [Unreleased]
 
 ### 보안 수정
-- **macOS 네트워크 폴더 권한 유지** 마운트 해제 후 같은 경로에 로컬 폴더가 생겨도 재시작하거나 다른 폴더를 저장할 때 권한이 유지되며, 다시 마운트하면 기존 토큰을 사용할 수 있습니다.
-  - 두 모드 모두 오프라인 네트워크 별칭을 통한 로컬 폴더 접근을 차단하고 해당 경로의 파일을 역방향 인계에 사용하는 것을 거부합니다.
 - **토큰의 협업 작업 권한을 꺼도 일부 작업 API를 호출할 수 있던 권한 검증 누락 수정**: 로컬 폴더 읽기/쓰기 권한을 유지한 채 특정 Muse 토큰의 「협업 작업」 권한을 명시적으로 끈 경우에도 작업 등록, 상태 조회, 결과 조회, 인계 파일 읽기, 응답, 취소 등 모든 협업 엔드포인트를 일관되게 차단하도록 수정했습니다. 협업 권한만 단독 해제할 때도 해당 토큰의 진행 중인 작업을 즉시 취소하며 롱폴링 반환 전 권한을 재검증합니다.
   - `core/api.rs`에 `ApiState::agent_tasks_for`를 추가해 8개 `/agent/v1/agent-tasks*` 엔드포인트 전체에 일괄 적용하고, `agent_task_status` 롱폴링 대기 종료 후 `access_guard` 하에서 토큰 신원과 `available_for`를 재검증(권한 해제 시 캐시 본문 없이 401 반환)하도록 보강했습니다. `core/agent_tasks/runtime.rs`의 `available_for`를 네트워크 별칭 검사와 정렬하고 `submit_task`에 심층 검사를 추가했으며, `service.rs::update_agent_token`에서 `scopes.agent_tasks` 단독 비활성화 시에도 `revoke_token_tasks`를 호출하도록 수정했습니다.
 
 ### 추가 및 개선
-- **macOS 네트워크 폴더** 권한 화면에서 공유 폴더를 선택하고 마운트 상태와 Finder 재연결 방법을 확인할 수 있습니다.
 - **로컬 CLI 실행 도구의 사용자 지정 실행 파일 경로 지원** ([#61](https://github.com/Aenvo/MuseLink/issues/61), [@AiLee77](https://github.com/AiLee77) 제안): 「Agent 연결」 페이지의 자동 실행 영역에 「사용자 지정 경로」 패널을 추가해 포터블 Codex(예: Codex Desktop 포터블 패키지의 `resources\codex.exe`)나 시스템 `PATH` 밖에 설치된 Claude Code / Codex CLI를 직접 선택·검증하고 언제든 자동 감지로 복원할 수 있습니다.
   - `profile.rs`에 `DesktopState.agent_task_cli_paths`(데스크톱 로컬 설정 전용, `/agent/v1`·`/approval` 쓰기 불가)를 추가하고, `cli_runner.rs`에 정적 경로 검증(절대 경로 필수, 네트워크 공유 경로 및 비실행 파일 차단)과 4초 무창 읽기 전용 프로브(`codex exec --help` / `claude --version`, Windows `ChildJob` / Unix `setsid`+`killpg` 프로세스 트리 회수)를 구현해 데스크톱 GUI 런처 오선택이나 응답 없는 프로그램을 차단하며, 사용자 지정 경로가 유효하지 않을 때 `PATH`로 암묵적 폴백하지 않고 명확히 안내합니다.
   - `access_runtime.rs`의 동적 쓰기 보호를 외부 검색과 사용자 지정 CLI 소스로 분리하고 `service.rs` 저장 흐름을 직렬화했으며, 원본 경로·Windows 긴 경로 표기·심볼릭 링크 실제 대상을 모두 쓰기 보호에 등록했습니다(대상 해석 실패나 네트워크 공유 경로는 fail-closed 차단). Windows 배치 실행은 `cmd.exe /D /S /C` 표준 따옴표 래핑과 메타문자 차단을 적용해 공백 포함 경로와 인자를 안정적으로 전달하며, `pick_executable`의 도구별 대화 상자 제목·Windows 실행 파일 필터 및 4개 언어 UI 문구를 동기화했습니다.
-- **macOS 마운트된 네트워크 볼륨 자동 감지 및 격리 지원**: macOS에 마운트된 SMB / NFS / AFP / WebDAV 등 원격 볼륨을 네트워크 폴더로 자동 인식해 기본 명령 실행 차단, 백그라운드 상주 스캔 제외, 마운트 해제 시 오프라인 격리를 적용하여 로컬 디스크와 시작 흐름에 영향을 주지 않습니다.
-  - `core/access.rs`에 macOS용 `libc::statfs` 경계 검사 기반 `f_fstypename` 및 `MNT_LOCAL` 판별을 구현(APFS·HFS+·ExFAT 및 로컬 FUSE 볼륨은 로컬 유지, 언마운트 시 `/Volumes`로 폴백 금지)하고, `core/access_runtime.rs`에서 `network_roots`와 폴더 권한 모드의 `folder_network_aliases` 네트워크 출처 바인딩을 지속 유지해(언마운트 경로에 동명 로컬 디렉터리가 생겨도 로컬 권한으로 자동 강등되지 않으며 읽기·쓰기·검색·인계·`exec` 실시간 접근을 모두 fail-closed 차단) `lib.rs::resolve_network_folder`와 `file-access-panel.tsx`에서 macOS 네트워크 폴더 추가 및 배지 표시를 지원합니다.
+- **macOS 마운트된 네트워크 볼륨 선택 UI·상태 표시·WebDAV 쓰기 및 격리 지원**: macOS에 마운트된 SMB / NFS / AFP / WebDAV 등 원격 볼륨을 「권한」 화면에서 바로 선택하고 마운트 상태와 Finder 재연결 안내를 확인할 수 있습니다. 쓰기 가능한 WebDAV 공유의 파일 생성·덮어쓰기를 지원하며, 기본 명령 실행 차단·상주 스캔 제외·언마운트 및 동명 로컬 디렉터리 출현 시 권한 유지와 격리를 적용했습니다.
+  - `core/access.rs`에 macOS용 `libc::statfs` 경계 검사 기반 `f_fstypename` 및 `MNT_LOCAL` 판별을 구현(APFS·HFS+·ExFAT 및 로컬 FUSE 볼륨은 로컬 유지, 언마운트 시 `/Volumes`로 폴백 금지)하고, `core/access_runtime.rs`에서 `network_roots`와 `folder_network_aliases`의 네트워크 출처 바인딩을 지속 유지(언마운트 경로에 동명 로컬 디렉터리가 생겨도 재시작·타 폴더 저장 시 권한을 잃지 않으며 읽기·쓰기·검색·역방향 인계·`exec`를 fail-closed 차단하고 재마운트 시 자동 복구)하며, 락 내부 판별은 비차단 `getfsstat(MNT_NOWAIT)` 최심 마운트 조회로 통일해 UI 멈춤을 방지했습니다.
+  - `core/handle/unix.rs`에서 macOS WebDAV 원자적 쓰기를 수정(`fstatfs`로 WebDAV를 확인하고 `F_FULLFSYNC`가 `ENOTTY`를 반환한 경우에만 동일 fd로 `fsync` 후, 쓰기 잠금 해제 뒤 검증된 부모 디렉터리 핸들에서 `O_NOFOLLOW`로 다시 열어 동일성을 검증하고 `renameat` 실행)했으며, `lib.rs`와 `network-folders.tsx`에 `list_network_mounts`·`open_network_finder`·공유 선택 대화 상자를 추가했습니다.
 - **수동 병합 충돌 해결 후 관리형 Worktree 상태 자동 동기화 수정**: 관리형 Git Worktree 자동 병합에서 충돌이 발생한 뒤 사용자가 터미널에서 수동으로 충돌을 해결하고 커밋하면, MuseLink가 해당 작업 브랜치가 대상 브랜치에 병합되었음을 자동 감지해 목록과 상세 화면을 모두 동기화하여 보관/정리 시 미병합으로 오판하지 않습니다. 능동 병합 시에도 주 저장소가 기록된 대상 브랜치에 있는지 먼저 검증합니다.
   - `ManagedWorktreeState`에 `target_branch`를 기록하고 `core/agent_tasks/git_ops.rs`의 `is_worktree_branch_merged`와 `merge_managed_worktree_with_title`에서 `MERGE_HEAD`·`REBASE_HEAD`·`CHERRY_PICK_HEAD`·`REVERT_HEAD`·`rebase-merge`·`rebase-apply` 중간 상태(단일 `--git-dir` 조회 + 로컬 존재 확인)와 detached HEAD를 차단하며, 능동 병합 전 현재 브랜치 일치 확인과 병합 후 조상 관계 검증을 수행합니다. 목록/상세 동기화 결과 재사용과 자동 실행의 경량 대기 후보 목록 조회로 중복 Git 호출을 대폭 줄이고 프런트엔드 `pages/tasks.tsx` 선택 동기화에 연동했습니다.
 - **진입점 자가 진단 연결 실패(`stage=connect`) 루프백 점검 안내 보강** ([#39](https://github.com/Aenvo/MuseLink/issues/39)): 연결 단계에서 실패할 때 먼저 `ping 127.0.0.1`로 로컬 루프백을 확인하도록 안내하고, Windows에서는 관리자 권한으로 Windows 방화벽을 껐다가 다시 켜 WFP 필터 테이블을 재구성하는 해결 방법도 함께 제시합니다.
   - `lib.rs`에 `stage_connect_error_message`를 분리해 4개 언어 안내 문구와 단위 테스트를 추가했습니다.
-- **로컬 Agent 브랜드 아이콘 확장 및 클라이언트 식별 정확도 개선**: 「Agent 연결」 및 협업 작업 화면에 CodeBuddy, WorkBuddy, CommandCode, Hermes, Ollama, OMP, Pi, Qwen, ZCode, Zhipu, Anthropic 등 11종 브랜드 아이콘을 추가하고 식별 정확도와 다크 테마 시인성을 높였습니다.
+- **로컬 Agent 브랜드 아이콘 확장·24px 테두리 없는 표시 및 클라이언트 식별 정확도 개선**: 「Agent 연결」 및 협업 작업 화면에 CodeBuddy, WorkBuddy, CommandCode, Hermes, Ollama, OMP, Pi, Qwen, ZCode, Zhipu, Anthropic 등 11종 브랜드 아이콘을 추가하고, 연결된 Agent 목록 아이콘을 24px 테두리·배경 없는 형태로 확대(사이드바 아이콘도 함께 정리)해 식별 정확도와 다크 테마 시인성을 높였습니다.
   - `core/mcp_server.rs`에서 범용 SDK 이름일 때 `clientInfo.title`로 폴백하도록 보강하고 `User-Agent` 토큰 매핑을 확장했으며, 프런트엔드와 백엔드 모두 구체적 클라이언트/IDE 브랜드를 하위 모델 제공사명보다 우선하면서 토큰 경계 매칭으로 통일(`copilot`·`api`가 `pi`, `ZCode GLM`이 `zhipu`로 오인되는 문제 차단)하고 `antigravity.svg`·`hermes.svg` 등 다색/복합 SVG를 정적 에셋으로 분리해 그라데이션 ID 충돌과 반복 필터 합성 부담을 없앴습니다.
 - **로컬 CLI 실행 호환성 강화 및 상태 스냅샷 성능 최적화**: Claude Code와 Codex의 비대화형 권한 호환성, 미수령 종료 검증, 원자적 동시 실행 상한 및 종료 작업 연동 회수를 강화하고, 상태 폴링 중 반복 디스크 스캔과 락 내부 시스템 호출을 제거했습니다.
   - `core/cli_runner.rs`, `service.rs`, `local-mcp-card.tsx`에서 Claude `WorkspaceAuto`에 `--allowedTools mcp__muselink__*`, Codex `WorkspaceAuto` 및 기본 설정 스니펫에 `-c approval_policy=never`와 `muselink` 서버 전용 `default_tools_approval_mode = "approve"`를 적용했습니다. 종료 코드 `0` 이후에도 작업 수령 여부를 재확인(미수령 시 실패로 전환하고 MCP 승인/설정 안내 표시)하고 `NO_COLOR=1`/`FORCE_COLOR=0`·ANSI 제거·`stdin` 취소 지원·파이프 종료 타임아웃을 추가했으며, 자동 실행 동시 상한(`MAX_CONCURRENT_AUTO_RUNS = 2`)을 단일 임계 영역에서 원자적으로 보장하고 일시적 시작 실패에 제한 횟수 재시도를 제공합니다.
@@ -32,9 +30,6 @@
   - `POST /agent/v1/agent-tasks/{task_id}/muse-result`를 추가했습니다(`{"summary","outcome":"completed"|"failed"}`, 요약 최대 16 KiB, 한 번만 제출 가능, 같은 내용 재전송은 멱등, 수령 전이면 수령 확인도 함께 처리). 결과는 `muse_result`로 상태, 상세, MCP `muselink_get_task` / `muselink_poll_reply`에 나타나며, `muselink_poll_reply`는 수령 확인 후에도 결과가 올 때까지 기다립니다. 작업 상태(`muse_acked`), 의존성 판정, 토큰 공개 범위는 바뀌지 않았고, 4개 언어 Muse 연결 안내와 MCP 도구 설명도 갱신했습니다. Muse 처리 대기 중인 역방향 인계에는 목록과 상태에 다음에 호출할 API를 알려 주는 `respond_hint`를 붙여, 연결 안내가 오래된 Muse도 따를 수 있도록 했습니다.
 
 ### 개선 및 수정
-- **Agent 아이콘 개선** 연결된 Agent 목록에서 아이콘을 키우고 목록과 사이드바에서 아이콘의 테두리와 배경색을 제거했습니다.
-- **macOS WebDAV 쓰기 오류 수정** 쓰기 권한이 있는 공유에서 파일을 새로 만들거나 덮어쓸 수 있습니다.
-  - WebDAV 임시 파일의 전체 플러시가 `ENOTTY`를 반환할 때만 같은 핸들에서 `fsync`를 호출합니다. 쓰기 잠금을 해제한 뒤 검증된 디렉터리에서 파일을 다시 열어 동일성을 확인한 후 원자적으로 교체합니다.
 - **Muse가 작업 목록에서 역방향 인계 본문을 바로 읽을 수 있도록 개선** ([#62](https://github.com/Aenvo/MuseLink/pull/62), [@sukesan666](https://github.com/sukesan666) 기여): 사용자 승인을 거쳐 로컬 Agent가 Muse에 보낸 역방향 인계의 본문과 첨부 파일 목록이 이제 작업 목록, 단일 작업 상태, 수령 확인(ack) 응답에 포함되어, Muse가 본문을 승인 콘솔에서만 볼 수 있다고 오해하지 않습니다. 4개 언어 Muse 연결 안내에도 「본문과 첨부를 읽고, 수령을 확인한 뒤 작업」하는 흐름을 명시했습니다.
   - `agent_to_muse` 방향 작업에만 적용: `GET /agent/v1/agent-tasks` 각 항목에 `summary`(4 KiB 초과 시 잘라 내고 `summary_truncated` 표시)와 `handoff_files`(상대 경로)를 추가하고, `GET /agent/v1/agent-tasks/{task_id}`와 `POST .../ack`에는 전체 `summary`, `summary_truncated`, `handoff_files`(크기와 SHA-256 포함)를 추가했습니다. Muse → Agent 방향의 결과 본문은 기존대로 피드의 `result_summary`(검토 대기 시)와 `/result`로만 제공되며, 공개 범위와 토큰 판정은 바뀌지 않았습니다.
 

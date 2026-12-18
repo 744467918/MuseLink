@@ -2,7 +2,7 @@ import { NetworkFolderDialog, NetworkStatus, useNetworkMounts } from "@/componen
 import { toast } from "sonner";
 import { useLanguage, type Translate } from "@/lib/i18n";
 import { useId, useRef, useState } from "react";
-import { Check, ChevronDown, FolderOpen, Network, Trash2 } from "lucide-react";
+import { Check, ChevronDown, FolderOpen, Network, RefreshCw, Trash2 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { DropdownMenu } from "radix-ui";
 import { Notice, type Confirmation } from "@/components/feedback";
@@ -240,9 +240,13 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, networkAliases, p
   };
 
   const removeFolder = async (name: string) => {
+    const removedPath = roots[name];
     const nextRoots = Object.fromEntries(Object.entries(roots).filter(([key]) => key !== name));
     if (!autoSave) {
       setRoots(nextRoots);
+      if (removedPath) {
+        setDraftNetworkPaths(previous => previous.filter(item => item !== removedPath));
+      }
       setError(null);
       return;
     }
@@ -637,7 +641,13 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, networkAliases, p
                 {canAddNetworkFolder && !diskConfirmationRequired ? (
                   <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => { setAddingNetwork(value => value === "full" ? false : "full"); setError(null); }}>
                     <Network data-icon="inline-start" />
-                    {macNetwork ? t("添加网络目录") : t("添加网络路径")}
+                    {t("添加网络目录")}
+                  </Button>
+                ) : null}
+                {macNetwork && !diskConfirmationRequired && attachedNetworkFolders.length > 0 ? (
+                  <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => void volumes.refresh()}>
+                    <RefreshCw data-icon="inline-start" />
+                    {t("刷新")}
                   </Button>
                 ) : null}
               </div>
@@ -715,7 +725,13 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, networkAliases, p
                 {canAddNetworkFolder ? (
                   <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => { setAddingNetwork(value => value === "folders" ? false : "folders"); setError(null); }}>
                     <Network data-icon="inline-start" />
-                    {macNetwork ? t("添加网络目录") : t("添加网络路径")}
+                    {t("添加网络目录")}
+                  </Button>
+                ) : null}
+                {macNetwork && hasFolderNetworkRoots ? (
+                  <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => void volumes.refresh()}>
+                    <RefreshCw data-icon="inline-start" />
+                    {t("刷新")}
                   </Button>
                 ) : null}
               </div>

@@ -1126,7 +1126,7 @@ test("macOS mounted folder picker confirms the selected subfolder before saving"
   const badgeStyle = await offline.getAttribute("class");
   assert.equal(await offline.locator(".bg-status-warning").count(), 1);
   const finder = page.getByRole("button", { name: "打开访达" });
-  const rowItems = [page.getByTitle(path), offline, finder, page.getByRole("button", { name: "刷新" }),
+  const rowItems = [page.getByTitle(path), offline, finder,
     page.getByRole("button", { name: "移除目录 Design" })];
   const centers = await Promise.all(rowItems.map(async item => {
     const { y, height } = await item.boundingBox();
