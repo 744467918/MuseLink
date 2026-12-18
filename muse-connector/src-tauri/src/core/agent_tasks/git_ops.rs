@@ -343,9 +343,11 @@ pub fn collect_git_evidence(
     }
 }
 
-/// 将受管 Worktree 的提交合并回原仓库当前分支。
-/// 若隔离副本内有已验收但尚未提交的改动（且不含敏感路径），会自动在副本内生成一笔任务提交后再合并；
-/// 仍严格要求原项目主目录工作区干净，绝不覆盖用户主目录未提交改动。
+/// 将受管 Worktree 的提交合并回原仓库目标分支。
+/// - 修改任何工作树之前，先核验主仓库无进行中的 Git 操作（merge/rebase/cherry-pick/revert）、
+///   未处于 detached HEAD、工作区干净，且当前分支与记录的 `target_branch` 一致；
+/// - 若隔离副本内有已验收但尚未提交的改动（且不含敏感路径），会自动在副本内生成一笔任务提交后再合并；
+/// - 合并命令成功后再次核验任务提交已进入目标分支，绝不误标已合并。
 pub fn merge_managed_worktree_with_title(
     wt: &ManagedWorktreeState,
     task_title: Option<&str>,
@@ -353,6 +355,53 @@ pub fn merge_managed_worktree_with_title(
     if wt.cleaned {
         return Err("managed worktree has already been cleaned up".to_owned());
     }
+    if !wt.repo_root.is_dir() {
+        return Err("primary repository directory is unavailable".to_owned());
+    }
+    if repo_has_in_progress_git_op(&wt.repo_root) {
+        return Err(
+            "primary repository has an in-progress Git operation; finish or abort it before merging"
+                .to_owned(),
+        );
+    }
+    let current_branch = git_stdout_trimmed(
+        &wt.repo_root,
+        &["symbolic-ref", "--short", "-q", "HEAD"],
+    )
+    .ok_or_else(|| {
+        "primary repository is on a detached HEAD; switch to the target branch before merging"
+            .to_owned()
+    })?;
+    if current_branch == wt.branch {
+        return Err("primary repository cannot merge the task branch into itself".to_owned());
+    }
+    if let Some(expected_target) = wt
+        .target_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && current_branch != expected_target
+    {
+        return Err(format!(
+            "primary repository is on branch `{current_branch}`, expected target branch `{expected_target}`; switch back to `{expected_target}` before merging"
+        ));
+    }
+    // Refuse merging into a dirty primary repository before touching the worktree.
+    let main_dirty = git_cmd(&wt.repo_root, &["status", "--porcelain=v1"])
+        .map_err(|e| format!("failed to inspect primary repo status: {e}"))?;
+    if !main_dirty.status.success() {
+        return Err("failed to inspect primary repo status".to_owned());
+    }
+    if !String::from_utf8_lossy(&main_dirty.stdout)
+        .trim()
+        .is_empty()
+    {
+        return Err(
+            "primary repository has uncommitted changes; commit or stash them before merging"
+                .to_owned(),
+        );
+    }
+
     // If worktree still has uncommitted changes from an accepted task, auto-commit them safely inside the worktree.
     let wt_dirty = git_cmd(&wt.worktree_dir, &["status", "--porcelain=v1", "-uall"])
         .map_err(|e| format!("failed to inspect worktree status: {e}"))?;
@@ -424,21 +473,10 @@ pub fn merge_managed_worktree_with_title(
         }
     }
 
-    // Refuse merging into a dirty primary repository to avoid clobbering user's WIP.
-    let main_dirty = git_cmd(&wt.repo_root, &["status", "--porcelain=v1"])
-        .map_err(|e| format!("failed to inspect primary repo status: {e}"))?;
-    if !main_dirty.status.success() {
-        return Err("failed to inspect primary repo status".to_owned());
-    }
-    if !String::from_utf8_lossy(&main_dirty.stdout)
-        .trim()
-        .is_empty()
-    {
-        return Err(
-            "primary repository has uncommitted changes; commit or stash them before merging"
-                .to_owned(),
-        );
-    }
+    let branch_ref = format!("refs/heads/{}", wt.branch);
+    let task_tip_oid =
+        git_stdout_trimmed(&wt.repo_root, &["rev-parse", "-q", "--verify", &branch_ref])
+            .ok_or_else(|| format!("task branch `{}` no longer exists", wt.branch))?;
 
     let out = git_cmd(&wt.repo_root, &["merge", "--no-edit", &wt.branch])
         .map_err(|e| format!("failed to run git merge: {e}"))?;
@@ -451,6 +489,18 @@ pub fn merge_managed_worktree_with_title(
                 .trim()
                 .to_owned(),
         );
+    }
+
+    let target_ref = format!("refs/heads/{current_branch}");
+    let merged_into_target = git_cmd(
+        &wt.repo_root,
+        &["merge-base", "--is-ancestor", &task_tip_oid, &target_ref],
+    )
+    .is_ok_and(|o| o.status.success());
+    if !merged_into_target {
+        return Err(format!(
+            "merge completed but task commit was not found in target branch `{current_branch}`"
+        ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
@@ -516,34 +566,25 @@ pub fn export_unmerged_patch(wt: &ManagedWorktreeState) -> Option<String> {
 }
 
 fn repo_has_in_progress_git_op(repo_root: &Path) -> bool {
-    for sentinel in [
+    let Some(git_dir_raw) = git_stdout_trimmed(repo_root, &["rev-parse", "--git-dir"]) else {
+        return false;
+    };
+    let p = PathBuf::from(&git_dir_raw);
+    let git_dir = if p.is_absolute() {
+        p
+    } else {
+        repo_root.join(p)
+    };
+    [
         "MERGE_HEAD",
         "REBASE_HEAD",
         "CHERRY_PICK_HEAD",
         "REVERT_HEAD",
-    ] {
-        if let Ok(out) = git_cmd(repo_root, &["rev-parse", "-q", "--verify", sentinel])
-            && out.status.success()
-        {
-            return true;
-        }
-    }
-    for dir_name in ["rebase-merge", "rebase-apply"] {
-        if let Some(rel_or_abs) =
-            git_stdout_trimmed(repo_root, &["rev-parse", "--git-path", dir_name])
-        {
-            let p = PathBuf::from(&rel_or_abs);
-            let full = if p.is_absolute() {
-                p
-            } else {
-                repo_root.join(p)
-            };
-            if full.exists() {
-                return true;
-            }
-        }
-    }
-    false
+        "rebase-merge",
+        "rebase-apply",
+    ]
+    .iter()
+    .any(|name| git_dir.join(name).exists())
 }
 
 /// 检查受管 Worktree 的提交是否已通过外部手动合并（例如手动解冲突后提交）并入主仓库目标分支。
@@ -576,11 +617,6 @@ pub fn is_worktree_branch_merged(
     {
         let candidate = format!("refs/heads/{target_branch}");
         if candidate == worktree_branch_ref {
-            return false;
-        }
-        let exists = git_cmd(&wt.repo_root, &["rev-parse", "-q", "--verify", &candidate])
-            .is_ok_and(|out| out.status.success());
-        if !exists {
             return false;
         }
         candidate
@@ -636,10 +672,18 @@ pub fn is_worktree_branch_merged(
 
 /// 检测受管 Worktree 是否包含未合并提交或未提交改动。
 pub fn worktree_has_unmerged_changes(wt: &ManagedWorktreeState) -> bool {
+    worktree_has_unmerged_changes_checked(wt, false)
+}
+
+/// 在调用方刚刚完成外部合并核验确认仍未合并时，跳过重复的 `is_worktree_branch_merged` Git 子进程探测。
+pub fn worktree_has_unmerged_changes_checked(
+    wt: &ManagedWorktreeState,
+    already_verified_not_merged: bool,
+) -> bool {
     if wt.cleaned || wt.merged || !wt.worktree_dir.exists() {
         return false;
     }
-    if is_worktree_branch_merged(wt, None) {
+    if !already_verified_not_merged && is_worktree_branch_merged(wt, None) {
         return false;
     }
     let range = format!("{}..HEAD", wt.base_commit);

@@ -10,6 +10,6 @@ pub use model::{
     TaskDetailView, TaskFileDiff, TaskSpace, VerificationRun, WorkerIdentity, WorkspaceMode,
 };
 pub use runtime::{
-    AgentTaskRuntime, MAX_TASK_WAIT_MS, PlanSubmitInput, ResultSubmitInput, TaskAuditSink,
-    TaskError,
+    AgentTaskRuntime, MAX_TASK_WAIT_MS, PlanSubmitInput, QueuedAutoDispatchCandidate,
+    ResultSubmitInput, TaskAuditSink, TaskError,
 };

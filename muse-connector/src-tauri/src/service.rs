@@ -4,8 +4,8 @@ use crate::core::{
     access_runtime::{AccessRuntime, HealthProbeGuard, IndexStatus},
     agent_tasks::{
         AgentTaskReplyRequest, AgentTaskRuntime, AgentTaskStatusView, AgentTasksSnapshot,
-        PurgeArchivedOutcome, TaskAuditSink, TaskDeleteOutcome, TaskDetailView, TaskSpace,
-        WorkspaceMode,
+        PurgeArchivedOutcome, QueuedAutoDispatchCandidate, TaskAuditSink, TaskDeleteOutcome,
+        TaskDetailView, TaskSpace, WorkspaceMode,
     },
     agent_tokens::{
         AgentPrincipal, AgentTokenDraft, AgentTokenUpdate, AgentTokenView, IssuedAgentToken,
@@ -2968,17 +2968,15 @@ impl ServiceController {
         self.cli_runner.refresh_detected_tools()
     }
 
-    fn build_cli_pickup_prompt(task: &TaskDetailView) -> String {
-        let is_resume = task.previous_attempt.is_some();
-        let cwd = if !task.effective_cwd.is_empty() {
-            task.effective_cwd.as_str()
-        } else {
-            task.source_cwd.as_str()
-        };
+    fn build_cli_pickup_prompt_parts(
+        task_id: &str,
+        title: &str,
+        cwd: &str,
+        is_resume: bool,
+    ) -> String {
         let mut lines = vec![
             format!(
-                "Claim and complete MuseLink task `{}` (\"{}\") via the `muselink` MCP server.",
-                task.task_id, task.spec.title
+                "Claim and complete MuseLink task `{task_id}` (\"{title}\") via the `muselink` MCP server."
             ),
             format!("- Working directory: {cwd}"),
         ];
@@ -2994,6 +2992,20 @@ impl ServiceController {
             );
         }
         lines.join("\n")
+    }
+
+    fn build_cli_pickup_prompt(task: &TaskDetailView) -> String {
+        let cwd = if !task.effective_cwd.is_empty() {
+            task.effective_cwd.as_str()
+        } else {
+            task.source_cwd.as_str()
+        };
+        Self::build_cli_pickup_prompt_parts(
+            &task.task_id,
+            &task.spec.title,
+            cwd,
+            task.previous_attempt.is_some(),
+        )
     }
 
     fn launch_cli_for_task(
@@ -3080,41 +3092,31 @@ impl ServiceController {
         }
     }
 
-    fn launch_auto_cli_for_task(
+    fn launch_auto_cli_for_candidate(
         &self,
-        task: &TaskDetailView,
+        candidate: &QueuedAutoDispatchCandidate,
         tool: LocalCliTool,
         permission_mode: CliPermissionMode,
     ) -> Result<CliRunView, AutoStartError> {
-        if task.direction == crate::core::agent_tasks::model::TaskDirection::AgentToMuse {
-            return Err(AutoStartError::Failed(
-                "reverse handoff tasks cannot be executed by a local CLI".into(),
-            ));
-        }
-        if task.status != crate::core::agent_tasks::AgentTaskStatus::Queued {
-            return Err(AutoStartError::Failed(
-                "task is not waiting to be claimed".into(),
-            ));
-        }
         let snap = self.agent_tasks.snapshot();
         if !snap.enabled || !snap.mcp_running {
             return Err(AutoStartError::Failed(
                 "local Agent collaboration service is not running".into(),
             ));
         }
-        let cwd_raw = if !task.effective_cwd.is_empty() {
-            &task.effective_cwd
-        } else {
-            &task.source_cwd
-        };
-        let cwd = std::path::PathBuf::from(cwd_raw);
-        let prompt = Self::build_cli_pickup_prompt(task);
+        let cwd_display = candidate.cwd.to_string_lossy();
+        let prompt = Self::build_cli_pickup_prompt_parts(
+            &candidate.task_id,
+            &candidate.title,
+            &cwd_display,
+            false,
+        );
         let view = self.cli_runner.start_auto_run(
-            task.task_id.clone(),
-            task.last_change_seq,
+            candidate.task_id.clone(),
+            candidate.last_change_seq,
             MAX_CONCURRENT_AUTO_RUNS,
             tool,
-            cwd,
+            candidate.cwd.clone(),
             prompt,
             permission_mode,
         )?;
@@ -3124,7 +3126,7 @@ impl ServiceController {
             &format!(
                 "Started managed {} CLI run for task {}",
                 tool.label(),
-                task.task_id
+                candidate.task_id
             ),
         );
         Ok(view)
@@ -3148,17 +3150,13 @@ impl ServiceController {
         if self.cli_runner.active_count() >= MAX_CONCURRENT_AUTO_RUNS {
             return;
         }
-        let tasks = self.agent_tasks.list_space_tasks(None);
-        for task in tasks {
-            if task.archived
-                || task.direction == crate::core::agent_tasks::model::TaskDirection::AgentToMuse
-                || task.status != crate::core::agent_tasks::AgentTaskStatus::Queued
-                || task.previous_attempt.is_some()
-            {
-                continue;
-            }
-            match self.launch_auto_cli_for_task(&task, tool, desktop.agent_task_cli_permission_mode)
-            {
+        let candidates = self.agent_tasks.list_queued_auto_dispatch_candidates();
+        for candidate in candidates {
+            match self.launch_auto_cli_for_candidate(
+                &candidate,
+                tool,
+                desktop.agent_task_cli_permission_mode,
+            ) {
                 Ok(_) => {}
                 Err(AutoStartError::AtCapacity) => break,
                 Err(
@@ -3173,7 +3171,7 @@ impl ServiceController {
                         &format!(
                             "Auto-dispatch {} CLI for task {} failed: {}",
                             tool.label(),
-                            task.task_id,
+                            candidate.task_id,
                             err
                         ),
                     );
