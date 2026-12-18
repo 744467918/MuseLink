@@ -453,7 +453,7 @@ jobs:
       contents: read
       id-token: write
       attestations: write
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always

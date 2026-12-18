@@ -1151,7 +1151,7 @@ export default function TasksPage({
               {selectedCliRun?.state !== "starting" && selectedCliRun?.state !== "running" ? (
                 <div className="rounded-md border border-status-warning/35 bg-banner-sandbox-bg/20 px-3 py-2 text-xs leading-relaxed text-status-warning">
                   {t(
-                    "若当前 Agent 是在外部窗口（如 Codex、Claude 或 Cursor）手动运行的，MuseLink 无法远程中止它；确认更换后请先在原窗口点击停止，避免两个 Agent 同时写入同一副本目录。",
+                    "若当前 Agent 是在外部窗口手动运行的，MuseLink 无法远程中止它；确认更换后请先在原窗口点击停止，避免两个 Agent 同时写入同一副本目录。",
                   )}
                 </div>
               ) : null}

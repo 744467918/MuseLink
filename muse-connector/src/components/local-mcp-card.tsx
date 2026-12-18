@@ -484,7 +484,7 @@ export function LocalMcpPage({
   const rotateToken = () => {
     confirm({
       title: t("重置本地连接密钥？"),
-      description: t("旧的本地连接密钥将立即失效，已在 Claude、Codex、Antigravity 或 Cursor 中保存的配置需同步更新。"),
+      description: t("旧的本地连接密钥将立即失效，已在本机 Agent 客户端中保存的配置需同步更新。"),
       action: t("重置密钥"),
       variant: "warning",
       execute: async () => {
@@ -719,7 +719,7 @@ export function LocalMcpPage({
                 </div>
               ) : (
                 <div className="rounded-lg border border-dashed border-border bg-muted/10 px-3.5 py-2.5 text-xs text-muted-foreground">
-                  {t("暂未检测到本机 Agent 连入。完成下方配置并在 Claude、Codex、Antigravity 或 Cursor 中触发一次工具加载后，这里会实时显示已连入的客户端。")}
+                  {t("暂未检测到本机 Agent 连入。完成下方配置并在任意支持 MCP 的本机 Agent 中触发一次工具加载后，这里会实时显示已连入的客户端。")}
                 </div>
               )}
             </div>
@@ -1135,7 +1135,7 @@ export function LocalMcpPage({
                             {t("默认执行工具")}
                           </label>
                           <p className="text-xs leading-[18px] text-muted-foreground">
-                            {t("自动执行或点击「立即执行」时优先使用的本机命令行工具；Cursor 与 Antigravity 仍可通过复制任务指令接手。")}
+                            {t("自动执行或点击「立即执行」时优先使用的本机命令行工具；其他本机 Agent 仍可通过复制任务指令接手。")}
                           </p>
                         </div>
                         <Select

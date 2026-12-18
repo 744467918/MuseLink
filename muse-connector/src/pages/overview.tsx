@@ -74,7 +74,7 @@ export default function Overview({
         <CardHeader>
           <CardTitle>{t("首次配置")}</CardTitle>
           <CardDescription>
-            {t("按指引完成本机授权、加密连接与 Muse 接入，即可联动 Claude、Codex、Antigravity、Cursor 等本机 Agent 协作。")}
+            {t("按指引完成本机授权、加密连接与 Muse 接入，即可联动支持 MCP 的本机 Agent 协作。")}
           </CardDescription>
         </CardHeader>
         {!guideVisible ? (
