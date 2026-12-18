@@ -392,6 +392,16 @@ impl ApiState {
     pub(crate) fn agent_tasks(&self) -> Option<&Arc<AgentTaskRuntime>> {
         self.inner.agent_tasks.get()
     }
+    pub(crate) fn agent_tasks_for(
+        &self,
+        principal: &AgentPrincipal,
+    ) -> Option<Arc<AgentTaskRuntime>> {
+        self.inner
+            .agent_tasks
+            .get()
+            .filter(|t| t.available_for(principal))
+            .cloned()
+    }
     pub(crate) fn remote_approval(&self) -> Option<&Arc<RemoteApprovalRuntime>> {
         self.inner.remote_approval.get()
     }
@@ -2467,7 +2477,7 @@ async fn inspect_agent_tasks(state: ApiState, request: Request, mode: TaskInspec
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
         };
-        let Some(tasks) = state.agent_tasks().filter(|t| t.available_for(&principal)) else {
+        let Some(tasks) = state.agent_tasks_for(&principal) else {
             return task_error_response(&state, &parts, None, TaskError::Disabled);
         };
         if matches!(mode, TaskInspection::Spaces) {
@@ -2534,7 +2544,7 @@ async fn agent_task_ack(
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
         };
-        let Some(tasks) = state.agent_tasks().filter(|t| t.available_for(&principal)) else {
+        let Some(tasks) = state.agent_tasks_for(&principal) else {
             return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
         };
         match tasks.ack_task(&principal.token_id, &task_id, req.note.as_deref()) {
@@ -2591,14 +2601,14 @@ async fn agent_task_submit(State(state): State<ApiState>, request: Request) -> R
     let Ok(req) = serde_json::from_value::<AgentTaskSubmitRequest>(body) else {
         return post_failure(&state, &parts, 400, "invalid agent task request", true).await;
     };
-    let Some(tasks) = state.inner.agent_tasks.get().cloned() else {
-        return post_failure(&state, &parts, 403, "agent_tasks_disabled", true).await;
-    };
     let client = client_of(&parts);
     blocking_response(state.inner.control_jobs.clone(), move || {
         let _guard = state.access_guard();
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
+        };
+        let Some(tasks) = state.agent_tasks_for(&principal) else {
+            return task_error_response(&state, &parts, None, TaskError::Disabled);
         };
         match tasks.submit_task(&principal, req, &client) {
             Ok((code, view)) => exec_no_store_response(code, &view),
@@ -2640,7 +2650,7 @@ async fn agent_task_status(
         let Some(principal) = init_state.agent_principal(auth_header(&init_parts)) else {
             return Err(unauthorized_response(&init_state, &init_parts));
         };
-        let Some(tasks) = init_state.inner.agent_tasks.get().cloned() else {
+        let Some(tasks) = init_state.agent_tasks_for(&principal) else {
             return Err(task_error_response(
                 &init_state,
                 &init_parts,
@@ -2670,15 +2680,29 @@ async fn agent_task_status(
         return exec_no_store_response(200, &current);
     }
 
+    let post_state = state.clone();
+    let post_parts = parts.clone();
     let waited_id = task_id.clone();
     match tokio::task::spawn_blocking(move || {
-        tasks.wait_for_change(Some(&token_id), &waited_id, since_event, wait_ms)
+        let wait_result = tasks.wait_for_change(Some(&token_id), &waited_id, since_event, wait_ms);
+        // Re-verify token identity and collaboration scope under the access guard before
+        // returning any waited payload so mid-poll revocation never leaks task content.
+        let _guard = post_state.access_guard();
+        if !post_state
+            .agent_principal(auth_header(&post_parts))
+            .is_some_and(|p| p.token_id == token_id && tasks.available_for(&p))
+        {
+            return unauthorized_response(&post_state, &post_parts);
+        }
+        match wait_result {
+            Ok(view) => exec_no_store_response(200, &view),
+            Err(err) => task_error_response(&post_state, &post_parts, Some(&waited_id), err),
+        }
     })
     .await
     {
-        Ok(Ok(view)) => exec_no_store_response(200, &view),
-        Ok(Err(err)) => task_error_response(&state, &parts, Some(&task_id), err),
-        Err(_) => exec_no_store_response(200, &current),
+        Ok(resp) => resp,
+        Err(_) => json_resp(500, &json!({"error": "service unavailable"})),
     }
 }
 
@@ -2696,7 +2720,7 @@ async fn agent_task_result(
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
         };
-        let Some(tasks) = state.inner.agent_tasks.get() else {
+        let Some(tasks) = state.agent_tasks_for(&principal) else {
             return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
         };
         match tasks.get_result_for(&principal.token_id, &task_id) {
@@ -2724,7 +2748,7 @@ async fn agent_task_handoff_read(
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
         };
-        let Some(tasks) = state.inner.agent_tasks.get() else {
+        let Some(tasks) = state.agent_tasks_for(&principal) else {
             return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
         };
         match tasks.read_handoff_file_for(&principal.token_id, &task_id, &rel_path) {
@@ -2794,13 +2818,13 @@ async fn agent_task_reply(
     let Ok(req) = serde_json::from_value::<AgentTaskReplyRequest>(body) else {
         return post_failure(&state, &parts, 400, "invalid agent task reply", true).await;
     };
-    let Some(tasks) = state.inner.agent_tasks.get().cloned() else {
-        return post_failure(&state, &parts, 403, "agent_tasks_disabled", true).await;
-    };
     blocking_response(state.inner.control_jobs.clone(), move || {
         let _guard = state.access_guard();
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
+        };
+        let Some(tasks) = state.agent_tasks_for(&principal) else {
+            return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
         };
         let actor = format!("muse:{}", principal.display_label());
         match tasks.reply_task(Some(&principal.token_id), &actor, &task_id, req) {
@@ -2825,13 +2849,13 @@ async fn agent_task_cancel(
         .get("reason")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let Some(tasks) = state.inner.agent_tasks.get().cloned() else {
-        return post_failure(&state, &parts, 403, "agent_tasks_disabled", true).await;
-    };
     blocking_response(state.inner.control_jobs.clone(), move || {
         let _guard = state.access_guard();
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
+        };
+        let Some(tasks) = state.agent_tasks_for(&principal) else {
+            return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
         };
         let actor = format!("muse:{}", principal.display_label());
         match tasks.cancel_task(
@@ -7409,5 +7433,261 @@ mod tests {
         assert!(!status.to_string().contains(hidden));
         assert!(!e.http(a, "", None, 200).await.to_string().contains(hidden));
         e.http(a, &format!("/{hidden}/result"), None, 404).await;
+    }
+
+    #[tokio::test]
+    async fn read_write_token_without_agent_tasks_scope_is_rejected_on_all_task_endpoints() {
+        use crate::core::agent_tokens::{
+            AgentTaskInboxMode, AgentTokenDraft, AgentTokenScopes, AgentTokenUpdate,
+        };
+        let e = CollaborationEnv::new();
+        let access = e.env.state.access().unwrap().clone();
+        let rt = e.env.state.agent_tasks().unwrap().clone();
+        let a = &e.a.secret;
+
+        // Issue a token that has full local read+write on `work`, but explicitly disables `agent_tasks`.
+        let rw_no_collab = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "RW without collab".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: true,
+                        exec: false,
+                        agent_tasks: false,
+                    },
+                    ..Default::default()
+                },
+                false,
+                |_| {},
+            )
+            .unwrap();
+        let no_collab = &rw_no_collab.secret;
+
+        // `/agent/v1/roots` capability declaration matches actual enforcement.
+        let roots_resp = e
+            .env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/agent/v1/roots")
+                    .header(header::AUTHORIZATION, format!("Bearer {no_collab}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(roots_resp.status(), StatusCode::OK);
+        let roots_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(roots_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(roots_body["agent_tasks"], false);
+
+        // Reject submission in BOTH StrictApproval and NotifyDirect inbox modes.
+        let submit_payload = |key: &str| {
+            json!({
+                "title": "Unauthorized dispatch",
+                "goal": "Must be rejected with 403",
+                "root": "work",
+                "cwd": "repo",
+                "acceptance_criteria": ["rejected"],
+                "out_of_scope": ["none"],
+                "idempotency_key": key
+            })
+        };
+        for (mode, key) in [
+            (AgentTaskInboxMode::StrictApproval, "no-collab-strict"),
+            (AgentTaskInboxMode::NotifyDirect, "no-collab-direct"),
+        ] {
+            rt.set_inbox_mode(mode);
+            e.http(no_collab, "", Some(submit_payload(key)), 403).await;
+            assert!(
+                rt.pending_approvals().is_empty(),
+                "unauthorized submit must not create pending approvals in {mode:?}"
+            );
+            assert!(
+                rt.list_space_tasks(None).is_empty(),
+                "unauthorized submit must not create any task in {mode:?}"
+            );
+        }
+
+        // Control check: legal token A can submit in StrictApproval mode -> 202.
+        rt.set_inbox_mode(AgentTaskInboxMode::StrictApproval);
+        let legal_submit = e
+            .http(a, "", Some(submit_payload("legal-strict")), 202)
+            .await;
+        let legal_id = legal_submit["task_id"].as_str().unwrap().to_owned();
+        assert_eq!(legal_submit["status"], "awaiting_approval");
+        rt.decide_approval(&legal_id, true, "desktop", None)
+            .unwrap();
+
+        // Claim and submit result + handoff artifact on token A's task.
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id": legal_id, "worker_id": "w-scope", "worker_kind": "test"}),
+            true,
+        )
+        .await;
+        e.rpc(
+            "muselink_submit_result",
+            json!({
+                "task_id": legal_id,
+                "worker_id": "w-scope",
+                "summary": "sensitive worker result",
+                "artifacts": [{"rel_path": "notes.txt", "content": "secret handoff"}]
+            }),
+            true,
+        )
+        .await;
+
+        // Also create an approved reverse handoff for token A to test `/ack`.
+        rt.set_inbox_mode(AgentTaskInboxMode::NotifyDirect);
+        let rev = e.handoff("rev-scope-check").await;
+        let rev_id = rev["task_id"].as_str().unwrap().to_owned();
+
+        // Revoke ONLY `agent_tasks` scope on token A while keeping read+write enabled.
+        access
+            .update_agent_token_and_reconcile(
+                &e.a.token.id,
+                AgentTokenUpdate {
+                    note: "Muse A".into(),
+                    enabled: true,
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: true,
+                        exec: false,
+                        agent_tasks: false,
+                    },
+                    roots: None,
+                    agent_task_inbox_mode: Default::default(),
+                },
+                false,
+                || {},
+            )
+            .unwrap();
+
+        // Every single collaboration endpoint must now reject token A with HTTP 403.
+        e.http(a, "", None, 403).await;
+        e.http(a, "/spaces", None, 403).await;
+        e.http(a, "/feed", None, 403).await;
+        e.http(a, "", Some(submit_payload("after-revoke")), 403)
+            .await;
+        e.http(a, &format!("/{legal_id}"), None, 403).await;
+        e.http(a, &format!("/{legal_id}/result"), None, 403).await;
+        e.http(a, &format!("/{legal_id}/handoff?path=notes.txt"), None, 403)
+            .await;
+        e.http(
+            a,
+            &format!("/{legal_id}/reply"),
+            Some(json!({"action": "accept"})),
+            403,
+        )
+        .await;
+        e.http(
+            a,
+            &format!("/{legal_id}/cancel"),
+            Some(json!({"reason": "nope"})),
+            403,
+        )
+        .await;
+        e.http(a, &format!("/{rev_id}/ack"), Some(Value::Null), 403)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn task_poll_rechecks_collaboration_scope_after_waiting() {
+        use crate::core::agent_tokens::{AgentTokenScopes, AgentTokenUpdate};
+        let e = CollaborationEnv::new();
+        let access = e.env.state.access().unwrap().clone();
+        let rt = e.env.state.agent_tasks().unwrap().clone();
+        let a = e.a.secret.clone();
+        let a_id = e.a.token.id.clone();
+
+        let created = e.submit("poll-revoke", json!([])).await;
+        let task_id = created["task_id"].as_str().unwrap().to_owned();
+        let since_event = created["event_seq"].as_u64().unwrap();
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_hook = entered.clone();
+        let expected_id = task_id.clone();
+        rt.set_test_wait_entered_hook(Some(Arc::new(move |id| {
+            if id == expected_id {
+                entered_hook.notify_one();
+            }
+        })));
+
+        let router = e.env.app.clone();
+        let poll_uri =
+            format!("/agent/v1/agent-tasks/{task_id}?wait_ms=5000&since_event={since_event}");
+        let poll_token = a.clone();
+        let poll_task = tokio::spawn(async move {
+            let resp = router
+                .oneshot(
+                    Request::builder()
+                        .uri(&poll_uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {poll_token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        });
+
+        // Wait deterministically until `wait_for_change` is blocked on the condvar.
+        tokio::time::timeout(std::time::Duration::from_secs(3), entered.notified())
+            .await
+            .expect("long poll should enter wait state");
+        rt.set_test_wait_entered_hook(None);
+
+        // Revoke ONLY `agent_tasks` scope while keeping read+write enabled, and cancel the task
+        // to wake the blocked poll immediately.
+        let rt_for_revoke = rt.clone();
+        let tid_for_revoke = a_id.clone();
+        access
+            .update_agent_token_and_reconcile(
+                &a_id,
+                AgentTokenUpdate {
+                    note: "Muse A".into(),
+                    enabled: true,
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: true,
+                        exec: false,
+                        agent_tasks: false,
+                    },
+                    roots: None,
+                    agent_task_inbox_mode: Default::default(),
+                },
+                false,
+                move || {
+                    rt_for_revoke.revoke_token_tasks(&tid_for_revoke, "agent_tasks scope disabled");
+                },
+            )
+            .unwrap();
+
+        let (status, body) = tokio::time::timeout(std::time::Duration::from_secs(3), poll_task)
+            .await
+            .expect("poll should wake promptly on revocation")
+            .unwrap();
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(
+            !body.contains(&task_id) && !body.contains("poll-revoke"),
+            "revoked poll response must not leak task content: {body}"
+        );
+
+        // Subsequent fresh request from the still-valid token without `agent_tasks` scope returns 403.
+        e.http(&a, &format!("/{task_id}"), None, 403).await;
     }
 }

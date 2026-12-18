@@ -815,6 +815,7 @@ impl ServiceController {
         let token_id = id.to_owned();
         let enabled = update.enabled;
         let allows_rw = update.scopes.read && update.scopes.write;
+        let allows_agent_tasks = update.scopes.agent_tasks;
         let view = tokio::task::spawn_blocking(move || {
             let tid = token_id.clone();
             let view = access.update_agent_token_and_reconcile(
@@ -836,6 +837,8 @@ impl ServiceController {
                     } else {
                         if !allows_rw {
                             agent_tasks.revoke_token_tasks(&tid, "read/write scope disabled");
+                        } else if !allows_agent_tasks {
+                            agent_tasks.revoke_token_tasks(&tid, "agent_tasks scope disabled");
                         }
                         exec.reconcile_access();
                     }
@@ -10155,6 +10158,139 @@ mod tests {
         );
         reopened.shutdown().await;
         drop(reopened);
+        let _ = std::fs::remove_dir_all(&profile.home);
+    }
+
+    #[tokio::test]
+    async fn revoking_agent_tasks_scope_cancels_only_that_tokens_active_tasks() {
+        use crate::core::agent_tasks::{AgentTaskStatus, AgentTaskSubmitRequest};
+        use crate::core::agent_tokens::{
+            AgentTaskInboxMode, AgentTokenDraft, AgentTokenScopes, AgentTokenUpdate,
+        };
+
+        let mut profile = profile();
+        profile.onboarding_qa = true;
+        let work_dir = profile.home.join("files/work");
+        let repo_dir = work_dir.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        let controller = ServiceController::open_inner(profile.clone(), Some(0));
+        controller
+            .save_file_access(AccessPolicy {
+                mode: ScopeMode::Folders,
+                roots: [("work".into(), work_dir.clone())].into(),
+                search: GrantScope::Folders,
+                read: GrantScope::Folders,
+                write: GrantScope::Folders,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        controller.set_agent_tasks_enabled(true).await.unwrap();
+        controller
+            .agent_tasks
+            .set_inbox_mode(AgentTaskInboxMode::StrictApproval);
+
+        let issue = |note: &str| AgentTokenDraft {
+            note: note.into(),
+            scopes: AgentTokenScopes {
+                search: true,
+                read: true,
+                write: true,
+                exec: false,
+                agent_tasks: true,
+            },
+            ..Default::default()
+        };
+        let token_a = controller
+            .create_agent_token(issue("Muse A"))
+            .await
+            .unwrap();
+        let token_b = controller
+            .create_agent_token(issue("Muse B"))
+            .await
+            .unwrap();
+
+        let p_a = controller
+            .access
+            .authenticate_agent_readonly(Some(&format!("Bearer {}", token_a.secret)))
+            .unwrap();
+        let p_b = controller
+            .access
+            .authenticate_agent_readonly(Some(&format!("Bearer {}", token_b.secret)))
+            .unwrap();
+
+        let make_req = |key: &str| AgentTaskSubmitRequest {
+            title: format!("Task {key}"),
+            goal: "Verify selective scope revocation".into(),
+            root: "work".into(),
+            cwd: "repo".into(),
+            acceptance_criteria: vec!["ok".into()],
+            out_of_scope: vec!["none".into()],
+            scope_paths: vec![],
+            context_refs: vec![],
+            instructions: None,
+            require_plan_review: true,
+            workspace_mode: Some(WorkspaceMode::Inplace),
+            space: None,
+            parent_task_id: None,
+            depends_on: vec![],
+            timeout_sec: None,
+            max_revisions: None,
+            idempotency_key: key.into(),
+        };
+        let (_, view_a) = controller
+            .agent_tasks
+            .submit_task(&p_a, make_req("tok-a"), "127.0.0.1")
+            .unwrap();
+        let (_, view_b) = controller
+            .agent_tasks
+            .submit_task(&p_b, make_req("tok-b"), "127.0.0.1")
+            .unwrap();
+        assert_eq!(view_a.status, AgentTaskStatus::AwaitingApproval);
+        assert_eq!(view_b.status, AgentTaskStatus::AwaitingApproval);
+
+        // Revoke ONLY `agent_tasks` scope on token A while keeping read+write enabled.
+        controller
+            .update_agent_token(
+                &token_a.token.id,
+                AgentTokenUpdate {
+                    note: "Muse A".into(),
+                    enabled: true,
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: true,
+                        exec: false,
+                        agent_tasks: false,
+                    },
+                    roots: None,
+                    agent_task_inbox_mode: Default::default(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let after_a = controller
+            .agent_tasks
+            .get_task_detail(&view_a.task_id)
+            .unwrap();
+        let after_b = controller
+            .agent_tasks
+            .get_task_detail(&view_b.task_id)
+            .unwrap();
+        assert_eq!(after_a.status, AgentTaskStatus::Cancelled);
+        assert!(
+            after_a
+                .terminal_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("agent_tasks")
+        );
+        assert_eq!(after_b.status, AgentTaskStatus::AwaitingApproval);
+
+        controller.shutdown().await;
+        drop(controller);
         let _ = std::fs::remove_dir_all(&profile.home);
     }
 }

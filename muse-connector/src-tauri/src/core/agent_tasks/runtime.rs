@@ -183,6 +183,8 @@ pub struct AgentTaskRuntime {
     audit: OnceLock<Arc<dyn TaskAuditSink>>,
     on_approval_created: OnceLock<Arc<dyn Fn(&TaskApprovalView) + Send + Sync>>,
     on_change: OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    on_wait_entered: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -250,6 +252,8 @@ impl AgentTaskRuntime {
             audit: OnceLock::new(),
             on_approval_created: OnceLock::new(),
             on_change: OnceLock::new(),
+            #[cfg(test)]
+            on_wait_entered: Mutex::new(None),
         });
         runtime.recover_dependencies();
         runtime
@@ -265,6 +269,11 @@ impl AgentTaskRuntime {
 
     pub fn set_on_change(&self, cb: Arc<dyn Fn() + Send + Sync>) {
         let _ = self.on_change.set(cb);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_wait_entered_hook(&self, cb: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
+        *self.on_wait_entered.lock().unwrap() = cb;
     }
 
     pub fn subscribe(&self) -> watch::Receiver<u64> {
@@ -465,7 +474,9 @@ impl AgentTaskRuntime {
             .agent_roots_for(principal, Operation::Write)
             .unwrap_or_default();
         write_roots.iter().any(|(alias, path)| {
-            !super::super::access::is_network_path(path) && read_roots.get(alias) == Some(path)
+            !self.access.is_network_root_alias(alias)
+                && !super::super::access::is_network_path(path)
+                && read_roots.get(alias) == Some(path)
         })
     }
 
@@ -955,6 +966,9 @@ impl AgentTaskRuntime {
         req: AgentTaskSubmitRequest,
         client_ip: &str,
     ) -> Result<(u16, AgentTaskStatusView), TaskError> {
+        if !self.available_for(principal) {
+            return Err(TaskError::Disabled);
+        }
         let spec = req.validate().map_err(TaskError::Invalid)?;
 
         // Verify directory authorization & reject drive roots / network shares / protected dirs.
@@ -1180,6 +1194,10 @@ impl AgentTaskRuntime {
                 return Ok(view);
             }
             let remaining = deadline - now;
+            #[cfg(test)]
+            if let Some(cb) = self.on_wait_entered.lock().unwrap().clone() {
+                cb(task_id);
+            }
             st = self.wait_state(st, remaining);
         }
     }
