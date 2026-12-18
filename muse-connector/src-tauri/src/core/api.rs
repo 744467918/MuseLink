@@ -6694,6 +6694,21 @@ mod tests {
         assert_eq!(feed["items"][0]["available_actions"], json!(["ack"]));
         assert_eq!(feed["items"][0]["handoff_files"], json!(["docs/report.md"]));
         assert_eq!(feed["items"][0]["result_summary"], "Summary");
+        assert!(feed["items"][0].get("summary").is_none());
+        let listed = e.http(a, "?direction=agent_to_muse", None, 200).await;
+        let listed = listed["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["task_id"] == id)
+            .unwrap()
+            .clone();
+        assert_eq!(listed["summary"], "Summary");
+        assert_eq!(listed["summary_truncated"], false);
+        assert_eq!(listed["handoff_files"], json!(["docs/report.md"]));
+        let status = e.http(a, &format!("/{id}"), None, 200).await;
+        assert_eq!(status["summary"], "Summary");
+        assert_eq!(status["handoff_files"][0]["rel_path"], "docs/report.md");
         let spaces = e.http(a, "/spaces", None, 200).await;
         assert!(
             spaces["spaces"]
@@ -6731,6 +6746,12 @@ mod tests {
         assert_eq!(acknowledged["status"], "muse_acked");
         assert_eq!(acknowledged["muse_ack_note"], "received");
         assert!(acknowledged["muse_acked_at"].is_string());
+        assert_eq!(acknowledged["summary"], "Summary");
+        assert_eq!(acknowledged["summary_truncated"], false);
+        assert_eq!(
+            acknowledged["handoff_files"][0]["rel_path"],
+            "docs/report.md"
+        );
         assert_eq!(e.http(a, &ack, Some(Value::Null), 200).await, acknowledged);
         assert_eq!(
             e.http(a, &format!("/{child_id}"), None, 200).await["status"],
@@ -7110,6 +7131,75 @@ mod tests {
                     .any(|event| event["kind"] == kind)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn reverse_handoff_body_is_listed_only_for_agent_to_muse() {
+        let e = CollaborationEnv::new();
+        let a = &e.a.secret;
+        // Muse→Agent：Agent 提交的结果正文不进入列表与状态视图。
+        let task = e.submit("forward", json!([])).await;
+        let forward = task["task_id"].as_str().unwrap();
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id":forward,"worker_id":"w","worker_kind":"test"}),
+            true,
+        )
+        .await;
+        e.rpc(
+            "muselink_submit_result",
+            json!({"task_id":forward,"worker_id":"w","summary":"worker-only summary"}),
+            true,
+        )
+        .await;
+        // Agent→Muse：超过列表上限的正文在列表中截断，在状态与 ack 中完整给出。
+        let long = "長".repeat(2000);
+        let handoff = e
+            .rpc(
+                "muselink_handoff_to_muse",
+                json!({
+                    "worker_kind":"test","worker_id":"local","target_token_id":e.a.token.id,
+                    "title":"Long handoff","summary":long,"idempotency_key":"long",
+                    "artifacts":[{"rel_path":"notes/a.md","content":"a"}]
+                }),
+                true,
+            )
+            .await;
+        let reverse = handoff["task_id"].as_str().unwrap();
+        let list = e.http(a, "", None, 200).await;
+        let find = |id: &str| {
+            list["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["task_id"] == id)
+                .unwrap()
+                .clone()
+        };
+        let fwd = find(forward);
+        assert_eq!(fwd["status"], "awaiting_review");
+        for key in ["summary", "summary_truncated", "handoff_files"] {
+            assert!(fwd.get(key).is_none(), "{key}: {fwd}");
+        }
+        assert!(!list.to_string().contains("worker-only summary"));
+        let fwd_status = e.http(a, &format!("/{forward}"), None, 200).await;
+        for key in ["summary", "summary_truncated", "handoff_files"] {
+            assert!(fwd_status.get(key).is_none(), "{key}: {fwd_status}");
+        }
+        let rev = find(reverse);
+        let listed = rev["summary"].as_str().unwrap();
+        assert!(listed.len() <= 4096 && long.starts_with(listed));
+        assert_eq!(rev["summary_truncated"], true);
+        assert_eq!(rev["handoff_files"], json!(["notes/a.md"]));
+        let status = e.http(a, &format!("/{reverse}"), None, 200).await;
+        assert_eq!(status["summary"], long.as_str());
+        assert_eq!(status["summary_truncated"], false);
+        let acked = e
+            .http(a, &format!("/{reverse}/ack"), Some(Value::Null), 200)
+            .await;
+        assert_eq!(acked["status"], "muse_acked");
+        assert_eq!(acked["summary"], long.as_str());
+        assert_eq!(acked["handoff_files"][0]["rel_path"], "notes/a.md");
     }
 
     #[tokio::test]

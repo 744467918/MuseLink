@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 개선 및 수정
+- **Muse가 작업 목록에서 역방향 인계 본문을 바로 읽을 수 있도록 개선** ([#62](https://github.com/Aenvo/MuseLink/pull/62), [@sukesan666](https://github.com/sukesan666) 기여): 사용자 승인을 거쳐 로컬 Agent가 Muse에 보낸 역방향 인계의 본문과 첨부 파일 목록이 이제 작업 목록, 단일 작업 상태, 수령 확인(ack) 응답에 포함되어, Muse가 본문을 승인 콘솔에서만 볼 수 있다고 오해하지 않습니다. 4개 언어 Muse 연결 안내에도 「본문과 첨부를 읽고, 수령을 확인한 뒤 작업」하는 흐름을 명시했습니다.
+  - `agent_to_muse` 방향 작업에만 적용: `GET /agent/v1/agent-tasks` 각 항목에 `summary`(4 KiB 초과 시 잘라 내고 `summary_truncated` 표시)와 `handoff_files`(상대 경로)를 추가하고, `GET /agent/v1/agent-tasks/{task_id}`와 `POST .../ack`에는 전체 `summary`, `summary_truncated`, `handoff_files`(크기와 SHA-256 포함)를 추가했습니다. Muse → Agent 방향의 결과 본문은 기존대로 피드의 `result_summary`(검토 대기 시)와 `/result`로만 제공되며, 공개 범위와 토큰 판정은 바뀌지 않았습니다.
+
 ## [v0.7.0] - 2026-12-17
 
 ### 신규 기능 및 개편
