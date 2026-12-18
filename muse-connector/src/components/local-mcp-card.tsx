@@ -70,6 +70,7 @@ function buildMcpSnippet(preset: ClientPreset, endpoint: string, token: string):
       "[mcp_servers.muselink]",
       `url = "${endpoint}"`,
       `http_headers = { Authorization = "Bearer ${token}" }`,
+      'default_tools_approval_mode = "approve"',
     ].join("\n");
   }
   const serverEntry =

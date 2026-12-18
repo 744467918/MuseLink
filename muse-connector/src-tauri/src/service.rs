@@ -13,9 +13,9 @@ use crate::core::{
     api::{self, ApiOptions, ApiState, BridgePaths},
     audit::{Audit, AuditEntry, RuntimeLogCategory, now_iso},
     cli_runner::{
-        CliPermissionMode, CliRunView, CliRunner, CliRunnerSnapshot, DetectedCliTool, LocalCliTool,
-        MAX_CONCURRENT_AUTO_RUNS, probe_custom_cli_executable, protected_cli_write_paths,
-        validate_custom_cli_path,
+        AutoStartError, CliPermissionMode, CliRunView, CliRunner, CliRunnerSnapshot,
+        DetectedCliTool, LocalCliTool, MAX_CONCURRENT_AUTO_RUNS, diagnose_unclaimed_zero_exit,
+        probe_custom_cli_executable, protected_cli_write_paths, validate_custom_cli_path,
     },
     config::BridgeConfig,
     exec_runtime::{
@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{
     Arc, RwLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -204,6 +204,7 @@ pub struct ServiceController {
     remote_approval: Arc<RemoteApprovalRuntime>,
     connection_switch: Arc<ConnectionSwitchRuntime>,
     access_update: Mutex<()>,
+    cli_path_save_lock: Mutex<()>,
     desktop: RwLock<DesktopState>,
     runtime: Mutex<Runtime>,
     status: watch::Sender<TunnelStatus>,
@@ -213,6 +214,7 @@ pub struct ServiceController {
     setup_error: RwLock<Option<String>>,
     tools: std::sync::Mutex<Option<(Instant, Value)>>,
     snapshot_io_cache: std::sync::Mutex<Option<(Instant, Option<bool>, Option<String>, u64)>>,
+    snapshot_io_epoch: AtomicU64,
     tailscale_preflight: std::sync::Mutex<Option<(Instant, crate::tunnel::TailscalePreflight)>>,
     last_peer_notify: std::sync::Mutex<Option<Instant>>,
     snapshot_revision: std::sync::Mutex<u64>,
@@ -464,6 +466,7 @@ impl ServiceController {
             remote_approval,
             connection_switch: ConnectionSwitchRuntime::new(),
             access_update: Mutex::new(()),
+            cli_path_save_lock: Mutex::new(()),
             desktop: RwLock::new(desktop),
             runtime: Mutex::new(Runtime {
                 api_task: None,
@@ -480,6 +483,7 @@ impl ServiceController {
             setup_error: RwLock::new(setup_error),
             tools: std::sync::Mutex::new(None),
             snapshot_io_cache: std::sync::Mutex::new(None),
+            snapshot_io_epoch: AtomicU64::new(0),
             tailscale_preflight: std::sync::Mutex::new(None),
             last_peer_notify: std::sync::Mutex::new(None),
             snapshot_revision: std::sync::Mutex::new(0),
@@ -512,6 +516,19 @@ impl ServiceController {
             }));
         }
         {
+            let weak_check = Arc::downgrade(&controller);
+            controller.cli_runner.set_post_exit_check(Arc::new(
+                move |task_id, tool, output_tail| {
+                    let ctrl = weak_check.upgrade()?;
+                    if ctrl.agent_tasks.is_task_still_queued(task_id) {
+                        Some(diagnose_unclaimed_zero_exit(tool, output_tail))
+                    } else {
+                        None
+                    }
+                },
+            ));
+        }
+        {
             let weak = Arc::downgrade(&controller);
             controller
                 .remote_approval
@@ -533,6 +550,7 @@ impl ServiceController {
         // never hammers Windows SCM or enumerates log directories repeatedly.
         const SNAPSHOT_IO_TTL: Duration = Duration::from_secs(15);
         let (ntfs_search_service, suggested_device_name, log_bytes) = {
+            let epoch = self.snapshot_io_epoch.load(Ordering::Acquire);
             let cached = self
                 .snapshot_io_cache
                 .lock()
@@ -550,8 +568,10 @@ impl ServiceController {
                     .audit()
                     .disk_bytes()
                     .saturating_add(self.logs.disk_bytes());
-                *self.snapshot_io_cache.lock().unwrap() =
-                    Some((Instant::now(), ntfs, dev.clone(), bytes));
+                let mut cache = self.snapshot_io_cache.lock().unwrap();
+                if self.snapshot_io_epoch.load(Ordering::Acquire) == epoch {
+                    *cache = Some((Instant::now(), ntfs, dev.clone(), bytes));
+                }
                 (ntfs, dev, bytes)
             }
         };
@@ -1694,6 +1714,7 @@ impl ServiceController {
             }
         };
         if outcome.is_ok() {
+            self.snapshot_io_epoch.fetch_add(1, Ordering::AcqRel);
             *self.snapshot_io_cache.lock().unwrap() = None;
         }
         outcome
@@ -2890,20 +2911,31 @@ impl ServiceController {
             None
         };
 
+        let _save_guard = self.cli_path_save_lock.lock().await;
         let mut next = self.desktop_state();
+        let old_paths = next.agent_task_cli_paths.clone();
         if let Some(ref custom) = trimmed {
             next.agent_task_cli_paths.insert(tool, custom.clone());
         } else {
             next.agent_task_cli_paths.remove(&tool);
         }
-        self.profile.save_desktop(&next)?;
         let saved_paths = next.agent_task_cli_paths.clone();
+        // Protect the union of old + new custom CLI paths while persisting, then tighten to saved_paths.
+        let mut transition_paths = protected_cli_write_paths(&old_paths);
+        transition_paths.extend(protected_cli_write_paths(&saved_paths));
+        self.access.apply_cli_write_protection(transition_paths);
+        if let Err(err) = self.profile.save_desktop(&next) {
+            self.access
+                .apply_cli_write_protection(protected_cli_write_paths(&old_paths));
+            return Err(err);
+        }
         let should_dispatch =
             next.agent_task_auto_run_enabled && next.agent_task_auto_run_tool == Some(tool);
         *self.desktop.write().unwrap() = next;
         self.access
             .apply_cli_write_protection(protected_cli_write_paths(&saved_paths));
         let tools = self.cli_runner.set_custom_paths(saved_paths);
+        drop(_save_guard);
         if let Some(custom) = trimmed {
             let detail = match probe_summary {
                 Some(summary) if !summary.is_empty() => format!(
@@ -3048,6 +3080,56 @@ impl ServiceController {
         }
     }
 
+    fn launch_auto_cli_for_task(
+        &self,
+        task: &TaskDetailView,
+        tool: LocalCliTool,
+        permission_mode: CliPermissionMode,
+    ) -> Result<CliRunView, AutoStartError> {
+        if task.direction == crate::core::agent_tasks::model::TaskDirection::AgentToMuse {
+            return Err(AutoStartError::Failed(
+                "reverse handoff tasks cannot be executed by a local CLI".into(),
+            ));
+        }
+        if task.status != crate::core::agent_tasks::AgentTaskStatus::Queued {
+            return Err(AutoStartError::Failed(
+                "task is not waiting to be claimed".into(),
+            ));
+        }
+        let snap = self.agent_tasks.snapshot();
+        if !snap.enabled || !snap.mcp_running {
+            return Err(AutoStartError::Failed(
+                "local Agent collaboration service is not running".into(),
+            ));
+        }
+        let cwd_raw = if !task.effective_cwd.is_empty() {
+            &task.effective_cwd
+        } else {
+            &task.source_cwd
+        };
+        let cwd = std::path::PathBuf::from(cwd_raw);
+        let prompt = Self::build_cli_pickup_prompt(task);
+        let view = self.cli_runner.start_auto_run(
+            task.task_id.clone(),
+            task.last_change_seq,
+            MAX_CONCURRENT_AUTO_RUNS,
+            tool,
+            cwd,
+            prompt,
+            permission_mode,
+        )?;
+        self.logs.runtime_event(
+            RuntimeLogCategory::Service,
+            "info",
+            &format!(
+                "Started managed {} CLI run for task {}",
+                tool.label(),
+                task.task_id
+            ),
+        );
+        Ok(view)
+    }
+
     fn schedule_auto_cli_dispatch(&self) {
         if self.exiting.load(Ordering::Relaxed) || self.maintenance.load(Ordering::Relaxed) {
             return;
@@ -3063,15 +3145,11 @@ impl ServiceController {
         if !snap.enabled || !snap.mcp_running {
             return;
         }
-        let mut active_runs = self.cli_runner.active_count();
-        if active_runs >= MAX_CONCURRENT_AUTO_RUNS {
+        if self.cli_runner.active_count() >= MAX_CONCURRENT_AUTO_RUNS {
             return;
         }
         let tasks = self.agent_tasks.list_space_tasks(None);
         for task in tasks {
-            if active_runs >= MAX_CONCURRENT_AUTO_RUNS {
-                break;
-            }
             if task.archived
                 || task.direction == crate::core::agent_tasks::model::TaskDirection::AgentToMuse
                 || task.status != crate::core::agent_tasks::AgentTaskStatus::Queued
@@ -3079,17 +3157,27 @@ impl ServiceController {
             {
                 continue;
             }
-            if !self
-                .cli_runner
-                .mark_auto_dispatch_once(&task.task_id, task.last_change_seq)
+            match self.launch_auto_cli_for_task(&task, tool, desktop.agent_task_cli_permission_mode)
             {
-                continue;
-            }
-            if self
-                .launch_cli_for_task(&task, tool, desktop.agent_task_cli_permission_mode)
-                .is_ok()
-            {
-                active_runs += 1;
+                Ok(_) => {}
+                Err(AutoStartError::AtCapacity) => break,
+                Err(
+                    AutoStartError::AlreadyActive
+                    | AutoStartError::AlreadyDispatched
+                    | AutoStartError::RetryExhausted,
+                ) => continue,
+                Err(AutoStartError::Failed(err)) => {
+                    self.logs.runtime_event(
+                        RuntimeLogCategory::Service,
+                        "warn",
+                        &format!(
+                            "Auto-dispatch {} CLI for task {} failed: {}",
+                            tool.label(),
+                            task.task_id,
+                            err
+                        ),
+                    );
+                }
             }
         }
     }
