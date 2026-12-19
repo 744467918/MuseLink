@@ -138,6 +138,7 @@ export interface PreviousAttempt {
   worker?: WorkerIdentity | null;
   reason: string;
   progress_summary?: string | null;
+  user_note?: string | null;
   next_step?: string | null;
   unverified?: string[];
   pointers?: ContextPointer[];

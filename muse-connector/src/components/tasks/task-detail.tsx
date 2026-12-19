@@ -1536,6 +1536,7 @@ export function TaskDetail({
         (() => {
           const prevReason = task.previous_attempt.reason.trim();
           const prevSummary = (task.previous_attempt.progress_summary ?? "").trim();
+          const prevUserNote = (task.previous_attempt.user_note ?? "").trim();
           const prevNextStep = (task.previous_attempt.next_step ?? "").trim();
           const prevUnverified = task.previous_attempt.unverified ?? [];
           const changedCount = task.previous_attempt.changed_files.length;
@@ -1584,6 +1585,18 @@ export function TaskDetail({
                       className="text-xs leading-[18px] text-foreground/95"
                     />
                   ) : null}
+                </div>
+              ) : null}
+
+              {prevUserNote ? (
+                <div className="flex flex-col gap-1 border-t border-border/60 pt-2">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    {t("人工交接备注")}
+                  </span>
+                  <MarkdownView
+                    content={prevUserNote}
+                    className="text-xs leading-[18px] text-foreground/95"
+                  />
                 </div>
               ) : null}
 
@@ -1777,12 +1790,12 @@ export function TaskDetail({
                     <span className="text-[11px] leading-[16px] text-status-warning">
                       {(task.irreversible_side_effects_dropped ?? 0) > 0
                         ? t(
-                            "另有 {0} 条较早记录因超过上限未展示（其中 {1} 条标为不可逆），请核对执行记录。",
+                            "另有 {0} 条外部操作记录因超过上限未展示（其中 {1} 条标为不可逆），请结合上下文与执行方核对。",
                             task.side_effects_dropped ?? 0,
                             task.irreversible_side_effects_dropped ?? 0,
                           )
                         : t(
-                            "另有 {0} 条较早记录因超过上限未展示，请核对执行记录。",
+                            "另有 {0} 条外部操作记录因超过上限未展示，请结合上下文与执行方核对。",
                             task.side_effects_dropped ?? 0,
                           )}
                     </span>

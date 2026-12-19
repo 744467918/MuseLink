@@ -2073,6 +2073,9 @@ impl AgentTaskRuntime {
                 prev.reason,
                 prev.progress_summary.as_deref().unwrap_or_default()
             ));
+            if let Some(user_note) = &prev.user_note {
+                notice.push_str(&format!("\nUser handoff note: {user_note}"));
+            }
             if let Some(next_step) = &prev.next_step {
                 notice.push_str(&format!("\nNext step from previous attempt: {next_step}"));
             }
@@ -2093,7 +2096,7 @@ impl AgentTaskRuntime {
         }
         if record_side_effects_dropped > 0 {
             notice.push_str(&format!(
-                "\nWARNING: {} earlier side_effects were evicted due to the 12-item cap ({} marked irreversible); inspect task history/events before repeating external actions.",
+                "\nWARNING: {} side_effects were evicted due to the 12-item cap ({} marked irreversible); verify full external actions with the prior agent or workspace before repeating.",
                 record_side_effects_dropped,
                 record_irrev_dropped
             ));
@@ -6168,6 +6171,244 @@ mod tests {
             assert_eq!(st.allocate_short_code(), None);
             assert_eq!(st.allocate_short_code(), None);
         }
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn audit_r2_user_note_lossless_unverified_isolation_atomic_git_and_u32_cap() {
+        let (base, project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let home = base.join("home");
+
+        // --- Scenario A (3.1 + 3.3): 4,000-char previous progress + 1,000-char user note + reverted clean repo with new empty commit ---
+        let mut req_a = sample_req("r2-lossless-note", Some(WorkspaceMode::Inplace));
+        req_a.require_plan_review = false;
+        let (_, task_a) = rt.submit_task(&principal, req_a, "127.0.0.1").unwrap();
+        let full_progress = "P".repeat(4000);
+        let user_note_1000 = format!("{}NO_RESEND_END", "U".repeat(987));
+        assert_eq!(user_note_1000.chars().count(), 1000);
+
+        for hop in 1..=4 {
+            let mut w = worker();
+            w.worker_id = format!("r2-a-{hop}");
+            rt.claim_task(&task_a.task_id, w, None).unwrap();
+            if hop == 4 {
+                // Modify src/app.rs before hop 4 releases so changed_files contains src/app.rs.
+                std::fs::write(project_dir.join("src/app.rs"), "fn main() { /* hop4 */ }\n")
+                    .unwrap();
+            }
+            let details = if hop == 4 {
+                ReleaseDetails {
+                    progress_summary: Some(full_progress.clone()),
+                    next_step: Some("CONTINUE_STEP".into()),
+                    unverified: vec!["HOP4_UNVERIFIED".into()],
+                    pointers: vec![ContextPointer {
+                        path: "src/app.rs".into(),
+                        note: "hop4 entry".into(),
+                    }],
+                    ..Default::default()
+                }
+            } else {
+                ReleaseDetails::default()
+            };
+            rt.release_claim_with_details(&task_a.task_id, &format!("r2-a-{hop}"), "hop", details)
+                .unwrap();
+        }
+        let before_resume = rt.get_task_detail(&task_a.task_id).unwrap();
+        assert_eq!(before_resume.status, AgentTaskStatus::EscalatedToUser);
+        let prev_before = before_resume.previous_attempt.as_ref().unwrap();
+        assert!(prev_before.changed_files.iter().any(|f| f == "src/app.rs"));
+        let old_head = prev_before.head_commit.clone();
+
+        // Revert src/app.rs cleanly AND create an empty commit changing HEAD before desktop resumes.
+        std::fs::write(project_dir.join("src/app.rs"), "fn main() {}\n").unwrap();
+        run_git(
+            &project_dir,
+            &["commit", "--allow-empty", "-m", "empty head bump"],
+        );
+
+        rt.requeue_task_with_progress_checked(
+            &task_a.task_id,
+            "desktop:local",
+            "handed off by user to another agent",
+            Some(&user_note_1000),
+            Some(before_resume.last_change_seq),
+        )
+        .unwrap();
+
+        // Reload runtime from disk to ensure persistence preserves both 4,000-char progress and 1,000-char user_note.
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Production,
+            onboarding_qa: false,
+            home: home.clone(),
+        };
+        let (reloaded_access, _) = AccessRuntime::open(&profile);
+        let reloaded = AgentTaskRuntime::new(
+            &home,
+            true,
+            WorkspaceMode::Inplace,
+            AgentTaskInboxMode::NotifyDirect,
+            reloaded_access,
+        );
+        let mut w5 = worker();
+        w5.worker_id = "r2-a-5".into();
+        let claim5 = reloaded.claim_task(&task_a.task_id, w5, None).unwrap();
+        let prev5 = claim5.previous_attempt.as_ref().unwrap();
+        assert_eq!(
+            prev5.progress_summary.as_deref(),
+            Some(full_progress.as_str())
+        );
+        assert_eq!(prev5.user_note.as_deref(), Some(user_note_1000.as_str()));
+        assert_eq!(prev5.next_step.as_deref(), Some("CONTINUE_STEP"));
+        assert_eq!(prev5.unverified, vec!["HOP4_UNVERIFIED".to_owned()]);
+        assert_eq!(prev5.pointers.len(), 1);
+        assert!(claim5.boundary_notice.contains("NO_RESEND_END"));
+        // 3.3: Git evidence updated atomically — new head_commit paired with clean empty changed_files.
+        assert_ne!(prev5.head_commit, old_head);
+        assert!(prev5.changed_files.is_empty());
+        assert!(prev5.diff_stat.is_empty());
+
+        // --- Scenario B (3.2): w1 submits CHECK_A -> revised -> CHECK_B -> requeue -> w2 gets CHECK_B,
+        //     but w2/w3/w4 releasing without unverified + desktop resume MUST NOT attribute w1's CHECK_B to w4 ---
+        let mut req_b = sample_req("r2-unverified-attribution", Some(WorkspaceMode::Inplace));
+        req_b.require_plan_review = false;
+        req_b.max_revisions = Some(3);
+        let (_, task_b) = reloaded
+            .submit_task(&principal, req_b, "127.0.0.1")
+            .unwrap();
+
+        let mut wb1 = worker();
+        wb1.worker_id = "w1".into();
+        reloaded.claim_task(&task_b.task_id, wb1, None).unwrap();
+        reloaded
+            .submit_result(
+                &task_b.task_id,
+                "w1",
+                ResultSubmitInput {
+                    summary: "rev1".into(),
+                    unverified: vec!["CHECK_A".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        reloaded
+            .reply_task(
+                None,
+                "desktop:local",
+                &task_b.task_id,
+                AgentTaskReplyRequest {
+                    action: AgentTaskReplyAction::RequestRevision,
+                    message: Some("fix rev1".into()),
+                    failed_criteria: vec![],
+                },
+            )
+            .unwrap();
+        reloaded
+            .submit_result(
+                &task_b.task_id,
+                "w1",
+                ResultSubmitInput {
+                    summary: "rev2".into(),
+                    unverified: vec!["CHECK_B".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // Desktop requeue right from AwaitingReview passes CHECK_B to w2.
+        let seq_rev2 = reloaded
+            .get_task_detail(&task_b.task_id)
+            .unwrap()
+            .last_change_seq;
+        reloaded
+            .requeue_task_with_progress_checked(
+                &task_b.task_id,
+                "desktop:local",
+                "switch from review",
+                None,
+                Some(seq_rev2),
+            )
+            .unwrap();
+        let mut wb2 = worker();
+        wb2.worker_id = "w2".into();
+        let claim_b2 = reloaded.claim_task(&task_b.task_id, wb2, None).unwrap();
+        assert_eq!(
+            claim_b2.previous_attempt.as_ref().unwrap().unverified,
+            vec!["CHECK_B".to_owned()]
+        );
+
+        // Even if w1 reclaims later in Running state and releases without unverified, old CHECK_B must NOT reappear.
+        reloaded
+            .release_claim_with_details(&task_b.task_id, "w2", "hop2", ReleaseDetails::default())
+            .unwrap();
+        let mut wb1_again = worker();
+        wb1_again.worker_id = "w1".into();
+        reloaded
+            .claim_task(&task_b.task_id, wb1_again, None)
+            .unwrap();
+        reloaded
+            .release_claim_with_details(&task_b.task_id, "w1", "hop3", ReleaseDetails::default())
+            .unwrap();
+        let mut wb4 = worker();
+        wb4.worker_id = "w4".into();
+        let claim_b4 = reloaded.claim_task(&task_b.task_id, wb4, None).unwrap();
+        assert!(
+            claim_b4
+                .previous_attempt
+                .as_ref()
+                .unwrap()
+                .unverified
+                .is_empty()
+        );
+
+        reloaded
+            .release_claim_with_details(&task_b.task_id, "w4", "hop4", ReleaseDetails::default())
+            .unwrap();
+        let esc_b = reloaded.get_task_detail(&task_b.task_id).unwrap();
+        assert_eq!(esc_b.status, AgentTaskStatus::EscalatedToUser);
+        assert!(
+            esc_b
+                .previous_attempt
+                .as_ref()
+                .unwrap()
+                .unverified
+                .is_empty()
+        );
+
+        reloaded
+            .requeue_task_with_progress_checked(
+                &task_b.task_id,
+                "desktop:local",
+                "resume b",
+                None,
+                Some(esc_b.last_change_seq),
+            )
+            .unwrap();
+        let mut wb5 = worker();
+        wb5.worker_id = "w5".into();
+        let claim_b5 = reloaded.claim_task(&task_b.task_id, wb5, None).unwrap();
+        let prev_b5 = claim_b5.previous_attempt.as_ref().unwrap();
+        assert_eq!(
+            prev_b5.worker.as_ref().map(|w| w.worker_id.as_str()),
+            Some("w4")
+        );
+        assert!(prev_b5.unverified.is_empty());
+
+        // --- Scenario C (#11): handoff_count at u32::MAX returns explicit Conflict ---
+        {
+            let mut st = reloaded.current_state();
+            let t = st.tasks.get_mut(&task_b.task_id).unwrap();
+            t.status = AgentTaskStatus::EscalatedToUser;
+            t.handoff_count = u32::MAX;
+            t.max_handoffs = u32::MAX;
+        }
+        let sat_err = reloaded.requeue_task_with_progress_checked(
+            &task_b.task_id,
+            "desktop:local",
+            "try resume saturated",
+            None,
+            None,
+        );
+        assert!(matches!(sat_err, Err(TaskError::Conflict(_))));
 
         let _ = std::fs::remove_dir_all(base);
     }

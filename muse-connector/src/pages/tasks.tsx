@@ -1284,7 +1284,7 @@ export default function TasksPage({
                     : t("当前任务状态已变化，已无需更换 Agent。")}
                 </div>
               ) : null}
-              {(requeueDialog.task.handoff_count ?? 0) > 0 ? (
+              {!requeueTaskChanged && (requeueDialog.task.handoff_count ?? 0) > 0 ? (
                 <div className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
                   {(requeueDialog.task.handoff_count ?? 0) >=
                   (requeueDialog.task.max_handoffs ?? 4)
@@ -1300,29 +1300,32 @@ export default function TasksPage({
                       )}
                 </div>
               ) : null}
-              {(() => {
-                const requeueCliRun =
-                  (cliRunner?.runs ?? []).find((r) => r.task_id === requeueDialog.task.task_id) ??
-                  null;
-                const managedCliActive =
-                  requeueCliRun?.state === "starting" || requeueCliRun?.state === "running";
-                if (!mayHaveActiveExternalAgent(requeueDialog.task, managedCliActive)) {
-                  return null;
-                }
-                const externalAgentLabel = getExternalAgentLabel(requeueDialog.task);
-                return (
-                  <div className="rounded-md border border-status-warning/35 bg-banner-sandbox-bg/20 px-3 py-2 text-xs leading-relaxed text-status-warning">
-                    {externalAgentLabel
-                      ? t(
-                          "如果你是在独立窗口手动启动的 {0}，MuseLink 不能远程终止任务。切换前请先到对应的窗口停止任务，避免多个 Agent 同时操作同一份目录，引发冲突。",
-                          externalAgentLabel,
-                        )
-                      : t(
-                          "如果你是在独立窗口手动启动的 Agent，MuseLink 不能远程终止任务。切换前请先到对应的窗口停止任务，避免多个 Agent 同时操作同一份目录，引发冲突。",
-                        )}
-                  </div>
-                );
-              })()}
+              {!requeueTaskChanged
+                ? (() => {
+                    const requeueCliRun =
+                      (cliRunner?.runs ?? []).find(
+                        (r) => r.task_id === requeueDialog.task.task_id,
+                      ) ?? null;
+                    const managedCliActive =
+                      requeueCliRun?.state === "starting" || requeueCliRun?.state === "running";
+                    if (!mayHaveActiveExternalAgent(requeueDialog.task, managedCliActive)) {
+                      return null;
+                    }
+                    const externalAgentLabel = getExternalAgentLabel(requeueDialog.task);
+                    return (
+                      <div className="rounded-md border border-status-warning/35 bg-banner-sandbox-bg/20 px-3 py-2 text-xs leading-relaxed text-status-warning">
+                        {externalAgentLabel
+                          ? t(
+                              "如果你是在独立窗口手动启动的 {0}，MuseLink 不能远程终止任务。切换前请先到对应的窗口停止任务，避免多个 Agent 同时操作同一份目录，引发冲突。",
+                              externalAgentLabel,
+                            )
+                          : t(
+                              "如果你是在独立窗口手动启动的 Agent，MuseLink 不能远程终止任务。切换前请先到对应的窗口停止任务，避免多个 Agent 同时操作同一份目录，引发冲突。",
+                            )}
+                      </div>
+                    );
+                  })()
+                : null}
               <Field className="gap-1.5">
                 <FieldLabel htmlFor="requeue-handoff-note">{t("交接备注（选填）")}</FieldLabel>
                 <textarea

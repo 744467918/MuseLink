@@ -765,6 +765,7 @@ export function TaskCanvas({
     const onWheel = (e: globalThis.WheelEvent) => {
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
+      if (e.deltaY === 0) return;
       const step = e.deltaY < 0 ? 0.1 : -0.1;
       const rect = el.getBoundingClientRect();
       applyZoom(step, { x: e.clientX - rect.left, y: e.clientY - rect.top });

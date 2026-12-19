@@ -294,6 +294,7 @@ export function formatEventDetail(
       return t("未能完成");
     case "workspace_mode=ManagedWorktree":
       return t("独立副本");
+    case "workspace_mode=Inplace":
     case "workspace_mode=InPlace":
       return t("原目录修改");
     case "workspace_mode=ExternalWorktree":

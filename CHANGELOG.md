@@ -7,9 +7,9 @@
 ## [Unreleased]
 
 ### 新增与优化
-- **完善任务交接备忘、反复交接上限保护与协作界面体验**：协作任务现支持记录已验证的无效方案、代码库外的操作记录、待验证项与下一步建议，跨多次 Agent 接力时前序记录不再被覆盖丢失；Agent 反复交接达到上限时自动暂停并转交人工确认；同时新增任务短编号（`#1`）、可拖拽调整宽度的任务空间侧栏、空默认空间自动沉底，以及更清晰的矢量画布点阵与锚点缩放。
-  - 在 `core/agent_tasks/model.rs`、`store.rs`、`collaboration.rs`、`runtime.rs` 与 `handoff.rs` 中将任务级有界累积记录（`failed_attempts` 上限 10 条按方案去重、`side_effects` 上限 12 条去重且超限时优先保留 `reversible == false` 项、`handoff_count` / `max_handoffs` 默认 4 次在非桌面自动转手时触发熔断转 `EscalatedToUser`，桌面端人工点击「更换 Agent 接手」可直接放行并同步放宽上限）与最新滚动交接快照（`PreviousAttempt` 扩展 `next_step`、`unverified`、`pointers`、`head_commit`、`auto_drafted`）分离，并在 `short-code-seq.json` 原子持久化单调递增短任务码（界面展示为 `#N`）。
-  - 复用现有 `muselink_release_task` 与 `muselink_submit_result` MCP 工具扩展可选结构化参数（保持工具数量不变以控制上下文开销，对非法参数显式报错而非静默丢弃），在 `claim_task` 的 `boundary_notice` 中补充报告前对照 Git 核实与查验历史记录的提醒；桌面端 `task-detail.tsx`、`task-sidebar.tsx`、`task-canvas.tsx`、`task-meta.ts`、`pages/tasks.tsx`、`index.css`、`i18n.tsx` 及四语文案同步落地默认折叠的「交接备忘」（标注 Agent 自报并仅对不可逆项警示）、按需触发并点名具体工具的独立窗口停止提醒、侧栏与详情抽屉 `#4D4D52` 语义分隔线拖拽、16px SVG 矢量点阵与鼠标/中心锚点缩放。
+- **完善任务交接备忘、反复交接上限保护与协作界面体验**：协作任务现支持记录已验证的无效方案、代码库外的操作记录、待验证项与下一步建议，跨多次 Agent 接力时前序记录不再被覆盖丢失；Agent 反复交接达到上限时自动暂停并仅由桌面端人工确认放行，放行时完整保留上任交接快照与人工补充备注；同时新增任务短编号（`#1`）、过期换人弹窗版本校验、可拖拽调整宽度的任务空间侧栏、空默认空间自动沉底，以及更清晰的矢量画布点阵与锚点缩放。
+  - 在 `core/agent_tasks/model.rs`、`store.rs`、`collaboration.rs`、`runtime.rs` 与 `handoff.rs` 中将任务级有界累积记录（`failed_attempts` 上限 10 条按方案去重、`side_effects` 上限 12 条按大小写敏感目标去重且超限时优先保留 `reversible == false` 项并累计淘汰警示计数、`handoff_count` / `max_handoffs` 默认 4 次在非桌面自动转手时触发熔断转 `EscalatedToUser`，仅允许桌面端 `desktop:local` 手动放行且不篡改返工上限）与最新滚动交接快照（`PreviousAttempt` 扩展 `user_note`、`next_step`、`unverified`、`pointers`、`head_commit`、`auto_drafted`，放行时整组同步 Git 证据且独立保存人工备注）分离，并在 `short-code-seq.json` 原子持久化单调递增短任务码（界面展示为 `#N`，`u64::MAX` 防重号）。
+  - 复用现有 `muselink_release_task` 与 `muselink_submit_result` MCP 工具扩展可选结构化参数（保持工具数量不变，前置严格校验数组上限、清洗后非空及 200 字标识长度，超限直接报错而不推进状态），在 `claim_task` 的 `boundary_notice` 中补充报告前对照 Git 核实、查验历史记录与超限淘汰警示；服务端 `requeue_agent_task` 新增 `expected_change_seq` 乐观并发校验且先过校验再停止 CLI；桌面端 `task-detail.tsx`、`task-sidebar.tsx`、`task-canvas.tsx`、`task-meta.ts`、`pages/tasks.tsx`、`index.css`、`i18n.tsx` 及四语文案同步落地默认折叠的「交接备忘」（标注 Agent 自报并仅对不可逆项警示）、过期换人弹窗同步提醒、按需触发并点名具体工具的独立窗口停止提醒、侧栏与详情抽屉 `#4D4D52` 语义分隔线拖拽、16px SVG 矢量点阵与鼠标/中心锚点缩放。
 
 ## [v0.7.1] - 2026-12-18
 

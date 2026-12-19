@@ -432,6 +432,11 @@ impl AgentTaskRuntime {
         }
         let now = now_iso();
         let was_escalated = t.status == EscalatedToUser;
+        if t.handoff_count == u32::MAX {
+            return Err(TaskError::Conflict(
+                "handoff counter reached maximum limit; create a follow-up task instead".into(),
+            ));
+        }
         let was_handoff_escalation = was_escalated
             && t.terminal_reason
                 .as_deref()
@@ -454,58 +459,49 @@ impl AgentTaskRuntime {
             q.answered_by = Some("system:handoff".to_owned());
             q.answered_at = Some(now.clone());
         }
-        // 若当前轮次已有待验收/已提交结果且带 unverified，换人未传入新 unverified 时自动承接给下一任（不跨轮累积）。
-        let inherited_result_unverified = if unverified.is_empty() {
-            t.latest_result
-                .as_ref()
-                .filter(|res| {
-                    res.revision == t.revision
-                        && !res.unverified.is_empty()
-                        && (was_escalated
-                            || res.worker.as_ref().map(|w| w.worker_id.as_str())
-                                == t.worker.as_ref().map(|w| w.worker_id.as_str()))
-                })
-                .map(|res| clean_unverified(res.unverified.clone()))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        // 若任务已释放且无新执行者（例如第 4 次释放熔断后桌面人工放行），保留原交接快照而非用空快照覆盖。
+        // 若任务已释放且无新执行者（例如第 4 次释放熔断后桌面人工放行），完整保留已封存的原交接快照：
+        // - 人工补充备注写入独立字段 user_note，不与前任 progress_summary 拼接截断；
+        // - 不重新推断历史 latest_result.unverified，避免把更早执行者的待验证项归到后任名下；
+        // - Git 证据按本次采集是否成功整组更新，避免新提交号混搭旧文件清单。
         if t.worker.is_none() && t.previous_attempt.is_some() {
             if let Some(prev) = t.previous_attempt.as_mut() {
                 if let Some(note) = progress_summary {
-                    match prev.progress_summary.as_deref() {
-                        Some(existing) if existing == note => {}
-                        Some(existing) => {
-                            let combined = format!("{existing}\n\n[User handoff note] {note}");
-                            prev.progress_summary = Some(sanitize_multiline(&combined, 4000));
-                        }
-                        None => {
-                            prev.progress_summary = Some(note);
-                        }
-                    }
+                    prev.user_note = Some(note);
                 }
                 if let Some(ns) = next_step {
                     prev.next_step = Some(ns);
                 }
                 if !unverified.is_empty() {
                     prev.unverified = unverified;
-                } else if prev.unverified.is_empty() && !inherited_result_unverified.is_empty() {
-                    prev.unverified = inherited_result_unverified;
                 }
                 if !pointers.is_empty() {
                     prev.pointers = pointers;
                 }
                 prev.worktree_preserved = worktree_preserved;
-                if evidence.head_commit.is_some() {
+                if evidence.git_available {
                     prev.head_commit = evidence.head_commit;
-                }
-                if !evidence.task_changed_files.is_empty() {
                     prev.changed_files = evidence.task_changed_files;
                     prev.diff_stat = evidence.diff_stat;
                 }
             }
         } else {
+            // 仅在释放当前正待验收（或返工上限升级态）且结果归属于当前持有人时，承接本轮 latest_result.unverified。
+            let inherited_result_unverified = if unverified.is_empty()
+                && (t.status == AwaitingReview || (was_escalated && !was_handoff_escalation))
+            {
+                t.latest_result
+                    .as_ref()
+                    .filter(|res| {
+                        res.revision == t.revision
+                            && !res.unverified.is_empty()
+                            && res.worker.as_ref().map(|w| w.worker_id.as_str())
+                                == t.worker.as_ref().map(|w| w.worker_id.as_str())
+                    })
+                    .map(|res| clean_unverified(res.unverified.clone()))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let final_unverified = if !unverified.is_empty() {
                 unverified
             } else {
@@ -515,6 +511,7 @@ impl AgentTaskRuntime {
                 worker: t.worker.take(),
                 reason: reason.clone(),
                 progress_summary,
+                user_note: None,
                 next_step,
                 unverified: final_unverified,
                 pointers,

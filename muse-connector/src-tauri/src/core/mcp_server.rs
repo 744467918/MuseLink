@@ -719,6 +719,15 @@ where
     Ok(<Option<Vec<T>> as serde::Deserialize>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+fn cleaned_single_line_len(raw: &str) -> usize {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .count()
+}
+
 fn validate_handoff_arrays(
     failed_attempts: &[FailedAttempt],
     side_effects: &[SideEffectRecord],
@@ -750,23 +759,40 @@ fn validate_handoff_arrays(
         ));
     }
     for (idx, item) in failed_attempts.iter().enumerate() {
-        if item.approach.trim().is_empty() {
+        let len = cleaned_single_line_len(&item.approach);
+        if len == 0 {
             return Err(format!("failed_attempts[{idx}].approach must not be empty"));
         }
-    }
-    for (idx, item) in side_effects.iter().enumerate() {
-        if item.action.trim().is_empty() {
-            return Err(format!("side_effects[{idx}].action must not be empty"));
-        }
-        if item.target.trim().chars().count() > 200 {
+        if len > 200 {
             return Err(format!(
-                "side_effects[{idx}].target exceeds 200 characters (got {})",
-                item.target.trim().chars().count()
+                "failed_attempts[{idx}].approach exceeds 200 characters (got {len})"
             ));
         }
     }
+    for (idx, item) in side_effects.iter().enumerate() {
+        let action_len = cleaned_single_line_len(&item.action);
+        if action_len == 0 {
+            return Err(format!("side_effects[{idx}].action must not be empty"));
+        }
+        if action_len > 200 {
+            return Err(format!(
+                "side_effects[{idx}].action exceeds 200 characters (got {action_len})"
+            ));
+        }
+        let target_len = cleaned_single_line_len(&item.target);
+        if target_len > 200 {
+            return Err(format!(
+                "side_effects[{idx}].target exceeds 200 characters (got {target_len})"
+            ));
+        }
+    }
+    for (idx, raw) in unverified.iter().enumerate() {
+        if cleaned_single_line_len(raw) == 0 {
+            return Err(format!("unverified[{idx}] must not be empty"));
+        }
+    }
     for (idx, item) in pointers.iter().enumerate() {
-        if item.path.trim().is_empty() {
+        if cleaned_single_line_len(&item.path) == 0 {
             return Err(format!("pointers[{idx}].path must not be empty"));
         }
     }
@@ -832,10 +858,10 @@ fn tool_definitions() -> Value {
                 "reason":{"type":"string","minLength":1,"maxLength":300},
                 "progress_summary":{"type":"string","maxLength":4000},
                 "next_step":{"type":"string","maxLength":500},
-                "unverified":{"type":"array","maxItems":8,"items":{"type":"string"}},
-                "pointers":{"type":"array","maxItems":8,"items":{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"note":{"type":"string"}}}},
-                "failed_attempts":{"type":"array","maxItems":10,"items":{"type":"object","required":["approach"],"properties":{"approach":{"type":"string"},"outcome":{"type":"string"},"reason_ruled_out":{"type":"string"}}}},
-                "side_effects":{"type":"array","maxItems":12,"items":{"type":"object","required":["action"],"properties":{"action":{"type":"string"},"target":{"type":"string"},"reversible":{"type":"boolean"}}}}
+                "unverified":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1}},
+                "pointers":{"type":"array","maxItems":8,"items":{"type":"object","required":["path"],"properties":{"path":{"type":"string","minLength":1},"note":{"type":"string"}}}},
+                "failed_attempts":{"type":"array","maxItems":10,"items":{"type":"object","required":["approach"],"properties":{"approach":{"type":"string","minLength":1,"maxLength":200},"outcome":{"type":"string"},"reason_ruled_out":{"type":"string"}}}},
+                "side_effects":{"type":"array","maxItems":12,"items":{"type":"object","required":["action"],"properties":{"action":{"type":"string","minLength":1,"maxLength":200},"target":{"type":"string","maxLength":200},"reversible":{"type":"boolean"}}}}
             }}
         },
         {
@@ -982,7 +1008,7 @@ fn tool_definitions() -> Value {
                             "type": "object",
                             "required": ["approach"],
                             "properties": {
-                                "approach": { "type": "string" },
+                                "approach": { "type": "string", "minLength": 1, "maxLength": 200 },
                                 "outcome": { "type": "string" },
                                 "reason_ruled_out": { "type": "string" }
                             }
@@ -991,7 +1017,7 @@ fn tool_definitions() -> Value {
                     "unverified": {
                         "type": "array",
                         "maxItems": 8,
-                        "items": { "type": "string" }
+                        "items": { "type": "string", "minLength": 1 }
                     },
                     "side_effects": {
                         "type": "array",
@@ -1000,8 +1026,8 @@ fn tool_definitions() -> Value {
                             "type": "object",
                             "required": ["action"],
                             "properties": {
-                                "action": { "type": "string" },
-                                "target": { "type": "string" },
+                                "action": { "type": "string", "minLength": 1, "maxLength": 200 },
+                                "target": { "type": "string", "maxLength": 200 },
                                 "reversible": { "type": "boolean" }
                             }
                         }
@@ -1843,6 +1869,60 @@ mod tests {
         )
         .await;
         assert!(err_target["result"]["isError"].as_bool().unwrap_or(false));
+        assert_eq!(
+            rt.get_task_detail(&t2.task_id).unwrap().status,
+            AgentTaskStatus::Running
+        );
+
+        // 4.1: Action > 200 chars, NUL-only action, and whitespace-only unverified must be rejected explicitly.
+        let err_action_len = send_raw(
+            15,
+            "muselink_release_task",
+            json!({
+                "task_id": t2.task_id,
+                "worker_id": "mcp-val-w1",
+                "reason": "overlong action",
+                "side_effects": [{"action": format!("{}A", "a".repeat(200)), "target": "db"}]
+            }),
+        )
+        .await;
+        assert!(
+            err_action_len["result"]["isError"]
+                .as_bool()
+                .unwrap_or(false)
+        );
+        let err_nul_action = send_raw(
+            16,
+            "muselink_release_task",
+            json!({
+                "task_id": t2.task_id,
+                "worker_id": "mcp-val-w1",
+                "reason": "nul action",
+                "side_effects": [{"action": "\u{0000}\u{0000}"}]
+            }),
+        )
+        .await;
+        assert!(
+            err_nul_action["result"]["isError"]
+                .as_bool()
+                .unwrap_or(false)
+        );
+        let err_blank_unverified = send_raw(
+            17,
+            "muselink_submit_result",
+            json!({
+                "task_id": t2.task_id,
+                "worker_id": "mcp-val-w1",
+                "summary": "done",
+                "unverified": ["   "]
+            }),
+        )
+        .await;
+        assert!(
+            err_blank_unverified["result"]["isError"]
+                .as_bool()
+                .unwrap_or(false)
+        );
         assert_eq!(
             rt.get_task_detail(&t2.task_id).unwrap().status,
             AgentTaskStatus::Running

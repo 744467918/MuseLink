@@ -76,6 +76,7 @@ const diagnosticPatterns = [
   [/^denied by user$/, "已被用户拒绝"],
   [/^task state or assignee changed; review the latest status and confirm again$/, "任务状态或执行者已变化，请核对最新状态后再确认"],
   [/^task escalated to user; requires manual desktop confirmation to resume$/, "此任务已转人工介入，请在桌面端手动确认后恢复"],
+  [/^handoff counter reached maximum limit; create a follow-up task instead$/, "交接次数已达上限，请新建后续任务继续"],
 ] as const satisfies readonly (readonly [RegExp, Message])[];
 
 export function LanguageProvider({ language, children }: { language: Language; children: ReactNode }) {

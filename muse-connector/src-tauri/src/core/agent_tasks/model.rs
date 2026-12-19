@@ -741,6 +741,9 @@ pub struct PreviousAttempt {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress_summary: Option<String>,
+    /// 桌面端人工放行或换人时补充的独立交接备注，避免与前任 progress_summary 拼接时触碰长度上限。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_step: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
