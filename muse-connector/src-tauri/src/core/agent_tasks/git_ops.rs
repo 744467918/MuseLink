@@ -94,6 +94,26 @@ pub fn capture_baseline(cwd: &Path) -> GitBaseline {
     }
 }
 
+/// 校验既有基线是否仍归属于同一工作区仓库且基线提交仍有效，供原地/外部工作区交接复用任务初始基线。
+pub fn baseline_matches_workspace(cwd: &Path, baseline: &GitBaseline) -> bool {
+    if !baseline.git_available {
+        return false;
+    }
+    let Some(repo_root) = git_stdout_trimmed(cwd, &["rev-parse", "--show-toplevel"]) else {
+        return false;
+    };
+    if baseline.repo_root.as_deref() != Some(repo_root.as_str()) {
+        return false;
+    }
+    if let Some(base) = baseline.base_commit.as_deref() {
+        let rev = format!("{base}^{{commit}}");
+        if git_stdout_trimmed(cwd, &["rev-parse", "--verify", "--end-of-options", &rev]).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
 /// 在受控目录创建独立 Git Worktree；若原 `source_cwd` 是仓库子目录，则保持相同的子目录相对路径。
 pub fn create_managed_worktree(
     source_cwd: &Path,
@@ -246,6 +266,13 @@ pub fn collect_git_evidence(
         .ok()
         .filter(|o| o.status.success());
     let mut collection_complete = status_out.is_some();
+    // 已有基线提交的仓库（或 HEAD 损坏且无法解析符号引用时），rev-parse HEAD 失败视为采集不完整。
+    if head_commit.is_none()
+        && (baseline.base_commit.is_some()
+            || git_stdout_trimmed(effective_cwd, &["symbolic-ref", "-q", "HEAD"]).is_none())
+    {
+        collection_complete = false;
+    }
     let current_dirty = status_out
         .map(|o| parse_porcelain_paths(&o.stdout))
         .unwrap_or_default();
@@ -272,6 +299,8 @@ pub fn collect_git_evidence(
                     });
                 }
             }
+        } else {
+            collection_complete = false;
         }
         if let Ok(names_out) = git_cmd(effective_cwd, &["diff", "--name-only", &range])
             && names_out.status.success()

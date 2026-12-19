@@ -245,15 +245,7 @@ impl AgentTaskRuntime {
             if !st.enabled {
                 return Err(TaskError::Disabled);
             }
-            if st
-                .tasks
-                .values()
-                .filter(|t| t.direction == TaskDirection::AgentToMuse && t.status.is_active())
-                .count()
-                >= st.max_inbox_handoffs
-            {
-                return Err(TaskError::Busy("too many pending Muse handoffs; acknowledge or archive existing handoffs first".into()));
-            }
+            st.ensure_active_capacity_for(0, 1)?;
             st.validate_dependencies(&id, &target.token_id, &spec.depends_on)?;
             if spec.parent_task_id.as_ref().is_some_and(|p| {
                 !st.tasks
@@ -310,7 +302,7 @@ impl AgentTaskRuntime {
         } else {
             (AgentTaskStatus::AwaitingApproval, None)
         };
-        let space_id = self.resolve_or_create_space_locked(&mut st, &spec);
+        let space_id = self.resolve_or_create_space_locked(&mut st, &spec)?;
         let now = now_iso();
         let result = TaskResult {
             task_id: id.clone(),

@@ -11,6 +11,11 @@
   - `core/agent_tasks/{model,store,collaboration,runtime,handoff}.rs` でタスク単位の有界累積記録（`failed_attempts` 上限 10 件・重複統合、`side_effects` 上限 12 件・大文字小文字を区別した対象重複判定と `reversible == false` 優先保持・省略件数警告、`handoff_count` / `max_handoffs` 既定 4 回で `EscalatedToUser` へ移行し `desktop:local` のみ再開可・手戻り上限を変更しない）と最新スナップショット `PreviousAttempt`（`user_note`・`next_step`・`unverified`・`pointers`・`head_commit`・`auto_drafted`、再開時は Git 証跡を一括同期し手動メモを独立保持）を分離し、単調増加の短いタスクコードを `short-code-seq.json` に原子永続化（UI は `#N`、`u64::MAX` 重複防止）しました。
   - 既存の `muselink_release_task` と `muselink_submit_result` MCP ツールへ任意フィールドを追加（ツール総数は増やさず配列上限・制御文字除去後の非空・200 文字識別子上限を事前検証し、不正時は状態を変更せず明示エラーを返却）し、`claim_task` の `boundary_notice` へ報告前の Git 実態確認と省略警告を追加。`requeue_agent_task` に `expected_change_seq` 検証と検証後 CLI 停止順を導入し、`task-detail.tsx`・`task-sidebar.tsx`・`task-canvas.tsx`・`task-meta.ts`・`pages/tasks.tsx`・`index.css`・`i18n.tsx` および 4 言語 UI に既定折りたたみの「引き継ぎメモ」（自己申告明示と不可逆操作のみの警告）、切り替えダイアログの最新状態同期、ツール名付きの外部ウィンドウ停止案内、`#4D4D52` リサイズ境界線、16px SVG ベクタードット背景と基準点ズームを反映済みです。
 
+### 改善・修正
+- **タスク永続化のロールバック、インプレース引き継ぎの差分ベースライン、アーカイブ済みスペースと稼働上限の一貫性を強化**：タスクメタデータの書き込み失敗時にメモリ状態とイベント連番がずれる問題を解消し、インプレース実行で複数 Agent が同一ファイルを編集して引き継いでも最終レビューの差分一覧から漏れないようにしました。あわせてアーカイブ済みスペースの可視性とアクティブタスク上限を、起票・アーカイブ・復元・上限再開・自動起動全体で統一しています。
+  - `core/agent_tasks/runtime.rs` の `flush` に確定スナップショット（`committed_*`）による失敗時ロールバックを導入し、`meta.json` の原子置換が成功した場合のみ `events.jsonl` 追記と通知を実行（起動復元時も `events.jsonl` 最大連番と整合させ重複を防止）。`claim_task` と `git_ops.rs::baseline_matches_workspace` でインプレース／同一ディレクトリ外部ワークツリーの引き継ぎ時に初期 Git ベースラインを引き継ぎ、`collect_git_evidence` で `rev-parse HEAD` や `git log` 失敗時にも不完全フラグを立てるようにしました。
+  - `RuntimeState::is_effectively_archived` と `ensure_active_capacity_for` を共通化し、アーカイブ済みスペースへの明示起票を拒否するとともに自動起動候補・トレイ件数から除外。待機タスクやスペースのアーカイブ時に稼働枠を解放し、エスカレーション再開や復元時にも `max_active_tasks` / `max_inbox_handoffs` を一貫適用しました。
+
 ## [v0.7.1] - 2026-12-18
 
 ### セキュリティ修正

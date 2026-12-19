@@ -363,6 +363,11 @@ impl AgentTaskRuntime {
         // Capture the owner's exact version before leaving the mutex for Git.
         let (version, cwd, mode, baseline, scope, excluded, worktree) = {
             let t = st.tasks.get(id).ok_or(TaskError::NotFound)?;
+            if st.is_effectively_archived(t) {
+                return Err(TaskError::Conflict(
+                    "archived task cannot be requeued; restore it first".into(),
+                ));
+            }
             if let Some(w) = worker_id {
                 ensure_worker_owner(t, w)?;
             }
@@ -394,6 +399,10 @@ impl AgentTaskRuntime {
             {
                 return Err(TaskError::Conflict("task has no releasable claim".into()));
             }
+            // 从终态/升级态恢复重新入队会重新占用活跃任务名额，提前校验容量避免超过 max_active_tasks。
+            if !t.status.is_active() {
+                st.ensure_active_capacity_for(1, 0)?;
+            }
             (
                 t.last_change_seq,
                 t.effective_cwd.clone(),
@@ -424,12 +433,28 @@ impl AgentTaskRuntime {
         let worktree_preserved = worktree.is_some_and(|p| p.is_dir());
         let evidence = git_ops::collect_git_evidence(&cwd, mode, &baseline, &scope, &excluded);
         let mut st = self.current_state();
-        let t = st.tasks.get_mut(id).ok_or(TaskError::NotFound)?;
-        if t.last_change_seq != version {
+        let (archived, inactive, current_version) = {
+            let t = st.tasks.get(id).ok_or(TaskError::NotFound)?;
+            (
+                st.is_effectively_archived(t),
+                !t.status.is_active(),
+                t.last_change_seq,
+            )
+        };
+        if current_version != version {
             return Err(TaskError::Conflict(
                 "claim changed while collecting progress; retry".into(),
             ));
         }
+        if archived {
+            return Err(TaskError::Conflict(
+                "archived task cannot be requeued; restore it first".into(),
+            ));
+        }
+        if inactive {
+            st.ensure_active_capacity_for(1, 0)?;
+        }
+        let t = st.tasks.get_mut(id).ok_or(TaskError::NotFound)?;
         let now = now_iso();
         let was_escalated = t.status == EscalatedToUser;
         if t.handoff_count == u32::MAX {
