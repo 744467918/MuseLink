@@ -1714,21 +1714,23 @@ export function TaskDetail({
                 <span className="text-[11px] tabular-nums opacity-75">{totalNotes}</span>
               </span>
             </summary>
-            <div className="mt-2 flex flex-col gap-2.5 border-t border-border/60 pt-2">
+            <div className="mt-2 flex min-w-0 flex-col gap-2.5 border-t border-border/60 pt-2">
               {failedList.length > 0 ? (
-                <div className="flex flex-col gap-1">
+                <div className="flex min-w-0 flex-col gap-1">
                   <span className="text-[11px] font-medium text-muted-foreground">
                     {t("已验证的无效方案")}
                   </span>
-                  <div className="flex flex-col gap-1">
+                  <div className="flex min-w-0 flex-col gap-1">
                     {failedList.map((item, idx) => (
                       <div
                         key={idx}
-                        className="flex flex-col gap-0.5 rounded-md bg-muted/40 px-2.5 py-1.5"
+                        className="flex min-w-0 flex-col gap-0.5 rounded-md bg-muted/40 px-2.5 py-1.5"
                       >
-                        <span className="font-medium text-foreground/90">{item.approach}</span>
+                        <span className="min-w-0 break-words [overflow-wrap:anywhere] font-medium text-foreground/90">
+                          {item.approach}
+                        </span>
                         {item.outcome || item.reason_ruled_out ? (
-                          <span className="text-muted-foreground">
+                          <span className="min-w-0 break-words [overflow-wrap:anywhere] text-muted-foreground">
                             {[item.outcome, item.reason_ruled_out].filter(Boolean).join(" · ")}
                           </span>
                         ) : null}
@@ -1738,19 +1740,19 @@ export function TaskDetail({
                 </div>
               ) : null}
               {effectsList.length > 0 ? (
-                <div className="flex flex-col gap-1">
+                <div className="flex min-w-0 flex-col gap-1">
                   <span className="text-[11px] font-medium text-muted-foreground">
                     {t("代码库外的操作记录")}
                     <span className="ml-1 font-normal opacity-75">· {t("由 Agent 自报")}</span>
                   </span>
-                  <div className="flex flex-col gap-1">
+                  <div className="flex min-w-0 flex-col gap-1">
                     {effectsList.map((item, idx) => (
                       <div
                         key={idx}
-                        className="flex flex-col gap-1 rounded-md bg-muted/40 px-2.5 py-1.5"
+                        className="flex min-w-0 flex-col gap-1 rounded-md bg-muted/40 px-2.5 py-1.5"
                       >
-                        <div className="flex items-start justify-between gap-2">
-                          <span className="min-w-0 flex-1 font-medium leading-[17px] text-foreground/90">
+                        <div className="flex min-w-0 items-start justify-between gap-2">
+                          <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] font-medium leading-[17px] text-foreground/90">
                             {item.action}
                           </span>
                           {item.reversible === false ? (
@@ -1764,13 +1766,27 @@ export function TaskDetail({
                           ) : null}
                         </div>
                         {item.target ? (
-                          <code className="w-fit break-all font-mono text-[11px] leading-[15px] text-muted-foreground">
+                          <code className="w-fit max-w-full break-all font-mono text-[11px] leading-[15px] text-muted-foreground">
                             {item.target}
                           </code>
                         ) : null}
                       </div>
                     ))}
                   </div>
+                  {(task.side_effects_dropped ?? 0) > 0 ? (
+                    <span className="text-[11px] leading-[16px] text-status-warning">
+                      {(task.irreversible_side_effects_dropped ?? 0) > 0
+                        ? t(
+                            "另有 {0} 条较早记录因超过上限未展示（其中 {1} 条标为不可逆），请核对执行记录。",
+                            task.side_effects_dropped ?? 0,
+                            task.irreversible_side_effects_dropped ?? 0,
+                          )
+                        : t(
+                            "另有 {0} 条较早记录因超过上限未展示，请核对执行记录。",
+                            task.side_effects_dropped ?? 0,
+                          )}
+                    </span>
+                  ) : null}
                 </div>
               ) : null}
             </div>

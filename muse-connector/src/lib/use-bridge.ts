@@ -434,6 +434,8 @@ export interface TaskDetailView {
   short_code?: string | null;
   failed_attempts?: FailedAttempt[];
   side_effects?: SideEffectRecord[];
+  side_effects_dropped?: number;
+  irreversible_side_effects_dropped?: number;
   handoff_count?: number;
   max_handoffs?: number;
   host_restarted_stale?: boolean;

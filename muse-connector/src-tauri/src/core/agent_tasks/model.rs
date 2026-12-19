@@ -831,6 +831,18 @@ impl TaskRecord {
     }
 }
 
+pub(crate) fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+pub(crate) fn deserialize_max_handoffs<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = u32::deserialize(deserializer)?;
+    Ok(if raw == 0 { DEFAULT_MAX_HANDOFFS } else { raw })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -843,9 +855,16 @@ pub struct TaskRecord {
     /// 任务级累积账本：跨多次交接保留已执行的外部/系统副作用，防止重复触发。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub side_effects: Vec<SideEffectRecord>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub side_effects_dropped: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub irreversible_side_effects_dropped: u32,
     #[serde(default)]
     pub handoff_count: u32,
-    #[serde(default = "default_max_handoffs")]
+    #[serde(
+        default = "default_max_handoffs",
+        deserialize_with = "deserialize_max_handoffs"
+    )]
     pub max_handoffs: u32,
     #[serde(default)]
     pub host_restarted_stale: bool,
@@ -973,6 +992,10 @@ pub struct AgentTaskStatusView {
     pub failed_attempts: Vec<FailedAttempt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub side_effects: Vec<SideEffectRecord>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub side_effects_dropped: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub irreversible_side_effects_dropped: u32,
     #[serde(default)]
     pub handoff_count: u32,
     #[serde(default = "default_max_handoffs")]
@@ -1036,6 +1059,10 @@ pub struct TaskDetailView {
     pub failed_attempts: Vec<FailedAttempt>,
     #[serde(default)]
     pub side_effects: Vec<SideEffectRecord>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub side_effects_dropped: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub irreversible_side_effects_dropped: u32,
     #[serde(default)]
     pub handoff_count: u32,
     #[serde(default = "default_max_handoffs")]
@@ -1307,19 +1334,19 @@ pub(crate) fn clean_side_effects(
     out
 }
 
-/// 合并外部副作用账本：去重且超出上限时优先保留不可逆条目，避免重复触发高危副作用。
+/// 合并外部副作用账本：target 保持大小写敏感避免合并不同资源；超出上限时优先保留不可逆条目，
+/// 并返回 `(总淘汰数, 被淘汰的不可逆条目数)` 供调用方显式提醒核对历史。
 pub(crate) fn merge_side_effects(
     existing: &mut Vec<SideEffectRecord>,
     incoming: Vec<SideEffectRecord>,
-) {
+) -> (u32, u32) {
     for item in incoming {
-        let key = (
-            item.action.to_ascii_lowercase(),
-            item.target.to_ascii_lowercase(),
-        );
-        if let Some(slot) = existing.iter_mut().find(|e| {
-            e.action.to_ascii_lowercase() == key.0 && e.target.to_ascii_lowercase() == key.1
-        }) {
+        let action_key = item.action.to_ascii_lowercase();
+        let target_key = item.target.as_str();
+        if let Some(slot) = existing
+            .iter_mut()
+            .find(|e| e.action.to_ascii_lowercase() == action_key && e.target == target_key)
+        {
             // 若曾标为不可逆，不轻易覆盖为可逆。
             let reversible = if slot.reversible == Some(false) {
                 Some(false)
@@ -1331,13 +1358,20 @@ pub(crate) fn merge_side_effects(
             existing.push(item);
         }
     }
+    let mut dropped = 0u32;
+    let mut irreversible_dropped = 0u32;
     while existing.len() > MAX_SIDE_EFFECTS {
-        if let Some(idx) = existing.iter().position(|e| e.reversible != Some(false)) {
-            existing.remove(idx);
+        let removed = if let Some(idx) = existing.iter().position(|e| e.reversible != Some(false)) {
+            existing.remove(idx)
         } else {
-            existing.remove(0);
+            existing.remove(0)
+        };
+        dropped = dropped.saturating_add(1);
+        if removed.reversible == Some(false) {
+            irreversible_dropped = irreversible_dropped.saturating_add(1);
         }
     }
+    (dropped, irreversible_dropped)
 }
 
 pub(crate) fn clean_unverified(items: Vec<String>) -> Vec<String> {

@@ -19,10 +19,12 @@ import { TaskDetail } from "@/components/tasks/task-detail";
 import { TaskTopToolbar } from "@/components/tasks/space-switcher-bar";
 import {
   buildMergeConflictPrompt,
+  canRequeueTask,
   getExternalAgentLabel,
   isReverseHandoff,
   isTerminal,
   mayHaveActiveExternalAgent,
+  statusMeta,
   trashCopy,
 } from "@/components/tasks/task-meta";
 import { TaskSidebar } from "@/components/tasks/task-sidebar";
@@ -81,9 +83,12 @@ export default function TasksPage({
   const [taskSidebarOpen, setTaskSidebarOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     try {
-      const raw = Number(window.localStorage.getItem("muselink:task-sidebar-width"));
-      if (Number.isFinite(raw)) {
-        return Math.max(180, Math.min(380, Math.round(raw)));
+      const stored = window.localStorage.getItem("muselink:task-sidebar-width");
+      if (stored !== null && stored.trim() !== "") {
+        const raw = Number(stored);
+        if (Number.isFinite(raw)) {
+          return Math.max(180, Math.min(380, Math.round(raw)));
+        }
       }
     } catch {
       // ignore storage errors
@@ -569,8 +574,26 @@ export default function TasksPage({
     setRequeueDialog({ task, note: "" });
   };
 
+  const liveRequeueTask = useMemo(
+    () =>
+      requeueDialog
+        ? allTasks.find((item) => item.task_id === requeueDialog.task.task_id) ?? null
+        : null,
+    [allTasks, requeueDialog],
+  );
+
+  const requeueTaskChanged = Boolean(
+    requeueDialog &&
+      (!liveRequeueTask ||
+        liveRequeueTask.last_change_seq !== requeueDialog.task.last_change_seq ||
+        liveRequeueTask.status !== requeueDialog.task.status ||
+        liveRequeueTask.worker?.worker_id !== requeueDialog.task.worker?.worker_id),
+  );
+
+  const requeueLiveStillAllowed = Boolean(liveRequeueTask && canRequeueTask(liveRequeueTask));
+
   const confirmRequeueDialog = async () => {
-    if (!requeueDialog) return;
+    if (!requeueDialog || requeueTaskChanged) return;
     const { task, note } = requeueDialog;
     const trimmed = note.trim();
     const res = await bridge.run(
@@ -578,13 +601,16 @@ export default function TasksPage({
       "requeue_agent_task",
       {
         taskId: task.task_id,
-        reason: trimmed || t("由用户切换给其他 Agent 继续处理"),
+        reason: t("由用户切换给其他 Agent 继续处理"),
         progressSummary: trimmed || null,
+        expectedChangeSeq: task.last_change_seq ?? null,
       },
       t("已开放接手，可复制任务指令给新 Agent"),
     );
     if (res.ok) {
       setRequeueDialog(null);
+      await loadTasks();
+    } else {
       await loadTasks();
     }
   };
@@ -1236,6 +1262,28 @@ export default function TasksPage({
           </DialogHeader>
           {requeueDialog ? (
             <div className="flex flex-col gap-3">
+              {requeueTaskChanged ? (
+                <div className="rounded-md border border-status-warning/45 bg-banner-sandbox-bg/25 px-3 py-2 text-xs leading-relaxed text-status-warning">
+                  {requeueLiveStillAllowed && liveRequeueTask
+                    ? t(
+                        "任务状态或执行者刚刚发生变化（当前：{0}），请确认最新状态后再继续。",
+                        [
+                          getExternalAgentLabel(liveRequeueTask),
+                          statusMeta(t, liveRequeueTask.status).label,
+                          (liveRequeueTask.handoff_count ?? 0) > 0
+                            ? t(
+                                "交接 {0}/{1}",
+                                liveRequeueTask.handoff_count ?? 0,
+                                liveRequeueTask.max_handoffs ?? 4,
+                              )
+                            : null,
+                        ]
+                          .filter(Boolean)
+                          .join(" · "),
+                      )
+                    : t("当前任务状态已变化，已无需更换 Agent。")}
+                </div>
+              ) : null}
               {(requeueDialog.task.handoff_count ?? 0) > 0 ? (
                 <div className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
                   {(requeueDialog.task.handoff_count ?? 0) >=
@@ -1298,9 +1346,25 @@ export default function TasksPage({
             <Button variant="outline" onClick={() => setRequeueDialog(null)}>
               {t("取消")}
             </Button>
-            <Button disabled={busy} onClick={() => void confirmRequeueDialog()}>
-              {t("确认更换")}
-            </Button>
+            {requeueTaskChanged && requeueLiveStillAllowed && liveRequeueTask ? (
+              <Button
+                disabled={busy}
+                onClick={() =>
+                  setRequeueDialog((prev) =>
+                    prev ? { ...prev, task: liveRequeueTask } : null,
+                  )
+                }
+              >
+                {t("同步最新状态")}
+              </Button>
+            ) : (
+              <Button
+                disabled={busy || requeueTaskChanged}
+                onClick={() => void confirmRequeueDialog()}
+              >
+                {t("确认更换")}
+              </Button>
+            )}
           </DialogFooter>
         </DialogContent>
       </Dialog>

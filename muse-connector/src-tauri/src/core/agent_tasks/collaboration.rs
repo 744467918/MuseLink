@@ -298,6 +298,7 @@ impl AgentTaskRuntime {
             &format!("worker:{worker_id}"),
             reason,
             details,
+            None,
         )
     }
 
@@ -307,6 +308,17 @@ impl AgentTaskRuntime {
         actor: &str,
         reason: &str,
         progress: Option<&str>,
+    ) -> Result<AgentTaskStatusView, TaskError> {
+        self.requeue_task_with_progress_checked(id, actor, reason, progress, None)
+    }
+
+    pub fn requeue_task_with_progress_checked(
+        &self,
+        id: &str,
+        actor: &str,
+        reason: &str,
+        progress: Option<&str>,
+        expected_change_seq: Option<u64>,
     ) -> Result<AgentTaskStatusView, TaskError> {
         self.release_to_queue(
             id,
@@ -318,9 +330,11 @@ impl AgentTaskRuntime {
                 progress_summary: progress.map(str::to_owned),
                 ..Default::default()
             },
+            expected_change_seq,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn release_to_queue(
         &self,
         id: &str,
@@ -329,20 +343,50 @@ impl AgentTaskRuntime {
         actor: &str,
         reason: &str,
         details: ReleaseDetails,
+        expected_change_seq: Option<u64>,
     ) -> Result<AgentTaskStatusView, TaskError> {
+        if reason.chars().count() > 300
+            || details
+                .progress_summary
+                .as_deref()
+                .is_some_and(|s| s.chars().count() > 4000)
+        {
+            return Err(TaskError::Invalid(
+                "reason (<=300) or progress_summary (<=4000) exceeds limit".into(),
+            ));
+        }
+        let reason = sanitize_single_line(reason, 300);
+        if reason.is_empty() {
+            return Err(TaskError::Invalid("reason is required".into()));
+        }
+        let is_desktop = worker_id.is_none() && actor == "desktop:local";
         // Capture the owner's exact version before leaving the mutex for Git.
         let (version, cwd, mode, baseline, scope, excluded, worktree) = {
             let t = st.tasks.get(id).ok_or(TaskError::NotFound)?;
             if let Some(w) = worker_id {
                 ensure_worker_owner(t, w)?;
             }
+            if let Some(expected) = expected_change_seq
+                && t.last_change_seq != expected
+            {
+                return Err(TaskError::Conflict(
+                    "task state or assignee changed; review the latest status and confirm again"
+                        .into(),
+                ));
+            }
+            if t.status == EscalatedToUser && !is_desktop {
+                return Err(TaskError::Conflict(
+                    "task escalated to user; requires manual desktop confirmation to resume".into(),
+                ));
+            }
             let executing = matches!(
                 t.status,
                 Planning | AwaitingPlanReview | Running | NeedsInput | AwaitingReview
             );
             let recoverable_terminal = worker_id.is_none()
-                && matches!(t.status, TimedOut | Failed | EscalatedToUser)
-                && !t.managed_worktree.as_ref().is_some_and(|w| w.merged);
+                && !t.managed_worktree.as_ref().is_some_and(|w| w.merged)
+                && (matches!(t.status, TimedOut | Failed)
+                    || (t.status == EscalatedToUser && is_desktop));
             if t.direction == TaskDirection::AgentToMuse
                 || !(executing
                     || (worker_id.is_none() && t.status == Claimed)
@@ -364,20 +408,6 @@ impl AgentTaskRuntime {
             )
         };
         drop(st);
-        if reason.chars().count() > 300
-            || details
-                .progress_summary
-                .as_deref()
-                .is_some_and(|s| s.chars().count() > 4000)
-        {
-            return Err(TaskError::Invalid(
-                "reason (<=300) or progress_summary (<=4000) exceeds limit".into(),
-            ));
-        }
-        let reason = sanitize_single_line(reason, 300);
-        if reason.is_empty() {
-            return Err(TaskError::Invalid("reason is required".into()));
-        }
         let progress_summary = details
             .progress_summary
             .as_deref()
@@ -402,40 +432,108 @@ impl AgentTaskRuntime {
         }
         let now = now_iso();
         let was_escalated = t.status == EscalatedToUser;
-        if was_escalated && t.revision >= t.spec.max_revisions {
+        let was_handoff_escalation = was_escalated
+            && t.terminal_reason
+                .as_deref()
+                .is_some_and(|r| r.to_ascii_lowercase().starts_with("max handoffs ("));
+        // 仅在返工轮次熔断转人工后放行时才放宽返工上限；交接次数熔断放行不篡改 spec.max_revisions。
+        if was_escalated && !was_handoff_escalation && t.revision >= t.spec.max_revisions {
             t.spec.max_revisions = t.revision.saturating_add(1);
         }
         let incoming_failed = clean_failed_attempts(details.failed_attempts, actor, &now);
         let incoming_effects = clean_side_effects(details.side_effects, actor, &now);
         merge_failed_attempts(&mut t.failed_attempts, incoming_failed);
-        merge_side_effects(&mut t.side_effects, incoming_effects);
+        let (dropped_effects, dropped_irrev) =
+            merge_side_effects(&mut t.side_effects, incoming_effects);
+        t.side_effects_dropped = t.side_effects_dropped.saturating_add(dropped_effects);
+        t.irreversible_side_effects_dropped = t
+            .irreversible_side_effects_dropped
+            .saturating_add(dropped_irrev);
         for q in t.clarifications.iter_mut().filter(|q| q.answer.is_none()) {
             q.answer = Some(format!("closed on agent handoff: {reason}"));
             q.answered_by = Some("system:handoff".to_owned());
             q.answered_at = Some(now.clone());
         }
-        t.previous_attempt = Some(PreviousAttempt {
-            worker: t.worker.take(),
-            reason: reason.clone(),
-            progress_summary,
-            next_step,
-            unverified,
-            pointers,
-            head_commit: evidence.head_commit,
-            auto_drafted: false,
-            released_by: actor.into(),
-            released_at: now.clone(),
-            changed_files: evidence.task_changed_files,
-            diff_stat: evidence.diff_stat,
-            worktree_preserved,
-        });
+        // 若当前轮次已有待验收/已提交结果且带 unverified，换人未传入新 unverified 时自动承接给下一任（不跨轮累积）。
+        let inherited_result_unverified = if unverified.is_empty() {
+            t.latest_result
+                .as_ref()
+                .filter(|res| {
+                    res.revision == t.revision
+                        && !res.unverified.is_empty()
+                        && (was_escalated
+                            || res.worker.as_ref().map(|w| w.worker_id.as_str())
+                                == t.worker.as_ref().map(|w| w.worker_id.as_str()))
+                })
+                .map(|res| clean_unverified(res.unverified.clone()))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        // 若任务已释放且无新执行者（例如第 4 次释放熔断后桌面人工放行），保留原交接快照而非用空快照覆盖。
+        if t.worker.is_none() && t.previous_attempt.is_some() {
+            if let Some(prev) = t.previous_attempt.as_mut() {
+                if let Some(note) = progress_summary {
+                    match prev.progress_summary.as_deref() {
+                        Some(existing) if existing == note => {}
+                        Some(existing) => {
+                            let combined = format!("{existing}\n\n[User handoff note] {note}");
+                            prev.progress_summary = Some(sanitize_multiline(&combined, 4000));
+                        }
+                        None => {
+                            prev.progress_summary = Some(note);
+                        }
+                    }
+                }
+                if let Some(ns) = next_step {
+                    prev.next_step = Some(ns);
+                }
+                if !unverified.is_empty() {
+                    prev.unverified = unverified;
+                } else if prev.unverified.is_empty() && !inherited_result_unverified.is_empty() {
+                    prev.unverified = inherited_result_unverified;
+                }
+                if !pointers.is_empty() {
+                    prev.pointers = pointers;
+                }
+                prev.worktree_preserved = worktree_preserved;
+                if evidence.head_commit.is_some() {
+                    prev.head_commit = evidence.head_commit;
+                }
+                if !evidence.task_changed_files.is_empty() {
+                    prev.changed_files = evidence.task_changed_files;
+                    prev.diff_stat = evidence.diff_stat;
+                }
+            }
+        } else {
+            let final_unverified = if !unverified.is_empty() {
+                unverified
+            } else {
+                inherited_result_unverified
+            };
+            t.previous_attempt = Some(PreviousAttempt {
+                worker: t.worker.take(),
+                reason: reason.clone(),
+                progress_summary,
+                next_step,
+                unverified: final_unverified,
+                pointers,
+                head_commit: evidence.head_commit,
+                auto_drafted: false,
+                released_by: actor.into(),
+                released_at: now.clone(),
+                changed_files: evidence.task_changed_files,
+                diff_stat: evidence.diff_stat,
+                worktree_preserved,
+            });
+        }
         t.to = Some(TaskEndpoint::agent(None));
         t.host_restarted_stale = false;
-        let max_handoffs = t.max_handoffs.max(1);
-        t.max_handoffs = max_handoffs;
-        let human_desktop_override = worker_id.is_none() && actor == "desktop:local";
-        if was_escalated && worker_id.is_none() {
-            // 主人显式从升级态重新放行时，放宽上限 1 次并直接入队，避免任务永久卡死或出现分母小于分子。
+        if t.max_handoffs == 0 {
+            t.max_handoffs = DEFAULT_MAX_HANDOFFS;
+        }
+        if was_escalated && is_desktop {
+            // 仅桌面端主人显式从升级态重新放行时，放宽交接上限 1 次并直接入队。
             if t.handoff_count >= t.max_handoffs {
                 t.max_handoffs = t.handoff_count.saturating_add(1);
             }
@@ -445,9 +543,9 @@ impl AgentTaskRuntime {
             self.push_event(t, "claim_requeued", actor, Some(Queued), Some(reason));
         } else {
             t.handoff_count = t.handoff_count.saturating_add(1);
-            if human_desktop_override {
+            if is_desktop {
                 // 桌面端主人亲自点击「更换 Agent 接手」本身即人工拍板，不反手被熔断器拦下；
-                // 若触及原上限则自动放宽 1 次，保持 handoff_count <= max_handoffs。
+                // 若触及原上限则自动放宽 1 次，保持 handoff_count < max_handoffs。
                 if t.handoff_count >= t.max_handoffs {
                     t.max_handoffs = t.handoff_count.saturating_add(1);
                 }

@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -7,7 +8,6 @@ import {
   useState,
   type CSSProperties,
   type PointerEvent,
-  type WheelEvent,
 } from "react";
 import {
   AlertTriangle,
@@ -237,10 +237,13 @@ export function TaskCanvas({
     mq.addEventListener?.("change", onChange);
     return () => mq.removeEventListener?.("change", onChange);
   }, []);
-  const [zoom, setZoom] = useState(1);
-  const zoomRef = useRef(zoom);
-  zoomRef.current = zoom;
-  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [view, setView] = useState<{ zoom: number; pan: { x: number; y: number } }>({
+    zoom: 1,
+    pan: { x: 0, y: 0 },
+  });
+  const { zoom, pan } = view;
+  const viewRef = useRef(view);
+  viewRef.current = view;
   const [manualPositions, setManualPositions] = useState<Record<string, NodePoint>>(() =>
     loadManualPositions(selectedSpaceId),
   );
@@ -248,9 +251,12 @@ export function TaskCanvas({
   const [draggingTaskId, setDraggingTaskId] = useState<string | null>(null);
   const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
     try {
-      const raw = Number(window.localStorage.getItem("muselink:canvas-inspector-width"));
-      if (Number.isFinite(raw)) {
-        return Math.max(320, Math.min(680, Math.round(raw)));
+      const stored = window.localStorage.getItem("muselink:canvas-inspector-width");
+      if (stored !== null && stored.trim() !== "") {
+        const raw = Number(stored);
+        if (Number.isFinite(raw)) {
+          return Math.max(320, Math.min(680, Math.round(raw)));
+        }
       }
     } catch {
       // ignore storage errors
@@ -262,6 +268,7 @@ export function TaskCanvas({
   const [resizingSidebar, setResizingSidebar] = useState(false);
   const sidebarResizeRef = useRef<{ startX: number; startWidth: number } | null>(null);
   const canvasViewportRef = useRef<HTMLDivElement | null>(null);
+  const canvasSurfaceRef = useRef<HTMLDivElement | null>(null);
   const nodeElMapRef = useRef<Map<string, HTMLButtonElement>>(new Map());
   const edgePathMapRef = useRef<Map<number, SVGPathElement>>(new Map());
   const edgeDotMapRef = useRef<Map<number, SVGCircleElement>>(new Map());
@@ -291,8 +298,7 @@ export function TaskCanvas({
   const lastFocusedNonceRef = useRef<number>(0);
 
   useEffect(() => {
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
+    setView({ zoom: 1, pan: { x: 0, y: 0 } });
     setManualPositions(loadManualPositions(selectedSpaceId));
     setDraggingTaskId(null);
     if (nodeDragRef.current?.rafId != null) {
@@ -481,73 +487,81 @@ export function TaskCanvas({
     }
   };
 
-  const fitNodesInView = (
-    nodesToFit: PositionedNode[],
-    forcedZoom?: number,
-  ) => {
-    const viewport = canvasViewportRef.current;
-    if (!viewport || nodesToFit.length === 0) {
-      setZoom(forcedZoom ?? 1);
-      setPan({ x: 0, y: 0 });
-      return;
-    }
-    const vw = viewport.clientWidth;
-    const vh = viewport.clientHeight;
-    if (vw <= 0 || vh <= 0) {
-      setZoom(forcedZoom ?? 1);
-      setPan({ x: 0, y: 0 });
-      return;
-    }
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const n of nodesToFit) {
-      const h = getNodeHeight(n.task.task_id);
-      minX = Math.min(minX, n.x);
-      minY = Math.min(minY, n.y);
-      maxX = Math.max(maxX, n.x + NODE_W);
-      maxY = Math.max(maxY, n.y + h);
-    }
-    const contentW = Math.max(1, maxX - minX);
-    const contentH = Math.max(1, maxY - minY);
-    const nextZoom =
-      forcedZoom ??
-      Math.max(
-        0.6,
-        Math.min(
-          1,
-          Math.floor(
-            Math.min(
-              Math.max(160, vw - 96) / contentW,
-              Math.max(140, vh - 96) / contentH,
-            ) * 20,
-          ) / 20,
-        ),
-      );
-    const bboxCx = (minX + maxX) / 2;
-    const bboxCy = (minY + maxY) / 2;
-    setZoom(nextZoom);
-    setPan({
-      x: Math.round(vw / 2 - bboxCx * nextZoom),
-      y: Math.round(vh / 2 - bboxCy * nextZoom),
-    });
-  };
+  const fitNodesInView = useCallback(
+    (nodesToFit: PositionedNode[], forcedZoom?: number) => {
+      const viewport = canvasViewportRef.current;
+      if (!viewport || nodesToFit.length === 0) {
+        setView({ zoom: forcedZoom ?? 1, pan: { x: 0, y: 0 } });
+        return;
+      }
+      const vw = viewport.clientWidth;
+      const vh = viewport.clientHeight;
+      if (vw <= 0 || vh <= 0) {
+        setView({ zoom: forcedZoom ?? 1, pan: { x: 0, y: 0 } });
+        return;
+      }
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const n of nodesToFit) {
+        const h =
+          nodeElMapRef.current.get(n.task.task_id)?.offsetHeight ||
+          nodeHeights[n.task.task_id] ||
+          DEFAULT_MEASURED_NODE_H;
+        minX = Math.min(minX, n.x);
+        minY = Math.min(minY, n.y);
+        maxX = Math.max(maxX, n.x + NODE_W);
+        maxY = Math.max(maxY, n.y + h);
+      }
+      const contentW = Math.max(1, maxX - minX);
+      const contentH = Math.max(1, maxY - minY);
+      const nextZoom =
+        forcedZoom ??
+        Math.max(
+          0.6,
+          Math.min(
+            1,
+            Math.floor(
+              Math.min(
+                Math.max(160, vw - 96) / contentW,
+                Math.max(140, vh - 96) / contentH,
+              ) * 20,
+            ) / 20,
+          ),
+        );
+      const bboxCx = (minX + maxX) / 2;
+      const bboxCy = (minY + maxY) / 2;
+      setView({
+        zoom: nextZoom,
+        pan: {
+          x: Math.round(vw / 2 - bboxCx * nextZoom),
+          y: Math.round(vh / 2 - bboxCy * nextZoom),
+        },
+      });
+    },
+    [nodeHeights],
+  );
 
   const centerView = (forcedZoom?: number) => {
     const selectedNode = selectedTaskId ? nodeMap.get(selectedTaskId) : undefined;
     if (selectedNode) {
       const viewport = canvasViewportRef.current;
-      const targetZoom = forcedZoom ?? zoom;
-      if (forcedZoom !== undefined) setZoom(targetZoom);
+      const targetZoom = forcedZoom ?? viewRef.current.zoom;
       if (viewport && viewport.clientWidth > 0 && viewport.clientHeight > 0) {
         const cx = selectedNode.x + NODE_W / 2;
         const cy = selectedNode.y + getNodeHeight(selectedNode.task.task_id) / 2;
-        setPan({
-          x: Math.round(viewport.clientWidth / 2 - cx * targetZoom),
-          y: Math.round(viewport.clientHeight / 2 - cy * targetZoom),
+        setView({
+          zoom: targetZoom,
+          pan: {
+            x: Math.round(viewport.clientWidth / 2 - cx * targetZoom),
+            y: Math.round(viewport.clientHeight / 2 - cy * targetZoom),
+          },
         });
         return;
+      }
+      if (forcedZoom !== undefined) {
+        setView((prev) => ({ ...prev, zoom: targetZoom }));
       }
     }
     fitNodesInView(positionedNodes, forcedZoom);
@@ -637,13 +651,16 @@ export function TaskCanvas({
           nodeElMapRef.current.get(targetNode.task.task_id)?.offsetHeight ||
           nodeHeights[targetNode.task.task_id] ||
           DEFAULT_MEASURED_NODE_H;
-        const activeZoom = zoomRef.current;
+        const activeZoom = viewRef.current.zoom;
         const cx = targetNode.x + NODE_W / 2;
         const cy = targetNode.y + h / 2;
-        setPan({
-          x: Math.round(viewport.clientWidth / 2 - cx * activeZoom),
-          y: Math.round(viewport.clientHeight / 2 - cy * activeZoom),
-        });
+        setView((prev) => ({
+          ...prev,
+          pan: {
+            x: Math.round(viewport.clientWidth / 2 - cx * activeZoom),
+            y: Math.round(viewport.clientHeight / 2 - cy * activeZoom),
+          },
+        }));
       });
     });
     return () => {
@@ -698,7 +715,8 @@ export function TaskCanvas({
       panRafRef.current = requestAnimationFrame(() => {
         panRafRef.current = null;
         if (!dragRef.current) return;
-        setPan({ x: dragRef.current.pendingX, y: dragRef.current.pendingY });
+        const nextPan = { x: dragRef.current.pendingX, y: dragRef.current.pendingY };
+        setView((prev) => ({ ...prev, pan: nextPan }));
       });
     }
   };
@@ -708,7 +726,8 @@ export function TaskCanvas({
       cancelAnimationFrame(panRafRef.current);
       panRafRef.current = null;
       if (dragRef.current?.moved) {
-        setPan({ x: dragRef.current.pendingX, y: dragRef.current.pendingY });
+        const nextPan = { x: dragRef.current.pendingX, y: dragRef.current.pendingY };
+        setView((prev) => ({ ...prev, pan: nextPan }));
       }
     }
     if (dragRef.current && !dragRef.current.moved && selectedTaskId) {
@@ -717,29 +736,77 @@ export function TaskCanvas({
     dragRef.current = null;
   };
 
-  const applyZoom = (delta: number, anchor?: { x: number; y: number }) => {
-    const prevZoom = zoomRef.current;
-    const nextZoom = Math.max(0.6, Math.min(1.5, Number((prevZoom + delta).toFixed(2))));
-    if (nextZoom === prevZoom) return;
-    const viewport = canvasViewportRef.current;
-    setZoom(nextZoom);
-    if (viewport && viewport.clientWidth > 0 && viewport.clientHeight > 0) {
-      const ax = anchor?.x ?? viewport.clientWidth / 2;
-      const ay = anchor?.y ?? viewport.clientHeight / 2;
-      setPan((prev) => ({
-        x: Math.round(ax - ((ax - prev.x) / prevZoom) * nextZoom),
-        y: Math.round(ay - ((ay - prev.y) / prevZoom) * nextZoom),
-      }));
-    }
-  };
+  const applyZoom = useCallback((delta: number, anchor?: { x: number; y: number }) => {
+    // 拖拽画布或节点期间暂停缩放，避免坐标系锚点与指针抓点跳变。
+    if (dragRef.current !== null || nodeDragRef.current !== null) return;
+    setView((prev) => {
+      const nextZoom = Math.max(0.6, Math.min(1.5, Number((prev.zoom + delta).toFixed(2))));
+      if (nextZoom === prev.zoom) return prev;
+      const viewport = canvasViewportRef.current;
+      if (viewport && viewport.clientWidth > 0 && viewport.clientHeight > 0) {
+        const ax = anchor?.x ?? viewport.clientWidth / 2;
+        const ay = anchor?.y ?? viewport.clientHeight / 2;
+        return {
+          zoom: nextZoom,
+          pan: {
+            x: Math.round(ax - ((ax - prev.pan.x) / prev.zoom) * nextZoom),
+            y: Math.round(ay - ((ay - prev.pan.y) / prev.zoom) * nextZoom),
+          },
+        };
+      }
+      return { ...prev, zoom: nextZoom };
+    });
+  }, []);
 
-  const handleWheel = (e: WheelEvent<HTMLDivElement>) => {
-    if (!e.ctrlKey && !e.metaKey) return;
-    e.preventDefault();
-    const step = e.deltaY < 0 ? 0.1 : -0.1;
-    const rect = e.currentTarget.getBoundingClientRect();
-    applyZoom(step, { x: e.clientX - rect.left, y: e.clientY - rect.top });
-  };
+  // 注册 non-passive 原生 wheel 监听，确保 Ctrl/Meta+滚轮可取消浏览器默认缩放且同帧连滚不丢步。
+  useEffect(() => {
+    const el = canvasSurfaceRef.current;
+    if (!el) return;
+    const onWheel = (e: globalThis.WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const step = e.deltaY < 0 ? 0.1 : -0.1;
+      const rect = el.getBoundingClientRect();
+      applyZoom(step, { x: e.clientX - rect.left, y: e.clientY - rect.top });
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [applyZoom, tasks.length]);
+
+  // 同一空间从空恢复为非空且所有节点都落在视口外时，自动适配居中一次。
+  const prevSpaceTaskCountRef = useRef<{ spaceId: string; count: number }>({
+    spaceId: selectedSpaceId,
+    count: tasks.length,
+  });
+  useEffect(() => {
+    const prev = prevSpaceTaskCountRef.current;
+    prevSpaceTaskCountRef.current = { spaceId: selectedSpaceId, count: tasks.length };
+    if (prev.spaceId !== selectedSpaceId || prev.count > 0 || positionedNodes.length === 0) {
+      return;
+    }
+    const viewport = canvasViewportRef.current;
+    if (!viewport || viewport.clientWidth <= 0 || viewport.clientHeight <= 0) return;
+    const { zoom: curZoom, pan: curPan } = viewRef.current;
+    const anyVisible = positionedNodes.some((n) => {
+      const h =
+        nodeElMapRef.current.get(n.task.task_id)?.offsetHeight ||
+        nodeHeights[n.task.task_id] ||
+        DEFAULT_MEASURED_NODE_H;
+      const left = curPan.x + n.x * curZoom;
+      const top = curPan.y + n.y * curZoom;
+      const right = left + NODE_W * curZoom;
+      const bottom = top + h * curZoom;
+      return (
+        right > 0 &&
+        left < viewport.clientWidth &&
+        bottom > 0 &&
+        top < viewport.clientHeight
+      );
+    });
+    if (!anyVisible) {
+      fitNodesInView(positionedNodes);
+    }
+  }, [selectedSpaceId, tasks.length, positionedNodes, nodeHeights, fitNodesInView]);
 
   const adjustZoom = (delta: number) => {
     applyZoom(delta);
@@ -845,11 +912,11 @@ export function TaskCanvas({
             </div>
           ) : (
             <div
+              ref={canvasSurfaceRef}
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
               onPointerCancel={handlePointerUp}
-              onWheel={handleWheel}
               className="relative flex-1 cursor-grab overflow-hidden active:cursor-grabbing"
             >
               <div

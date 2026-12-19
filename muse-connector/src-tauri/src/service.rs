@@ -3278,10 +3278,12 @@ impl ServiceController {
         task_id: &str,
         reason: Option<&str>,
         progress_summary: Option<&str>,
+        expected_change_seq: Option<u64>,
     ) -> Result<TaskDetailView, String> {
-        self.cli_runner.stop_run(task_id);
+        // 先完成参数校验、版本冲突检查与状态流转，确认成功后再停止对应 CLI 运行，
+        // 避免超长备注失败或旧弹窗版本冲突时误发取消信号。
         self.agent_tasks
-            .requeue_task_with_progress(
+            .requeue_task_with_progress_checked(
                 task_id,
                 "desktop:local",
                 reason
@@ -3289,8 +3291,10 @@ impl ServiceController {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("handed off by user to another agent"),
                 progress_summary.map(str::trim).filter(|s| !s.is_empty()),
+                expected_change_seq,
             )
             .map_err(|e| e.message().to_owned())?;
+        self.cli_runner.stop_run(task_id);
         self.status.send_modify(|_| {});
         self.get_agent_task(task_id)
             .ok_or_else(|| "task not found".to_owned())

@@ -334,12 +334,14 @@ impl AgentTaskRuntime {
             submitted_at: now.clone(),
         };
         let actor = format!("worker:{}", worker.worker_id);
-        let short_code = Some(st.allocate_short_code());
+        let short_code = st.allocate_short_code();
         let mut task = TaskRecord {
             previous_attempt: None,
             short_code,
             failed_attempts: vec![],
             side_effects: vec![],
+            side_effects_dropped: 0,
+            irreversible_side_effects_dropped: 0,
             handoff_count: 0,
             max_handoffs: DEFAULT_MAX_HANDOFFS,
             host_restarted_stale: false,

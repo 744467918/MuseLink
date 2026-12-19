@@ -406,11 +406,17 @@ async fn requeue_agent_task(
     task_id: String,
     reason: Option<String>,
     progress_summary: Option<String>,
+    expected_change_seq: Option<u64>,
     state: tauri::State<'_, Services>,
 ) -> Result<core::agent_tasks::TaskDetailView, String> {
     let controller = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        controller.requeue_agent_task(&task_id, reason.as_deref(), progress_summary.as_deref())
+        controller.requeue_agent_task(
+            &task_id,
+            reason.as_deref(),
+            progress_summary.as_deref(),
+            expected_change_seq,
+        )
     })
     .await
     .map_err(|_| "failed to requeue task".to_owned())?

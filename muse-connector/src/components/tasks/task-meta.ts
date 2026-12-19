@@ -234,10 +234,13 @@ export function formatEventKind(t: Translate, kind: string): string {
       return t("已移动任务空间");
     case "archived":
       return t("已归档任务");
+    case "restored":
+      return t("已还原任务");
     case "space_restored":
       return t("已恢复任务空间");
     case "worker_released":
     case "claim_released":
+    case "claim_requeued":
     case "requeued":
       return t("已释放认领，重新入队");
     case "worker_update":
@@ -270,7 +273,7 @@ export function formatEventKind(t: Translate, kind: string): string {
 
 export function formatEventActor(t: Translate, actor: string): string {
   if (actor === "desktop:local" || actor.startsWith("user:")) return t("你");
-  if (actor.startsWith("remote:")) return t("远程审批台");
+  if (actor.startsWith("remote:") || actor.startsWith("remote_web:")) return t("远程审批台");
   if (actor.startsWith("muse:")) return actor.slice(5) || "Muse";
   if (actor.startsWith("worker:")) return actor.slice(7) || t("本机 Agent");
   if (actor.startsWith("system:")) return t("系统");
@@ -329,6 +332,7 @@ export function buildAgentPickupPrompt(
   spaceLabel: string,
 ): string {
   const isResume = Boolean(task.previous_attempt);
+  const worktreePreserved = Boolean(task.previous_attempt?.worktree_preserved);
   const hasNotes =
     Boolean(task.failed_attempts && task.failed_attempts.length > 0) ||
     Boolean(task.side_effects && task.side_effects.length > 0);
@@ -341,9 +345,13 @@ export function buildAgentPickupPrompt(
       `- Space: ${spaceLabel}`,
       cwdHint ? `- Working directory: ${cwdHint}` : null,
       isResume
-        ? hasNotes
-          ? "- Note: This task was handed off from a previous attempt with its isolated worktree preserved. After calling `muselink_claim_task`, inspect `previous_attempt`, `failed_attempts`, `side_effects`, and existing changes before continuing."
-          : "- Note: This task was handed off from a previous attempt with its isolated worktree preserved. Inspect `previous_attempt` and existing changes after calling `muselink_claim_task` before continuing."
+        ? worktreePreserved
+          ? hasNotes
+            ? "- Note: This task was handed off from a previous attempt with its isolated worktree preserved. After calling `muselink_claim_task`, inspect `previous_attempt`, `failed_attempts`, `side_effects`, and existing changes before continuing."
+            : "- Note: This task was handed off from a previous attempt with its isolated worktree preserved. Inspect `previous_attempt` and existing changes after calling `muselink_claim_task` before continuing."
+          : hasNotes
+            ? "- Note: This task was handed off from a previous attempt. After calling `muselink_claim_task`, inspect `previous_attempt`, `failed_attempts`, `side_effects`, and verify the actual working directory and existing changes before continuing."
+            : "- Note: This task was handed off from a previous attempt. After calling `muselink_claim_task`, inspect `previous_attempt` and verify the actual working directory and existing changes before continuing."
         : "- Call `muselink_claim_task` directly with this `task_id`, follow `require_plan_review` and `out_of_scope` boundaries, and report results via `muselink_submit_result`.",
     ]
       .filter(Boolean)
@@ -355,9 +363,13 @@ export function buildAgentPickupPrompt(
       `- スペース: ${spaceLabel}`,
       cwdHint ? `- 作業ディレクトリ: ${cwdHint}` : null,
       isResume
-        ? hasNotes
-          ? "- 補足: 前任セッションからの引き継ぎタスクで、独立コピー（Worktree）の途中作業が保持されています。`muselink_claim_task` 後に `previous_attempt`、`failed_attempts`、`side_effects` と既存変更を確認してから続行してください。"
-          : "- 補足: 前任セッションからの引き継ぎタスクで、独立コピー（Worktree）の途中作業が保持されています。`muselink_claim_task` 後に `previous_attempt` と既存変更を確認してから続行してください。"
+        ? worktreePreserved
+          ? hasNotes
+            ? "- 補足: 前任セッションからの引き継ぎタスクで、独立コピー（Worktree）の途中作業が保持されています。`muselink_claim_task` 後に `previous_attempt`、`failed_attempts`、`side_effects` と既存変更を確認してから続行してください。"
+            : "- 補足: 前任セッションからの引き継ぎタスクで、独立コピー（Worktree）の途中作業が保持されています。`muselink_claim_task` 後に `previous_attempt` と既存変更を確認してから続行してください。"
+          : hasNotes
+            ? "- 補足: 前任セッションからの引き継ぎタスクです。`muselink_claim_task` 後に `previous_attempt`、`failed_attempts`、`side_effects`、および実際の作業ディレクトリと既存変更を確認してから続行してください。"
+            : "- 補足: 前任セッションからの引き継ぎタスクです。`muselink_claim_task` 後に `previous_attempt` と実際の作業ディレクトリ・既存変更を確認してから続行してください。"
         : "- この `task_id` を指定して `muselink_claim_task` を呼び出し、`require_plan_review` と `out_of_scope` の境界を守って完了後に `muselink_submit_result` で報告してください。",
     ]
       .filter(Boolean)
@@ -369,9 +381,13 @@ export function buildAgentPickupPrompt(
       `- 스페이스: ${spaceLabel}`,
       cwdHint ? `- 작업 디렉터리: ${cwdHint}` : null,
       isResume
-        ? hasNotes
-          ? "- 참고: 이전 세션에서 인계된 작업이며 독립 복사본(Worktree)의 기존 변경 사항이 유지되어 있습니다. `muselink_claim_task` 호출 후 `previous_attempt`, `failed_attempts`, `side_effects`와 현재 변경분을 확인하고 이어서 완료해 주세요."
-          : "- 참고: 이전 세션에서 인계된 작업이며 독립 복사본(Worktree)의 기존 변경 사항이 유지되어 있습니다. `muselink_claim_task` 호출 후 `previous_attempt`와 현재 변경분을 확인하고 이어서 완료해 주세요."
+        ? worktreePreserved
+          ? hasNotes
+            ? "- 참고: 이전 세션에서 인계된 작업이며 독립 복사본(Worktree)의 기존 변경 사항이 유지되어 있습니다. `muselink_claim_task` 호출 후 `previous_attempt`, `failed_attempts`, `side_effects`와 현재 변경분을 확인하고 이어서 완료해 주세요."
+            : "- 참고: 이전 세션에서 인계된 작업이며 독립 복사본(Worktree)의 기존 변경 사항이 유지되어 있습니다. `muselink_claim_task` 호출 후 `previous_attempt`와 현재 변경분을 확인하고 이어서 완료해 주세요."
+          : hasNotes
+            ? "- 참고: 이전 세션에서 인계된 작업입니다. `muselink_claim_task` 호출 후 `previous_attempt`, `failed_attempts`, `side_effects`와 실제 작업 디렉터리의 기존 변경분을 확인하고 이어서 완료해 주세요."
+            : "- 참고: 이전 세션에서 인계된 작업입니다. `muselink_claim_task` 호출 후 `previous_attempt`와 실제 작업 디렉터리의 기존 변경분을 확인하고 이어서 완료해 주세요."
         : "- 이 `task_id`로 바로 `muselink_claim_task`를 호출하고 `require_plan_review`와 `out_of_scope` 경계를 지켜 완료 후 `muselink_submit_result`로 보고해 주세요.",
     ]
       .filter(Boolean)
@@ -382,9 +398,13 @@ export function buildAgentPickupPrompt(
     `- 所属空间：${spaceLabel}`,
     cwdHint ? `- 目标目录：${cwdHint}` : null,
     isResume
-      ? hasNotes
-        ? "- 说明：这是前任会话交接的任务，已保留原有独立副本与未完成改动；请先调用 `muselink_claim_task` 查看 `previous_attempt`、`failed_attempts`、`side_effects`、历史往来消息与现有变更再继续完成。"
-        : "- 说明：这是前任会话交接的任务，已保留原有独立副本与未完成改动；请先调用 `muselink_claim_task` 查看 `previous_attempt`、历史往来消息与现有变更再继续完成。"
+      ? worktreePreserved
+        ? hasNotes
+          ? "- 说明：这是前任会话交接的任务，已保留原有独立副本与未完成改动；请先调用 `muselink_claim_task` 查看 `previous_attempt`、`failed_attempts`、`side_effects`、历史往来消息与现有变更再继续完成。"
+          : "- 说明：这是前任会话交接的任务，已保留原有独立副本与未完成改动；请先调用 `muselink_claim_task` 查看 `previous_attempt`、历史往来消息与现有变更再继续完成。"
+        : hasNotes
+          ? "- 说明：这是前任会话交接的任务；请先调用 `muselink_claim_task` 查看 `previous_attempt`、`failed_attempts`、`side_effects`、历史往来消息，并核对实际工作目录与已有改动后再继续完成。"
+          : "- 说明：这是前任会话交接的任务；请先调用 `muselink_claim_task` 查看 `previous_attempt`、历史往来消息，并核对实际工作目录与已有改动后再继续完成。"
       : "- 请直接传入此 `task_id` 调用 `muselink_claim_task`，遵守 `require_plan_review` 与 `out_of_scope` 边界，完成后调用 `muselink_submit_result` 提交结果。",
   ]
     .filter(Boolean)

@@ -21,6 +21,9 @@ use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::sync::watch;
 
+use super::agent_tasks::model::{
+    MAX_CONTEXT_POINTERS, MAX_FAILED_ATTEMPTS, MAX_SIDE_EFFECTS, MAX_UNVERIFIED_ITEMS,
+};
 use super::agent_tasks::{
     AgentTaskRuntime, AgentTaskStatus, ChecklistItem, ContextPointer, FailedAttempt,
     PlanSubmitInput, ReleaseDetails, ResultSubmitInput, SideEffectRecord, TaskError,
@@ -525,17 +528,23 @@ fn dispatch_tool(tasks: &AgentTaskRuntime, name: &str, args: Value) -> Result<Va
                 progress_summary: Option<String>,
                 #[serde(default)]
                 next_step: Option<String>,
-                #[serde(default)]
+                #[serde(default, deserialize_with = "deserialize_null_vec")]
                 unverified: Vec<String>,
-                #[serde(default)]
+                #[serde(default, deserialize_with = "deserialize_null_vec")]
                 pointers: Vec<ContextPointer>,
-                #[serde(default)]
+                #[serde(default, deserialize_with = "deserialize_null_vec")]
                 failed_attempts: Vec<FailedAttempt>,
-                #[serde(default)]
+                #[serde(default, deserialize_with = "deserialize_null_vec")]
                 side_effects: Vec<SideEffectRecord>,
             }
-            let input: Release =
-                serde_json::from_value(args).map_err(|_| "invalid release request")?;
+            let input: Release = serde_json::from_value(args)
+                .map_err(|e| format!("invalid release request: {e}"))?;
+            validate_handoff_arrays(
+                &input.failed_attempts,
+                &input.side_effects,
+                &input.unverified,
+                &input.pointers,
+            )?;
             let view = tasks
                 .release_claim_with_details(
                     input.task_id.trim(),
@@ -677,6 +686,7 @@ fn dispatch_tool(tasks: &AgentTaskRuntime, name: &str, args: Value) -> Result<Va
                 Some(v) => serde_json::from_value(v.clone())
                     .map_err(|e| format!("invalid side_effects: {e}"))?,
             };
+            validate_handoff_arrays(&failed_attempts, &side_effects, &unverified, &[])?;
             let external_ref = args.get("external_ref").cloned();
             let self_reported_usage = args.get("self_reported_usage").cloned();
             let result = tasks
@@ -699,6 +709,68 @@ fn dispatch_tool(tasks: &AgentTaskRuntime, name: &str, args: Value) -> Result<Va
         }
         _ => Err(format!("unknown MCP tool: {name}")),
     }
+}
+
+fn deserialize_null_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Ok(<Option<Vec<T>> as serde::Deserialize>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn validate_handoff_arrays(
+    failed_attempts: &[FailedAttempt],
+    side_effects: &[SideEffectRecord],
+    unverified: &[String],
+    pointers: &[ContextPointer],
+) -> Result<(), String> {
+    if failed_attempts.len() > MAX_FAILED_ATTEMPTS {
+        return Err(format!(
+            "failed_attempts exceeds maxItems ({MAX_FAILED_ATTEMPTS}): got {}",
+            failed_attempts.len()
+        ));
+    }
+    if side_effects.len() > MAX_SIDE_EFFECTS {
+        return Err(format!(
+            "side_effects exceeds maxItems ({MAX_SIDE_EFFECTS}): got {}",
+            side_effects.len()
+        ));
+    }
+    if unverified.len() > MAX_UNVERIFIED_ITEMS {
+        return Err(format!(
+            "unverified exceeds maxItems ({MAX_UNVERIFIED_ITEMS}): got {}",
+            unverified.len()
+        ));
+    }
+    if pointers.len() > MAX_CONTEXT_POINTERS {
+        return Err(format!(
+            "pointers exceeds maxItems ({MAX_CONTEXT_POINTERS}): got {}",
+            pointers.len()
+        ));
+    }
+    for (idx, item) in failed_attempts.iter().enumerate() {
+        if item.approach.trim().is_empty() {
+            return Err(format!("failed_attempts[{idx}].approach must not be empty"));
+        }
+    }
+    for (idx, item) in side_effects.iter().enumerate() {
+        if item.action.trim().is_empty() {
+            return Err(format!("side_effects[{idx}].action must not be empty"));
+        }
+        if item.target.trim().chars().count() > 200 {
+            return Err(format!(
+                "side_effects[{idx}].target exceeds 200 characters (got {})",
+                item.target.trim().chars().count()
+            ));
+        }
+    }
+    for (idx, item) in pointers.iter().enumerate() {
+        if item.path.trim().is_empty() {
+            return Err(format!("pointers[{idx}].path must not be empty"));
+        }
+    }
+    Ok(())
 }
 
 fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -1655,6 +1727,143 @@ mod tests {
         let detail = rt.get_task_detail(&submitted.task_id).unwrap();
         assert_eq!(detail.failed_attempts.len(), 2);
         assert_eq!(detail.side_effects.len(), 2);
+
+        // #03 + #22: Oversized arrays (>12 side_effects) and >200-char targets must be rejected
+        // explicitly without mutating task state, and null arrays must be accepted consistently.
+        let req2 = AgentTaskSubmitRequest {
+            title: "MCP validation guard".into(),
+            goal: "Verify oversized arrays are rejected".into(),
+            root: "work".into(),
+            cwd: "demo".into(),
+            acceptance_criteria: vec!["strict validation".into()],
+            out_of_scope: vec!["no unrelated files".into()],
+            scope_paths: vec![],
+            context_refs: vec![],
+            instructions: None,
+            require_plan_review: false,
+            workspace_mode: Some(WorkspaceMode::Inplace),
+            space: None,
+            parent_task_id: None,
+            depends_on: vec![],
+            timeout_sec: Some(600),
+            max_revisions: Some(2),
+            idempotency_key: "mcp-val-guard-1".into(),
+        };
+        let (_, t2) = rt.submit_task(&principal, req2, "127.0.0.1").unwrap();
+        let _ = call(
+            10,
+            "muselink_claim_task",
+            json!({
+                "task_id": t2.task_id,
+                "worker_kind": "codex",
+                "worker_id": "mcp-val-w1"
+            }),
+        )
+        .await;
+        let too_many_effects: Vec<Value> = (1..=13)
+            .map(|i| json!({"action": format!("op-{i}"), "target": format!("t-{i}"), "reversible": i != 13}))
+            .collect();
+        let send_raw = |id: u64, name: &'static str, arguments: Value| {
+            let app = app.clone();
+            let secret = secret.clone();
+            async move {
+                let body = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": arguments }
+                });
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/mcp")
+                            .header(header::HOST, "127.0.0.1:18796")
+                            .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+                            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+                serde_json::from_slice::<Value>(&bytes).unwrap()
+            }
+        };
+        let err_rel = send_raw(
+            11,
+            "muselink_release_task",
+            json!({
+                "task_id": t2.task_id,
+                "worker_id": "mcp-val-w1",
+                "reason": "too many side effects",
+                "side_effects": too_many_effects.clone()
+            }),
+        )
+        .await;
+        assert!(err_rel["result"]["isError"].as_bool().unwrap_or(false));
+        assert!(
+            err_rel["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("side_effects exceeds maxItems (12)")
+        );
+        // State must remain Running (not advanced to Queued).
+        assert_eq!(
+            rt.get_task_detail(&t2.task_id).unwrap().status,
+            AgentTaskStatus::Running
+        );
+
+        let err_sub = send_raw(
+            12,
+            "muselink_submit_result",
+            json!({
+                "task_id": t2.task_id,
+                "worker_id": "mcp-val-w1",
+                "summary": "done",
+                "side_effects": too_many_effects
+            }),
+        )
+        .await;
+        assert!(err_sub["result"]["isError"].as_bool().unwrap_or(false));
+        assert_eq!(
+            rt.get_task_detail(&t2.task_id).unwrap().status,
+            AgentTaskStatus::Running
+        );
+
+        // Target > 200 chars must also be rejected explicitly instead of silently colliding.
+        let err_target = send_raw(
+            13,
+            "muselink_release_task",
+            json!({
+                "task_id": t2.task_id,
+                "worker_id": "mcp-val-w1",
+                "reason": "overlong target",
+                "side_effects": [{"action": "deploy", "target": format!("{}/A", "p".repeat(205))}]
+            }),
+        )
+        .await;
+        assert!(err_target["result"]["isError"].as_bool().unwrap_or(false));
+        assert_eq!(
+            rt.get_task_detail(&t2.task_id).unwrap().status,
+            AgentTaskStatus::Running
+        );
+
+        // Null optional arrays on muselink_release_task are accepted cleanly (consistent with submit).
+        let ok_null = call(
+            14,
+            "muselink_release_task",
+            json!({
+                "task_id": t2.task_id,
+                "worker_id": "mcp-val-w1",
+                "reason": "clean null arrays",
+                "failed_attempts": null,
+                "side_effects": null,
+                "unverified": null,
+                "pointers": null
+            }),
+        )
+        .await;
+        assert_eq!(ok_null["status"], "queued");
 
         let _ = std::fs::remove_dir_all(&base);
     }

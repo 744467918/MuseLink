@@ -134,6 +134,10 @@ pub struct McpClaimPayload {
     pub failed_attempts: Vec<FailedAttempt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub side_effects: Vec<SideEffectRecord>,
+    #[serde(default, skip_serializing_if = "super::model::is_zero_u32")]
+    pub side_effects_dropped: u32,
+    #[serde(default, skip_serializing_if = "super::model::is_zero_u32")]
+    pub irreversible_side_effects_dropped: u32,
     #[serde(default)]
     pub handoff_count: u32,
     #[serde(default = "super::model::default_max_handoffs")]
@@ -199,10 +203,11 @@ struct RuntimeState {
 }
 
 impl RuntimeState {
-    pub(super) fn allocate_short_code(&mut self) -> String {
-        self.short_code_seq = self.short_code_seq.saturating_add(1);
+    pub(super) fn allocate_short_code(&mut self) -> Option<String> {
+        let next = self.short_code_seq.checked_add(1)?;
+        self.short_code_seq = next;
         self.pending.short_code_seq = true;
-        format!("T-{}", self.short_code_seq)
+        Some(format!("T-{next}"))
     }
 }
 
@@ -1080,12 +1085,14 @@ impl AgentTaskRuntime {
         let approval_expires_at_ms =
             (!direct_inbox).then_some(now_ms + (DEFAULT_APPROVAL_TTL_SECS as i64) * 1000);
 
-        let short_code = Some(st.allocate_short_code());
+        let short_code = st.allocate_short_code();
         let mut record = TaskRecord {
             previous_attempt: None,
             short_code,
             failed_attempts: Vec::new(),
             side_effects: Vec::new(),
+            side_effects_dropped: 0,
+            irreversible_side_effects_dropped: 0,
             handoff_count: 0,
             max_handoffs: DEFAULT_MAX_HANDOFFS,
             host_restarted_stale: false,
@@ -1282,6 +1289,14 @@ impl AgentTaskRuntime {
         {
             return Err(TaskError::NotFound);
         }
+        if record.status == AgentTaskStatus::EscalatedToUser
+            && req.action == AgentTaskReplyAction::Requeue
+            && token_id.is_some()
+        {
+            return Err(TaskError::Conflict(
+                "task escalated to user; requires manual desktop confirmation to resume".to_owned(),
+            ));
+        }
         if record.status.is_terminal()
             && !(req.action == AgentTaskReplyAction::Requeue
                 && matches!(
@@ -1314,6 +1329,7 @@ impl AgentTaskRuntime {
                         .as_deref()
                         .unwrap_or("claim reclaimed by controller"),
                     ReleaseDetails::default(),
+                    None,
                 );
             }
             AgentTaskReplyAction::Comment => {
@@ -2006,6 +2022,8 @@ impl AgentTaskRuntime {
         let record_short_code = record.short_code.clone();
         let record_failed_attempts = record.failed_attempts.clone();
         let record_side_effects = record.side_effects.clone();
+        let record_side_effects_dropped = record.side_effects_dropped;
+        let record_irrev_dropped = record.irreversible_side_effects_dropped;
         let record_handoff_count = record.handoff_count;
         let record_max_handoffs = record.max_handoffs;
         let record_space_id = record.space_id.clone();
@@ -2073,6 +2091,13 @@ impl AgentTaskRuntime {
                 record_side_effects.len()
             ));
         }
+        if record_side_effects_dropped > 0 {
+            notice.push_str(&format!(
+                "\nWARNING: {} earlier side_effects were evicted due to the 12-item cap ({} marked irreversible); inspect task history/events before repeating external actions.",
+                record_side_effects_dropped,
+                record_irrev_dropped
+            ));
+        }
         if reused {
             notice.push_str("\nReusing the previous worker's managed worktree. Inspect existing changes before continuing.");
         }
@@ -2085,6 +2110,8 @@ impl AgentTaskRuntime {
             short_code: record_short_code,
             failed_attempts: record_failed_attempts,
             side_effects: record_side_effects,
+            side_effects_dropped: record_side_effects_dropped,
+            irreversible_side_effects_dropped: record_irrev_dropped,
             handoff_count: record_handoff_count,
             max_handoffs: record_max_handoffs,
             upstream_contexts,
@@ -2324,7 +2351,12 @@ impl AgentTaskRuntime {
         let side_effects = clean_side_effects(input.side_effects, &actor_label, &now);
         let unverified = clean_unverified(input.unverified);
         merge_failed_attempts(&mut record.failed_attempts, failed_attempts.clone());
-        merge_side_effects(&mut record.side_effects, side_effects.clone());
+        let (dropped_effects, dropped_irrev) =
+            merge_side_effects(&mut record.side_effects, side_effects.clone());
+        record.side_effects_dropped = record.side_effects_dropped.saturating_add(dropped_effects);
+        record.irreversible_side_effects_dropped = record
+            .irreversible_side_effects_dropped
+            .saturating_add(dropped_irrev);
         let result = TaskResult {
             task_id: record.task_id.clone(),
             status: AgentTaskStatus::AwaitingReview,
@@ -3247,7 +3279,9 @@ impl AgentTaskRuntime {
                 result = result.and(self.store.save_idempotency(&index));
             }
             if let Some(seq) = short_code_seq {
-                result = result.and(self.store.save_short_code_seq(seq));
+                // short-code-seq.json 是单调高水位缓存：任务 meta.json 与 idempotency 已落盘成功，
+                // 重启时会自动从所有任务的 short_code 恢复最大值；因此该缓存偶发写盘失败不应把已创建任务误报为失败。
+                let _ = self.store.save_short_code_seq(seq);
             }
             *writer = cursor;
             self.write_turn.notify_all();
@@ -3285,6 +3319,8 @@ impl AgentTaskRuntime {
             short_code: record.short_code.clone(),
             failed_attempts: record.failed_attempts.clone(),
             side_effects: record.side_effects.clone(),
+            side_effects_dropped: record.side_effects_dropped,
+            irreversible_side_effects_dropped: record.irreversible_side_effects_dropped,
             handoff_count: record.handoff_count,
             max_handoffs: record.max_handoffs,
             host_restarted_stale: record.host_restarted_stale,
@@ -3451,6 +3487,8 @@ fn status_view_of(
         short_code: record.short_code.clone(),
         failed_attempts: record.failed_attempts.clone(),
         side_effects: record.side_effects.clone(),
+        side_effects_dropped: record.side_effects_dropped,
+        irreversible_side_effects_dropped: record.irreversible_side_effects_dropped,
         handoff_count: record.handoff_count,
         max_handoffs: record.max_handoffs,
         host_restarted_stale: record.host_restarted_stale,
@@ -5879,6 +5917,257 @@ mod tests {
         assert!(legacy_prev.unverified.is_empty());
         assert!(legacy_prev.pointers.is_empty());
         assert!(!legacy_prev.auto_drafted);
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn audit_regressions_escalation_guard_snapshot_preservation_stale_requeue_and_side_effects() {
+        let (base, _home, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let mut req = sample_req("audit-regression-1", Some(WorkspaceMode::Inplace));
+        req.require_plan_review = false;
+        req.max_revisions = Some(1);
+        let (_, task) = rt.submit_task(&principal, req, "127.0.0.1").unwrap();
+        let orig_spec_hash = rt.get_task_detail(&task.task_id).unwrap().spec_hash;
+
+        // 4 hops ending in EscalatedToUser (4/4), with rich 4th handoff payload + case-sensitive targets.
+        for hop in 1..=4 {
+            let mut w = worker();
+            w.worker_id = format!("w-audit-{hop}");
+            w.worker_name = Some(format!("Agent-{hop}"));
+            rt.claim_task(&task.task_id, w, None).unwrap();
+            let details = if hop == 4 {
+                ReleaseDetails {
+                    progress_summary: Some("hop4 summary".into()),
+                    next_step: Some("NEXT_HOP4_MARKER".into()),
+                    unverified: vec!["verify-hop4".into()],
+                    pointers: vec![ContextPointer {
+                        path: "src/hop4.rs".into(),
+                        note: "entry".into(),
+                    }],
+                    side_effects: vec![
+                        SideEffectRecord {
+                            action: "write table".into(),
+                            target: "server/Order".into(),
+                            reversible: Some(false),
+                            recorded_by: None,
+                            recorded_at: None,
+                        },
+                        SideEffectRecord {
+                            action: "write table".into(),
+                            target: "server/order".into(),
+                            reversible: Some(true),
+                            recorded_by: None,
+                            recorded_at: None,
+                        },
+                    ],
+                    ..Default::default()
+                }
+            } else {
+                ReleaseDetails::default()
+            };
+            rt.release_claim_with_details(&task.task_id, &format!("w-audit-{hop}"), "hop", details)
+                .unwrap();
+        }
+        let escalated = rt.get_task_detail(&task.task_id).unwrap();
+        assert_eq!(escalated.status, AgentTaskStatus::EscalatedToUser);
+        assert_eq!(escalated.handoff_count, 4);
+        assert_eq!(escalated.max_handoffs, 4);
+        // #22: Case-sensitive targets stay distinct and irreversible flag stays on server/Order only.
+        assert_eq!(escalated.side_effects.len(), 2);
+        assert_eq!(
+            escalated
+                .side_effects
+                .iter()
+                .find(|s| s.target == "server/Order")
+                .and_then(|s| s.reversible),
+            Some(false)
+        );
+        assert_eq!(
+            escalated
+                .side_effects
+                .iter()
+                .find(|s| s.target == "server/order")
+                .and_then(|s| s.reversible),
+            Some(true)
+        );
+
+        // #01: Muse control-plane /requeue MUST NOT bypass EscalatedToUser manual confirmation.
+        let muse_bypass = rt.reply_task(
+            Some(&principal.token_id),
+            &format!("muse:{}", principal.display_label()),
+            &task.task_id,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::Requeue,
+                message: Some("muse auto retry".into()),
+                failed_criteria: vec![],
+            },
+        );
+        assert!(matches!(muse_bypass, Err(TaskError::Conflict(_))));
+        assert_eq!(
+            rt.get_task_detail(&task.task_id).unwrap().status,
+            AgentTaskStatus::EscalatedToUser
+        );
+
+        // #02 + #19: Desktop approval with empty note preserves 4th handoff snapshot AND does NOT bump spec.max_revisions.
+        let resumed = rt
+            .requeue_task_with_progress_checked(
+                &task.task_id,
+                "desktop:local",
+                "handed off by user to another agent",
+                None,
+                Some(escalated.last_change_seq),
+            )
+            .unwrap();
+        assert_eq!(resumed.status, AgentTaskStatus::Queued);
+        assert_eq!(resumed.handoff_count, 4);
+        assert_eq!(resumed.max_handoffs, 5);
+        assert_eq!(resumed.max_revisions, 1);
+        let detail_after_resume = rt.get_task_detail(&task.task_id).unwrap();
+        assert_eq!(detail_after_resume.spec.max_revisions, 1);
+        assert_eq!(detail_after_resume.spec_hash, orig_spec_hash);
+        let prev = detail_after_resume
+            .previous_attempt
+            .as_ref()
+            .expect("4th handoff snapshot must be preserved");
+        assert_eq!(
+            prev.worker.as_ref().map(|w| w.worker_id.as_str()),
+            Some("w-audit-4")
+        );
+        assert_eq!(prev.progress_summary.as_deref(), Some("hop4 summary"));
+        assert_eq!(prev.next_step.as_deref(), Some("NEXT_HOP4_MARKER"));
+        assert_eq!(prev.unverified, vec!["verify-hop4".to_owned()]);
+        assert_eq!(prev.pointers.len(), 1);
+        assert_eq!(prev.pointers[0].path, "src/hop4.rs");
+
+        // Worker 5 claims and receives the preserved 4th handoff snapshot intact.
+        let mut w5 = worker();
+        w5.worker_id = "w-audit-5".into();
+        let claim5 = rt.claim_task(&task.task_id, w5, None).unwrap();
+        assert_eq!(
+            claim5
+                .previous_attempt
+                .as_ref()
+                .and_then(|p| p.next_step.as_deref()),
+            Some("NEXT_HOP4_MARKER")
+        );
+
+        // #16 + #18: Stale expected_change_seq and >300-char reason are both rejected without mutating claim.
+        let stale_seq = detail_after_resume.last_change_seq;
+        let stale_err = rt.requeue_task_with_progress_checked(
+            &task.task_id,
+            "desktop:local",
+            "handed off by user",
+            None,
+            Some(stale_seq),
+        );
+        assert!(matches!(stale_err, Err(TaskError::Conflict(_))));
+        let long_reason = "x".repeat(301);
+        let current_seq = rt.get_task_detail(&task.task_id).unwrap().last_change_seq;
+        let long_reason_err = rt.requeue_task_with_progress_checked(
+            &task.task_id,
+            "desktop:local",
+            &long_reason,
+            None,
+            Some(current_seq),
+        );
+        assert!(matches!(long_reason_err, Err(TaskError::Invalid(_))));
+        assert_eq!(
+            rt.get_task_detail(&task.task_id)
+                .unwrap()
+                .worker
+                .as_ref()
+                .map(|w| w.worker_id.as_str()),
+            Some("w-audit-5")
+        );
+
+        // #04: Submitting result with unverified then requeuing carries unverified to next worker.
+        rt.submit_result(
+            &task.task_id,
+            "w-audit-5",
+            ResultSubmitInput {
+                summary: "ready for review".into(),
+                unverified: vec!["RESULT_UNVERIFIED_CHECK".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let review_seq = rt.get_task_detail(&task.task_id).unwrap().last_change_seq;
+        rt.requeue_task_with_progress_checked(
+            &task.task_id,
+            "desktop:local",
+            "handed off by user",
+            None,
+            Some(review_seq),
+        )
+        .unwrap();
+        let mut w6 = worker();
+        w6.worker_id = "w-audit-6".into();
+        let claim6 = rt.claim_task(&task.task_id, w6, None).unwrap();
+        assert_eq!(
+            claim6.previous_attempt.as_ref().unwrap().unverified,
+            vec!["RESULT_UNVERIFIED_CHECK".to_owned()]
+        );
+
+        // #05: Overflowing 12 irreversible side effects increments dropped counters and surfaces warning on claim.
+        let batch_a: Vec<SideEffectRecord> = (1..=12)
+            .map(|i| SideEffectRecord {
+                action: format!("irrev-op-{i}"),
+                target: format!("db-{i}"),
+                reversible: Some(false),
+                recorded_by: None,
+                recorded_at: None,
+            })
+            .collect();
+        rt.release_claim_with_details(
+            &task.task_id,
+            "w-audit-6",
+            "batch a",
+            ReleaseDetails {
+                side_effects: batch_a,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Manually resume since 6/6 hit escalation, then add 13th irreversible item.
+        let esc_seq = rt.get_task_detail(&task.task_id).unwrap().last_change_seq;
+        rt.requeue_task_with_progress_checked(
+            &task.task_id,
+            "desktop:local",
+            "allow overflow hop",
+            None,
+            Some(esc_seq),
+        )
+        .unwrap();
+        let mut w7 = worker();
+        w7.worker_id = "w-audit-7".into();
+        let claim7 = rt.claim_task(&task.task_id, w7, None).unwrap();
+        assert!(claim7.side_effects_dropped >= 2);
+        assert!(claim7.irreversible_side_effects_dropped >= 1);
+        assert!(
+            claim7
+                .boundary_notice
+                .contains("evicted due to the 12-item cap")
+        );
+
+        // #11: Explicit max_handoffs: 0 deserializes to DEFAULT_MAX_HANDOFFS (4).
+        let raw_task_json =
+            serde_json::to_value(rt.current_state().tasks.get(&task.task_id).unwrap()).unwrap();
+        let mut zero_json = raw_task_json.clone();
+        zero_json["max_handoffs"] = serde_json::json!(0);
+        let parsed: TaskRecord = serde_json::from_value(zero_json).unwrap();
+        assert_eq!(
+            parsed.max_handoffs,
+            super::super::model::DEFAULT_MAX_HANDOFFS
+        );
+
+        // #10: Short code exhaustion at u64::MAX returns None instead of duplicating T-u64::MAX.
+        {
+            let mut st = rt.current_state();
+            st.short_code_seq = u64::MAX;
+            assert_eq!(st.allocate_short_code(), None);
+            assert_eq!(st.allocate_short_code(), None);
+        }
 
         let _ = std::fs::remove_dir_all(base);
     }
