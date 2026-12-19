@@ -421,6 +421,7 @@ impl TaskStore {
         atomic_write_json(&dir.join("result.json"), result)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn append_event(&self, task_id: &str, event: &TaskEvent) -> Result<(), String> {
         let dir = self.task_dir(task_id);
         fs::create_dir_all(&dir).map_err(|e| format!("failed to create task dir: {e}"))?;
@@ -434,6 +435,61 @@ impl TaskStore {
         writeln!(file, "{line}").map_err(|e| format!("failed to append events.jsonl: {e}"))
     }
 
+    pub(crate) fn append_events_rollbackable(
+        &self,
+        task_id: &str,
+        events: &[TaskEvent],
+    ) -> Result<Option<EventsUndo>, String> {
+        if events.is_empty() {
+            return Ok(None);
+        }
+        let dir = self.task_dir(task_id);
+        fs::create_dir_all(&dir).map_err(|e| format!("failed to create task dir: {e}"))?;
+        let mut buf = String::new();
+        for event in events {
+            let line = serde_json::to_string(event)
+                .map_err(|e| format!("failed to serialize task event: {e}"))?;
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+        let path = dir.join("events.jsonl");
+        let existed = path.exists();
+        let orig_len = if existed {
+            fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+        } else {
+            0
+        };
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| format!("failed to open events.jsonl: {e}"))?;
+        if let Err(e) = file.write_all(buf.as_bytes()).and_then(|()| file.flush()) {
+            drop(file);
+            EventsUndo {
+                path,
+                existed,
+                orig_len,
+            }
+            .rollback();
+            return Err(format!("failed to append events.jsonl: {e}"));
+        }
+        Ok(Some(EventsUndo {
+            path,
+            existed,
+            orig_len,
+        }))
+    }
+
+    pub(crate) fn remove_uncommitted_task_dir(&self, task_id: &str) {
+        let dir = self.task_dir(task_id);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    pub(crate) fn remove_task_aux_file(&self, task_id: &str, file_name: &str) {
+        let _ = fs::remove_file(self.task_dir(task_id).join(file_name));
+    }
+
     pub(crate) fn read_events(&self, task_id: &str) -> Vec<TaskEvent> {
         let path = self.task_dir(task_id).join("events.jsonl");
         let Ok(raw) = fs::read_to_string(&path) else {
@@ -442,6 +498,25 @@ impl TaskStore {
         raw.lines()
             .filter_map(|line| serde_json::from_str::<TaskEvent>(line).ok())
             .collect()
+    }
+}
+
+pub(crate) struct EventsUndo {
+    path: PathBuf,
+    existed: bool,
+    orig_len: u64,
+}
+
+impl EventsUndo {
+    pub(crate) fn rollback(self) {
+        if self.existed {
+            if let Ok(file) = OpenOptions::new().write(true).open(&self.path) {
+                let _ = file.set_len(self.orig_len);
+                let _ = file.sync_all();
+            }
+        } else {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 

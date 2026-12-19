@@ -13,7 +13,7 @@
 
 ### 优化与修复
 - **加固协作任务落盘回滚、原地接力 Diff 基线与归档空间/活跃配额一致性**：修复任务元数据写入失败时内存状态与事件序号可能不同步的问题，确保原地模式下跨 Agent 接力修改同一文件不再从最终审阅 Diff 清单漏项，并统一已归档空间与活跃任务容量上限在派单、恢复、放行及自动派发中的判定口径。
-  - 在 `core/agent_tasks/runtime.rs` 中以已提交镜像（`committed_*`）实现 `flush` 锁内短路写盘与失败回滚（仅当 `meta.json` 原子替换成功后才追加 `events.jsonl` 并通知订阅者，启动恢复时同步校对 `events.jsonl` 最大序号防止重号）；在 `claim_task` 与 `git_ops.rs::baseline_matches_workspace` 中为原地及同目录外部工作区接力保留任务初始 Git 基线，同时在 `collect_git_evidence` 中补齐 `rev-parse HEAD` 与 `git log` 失败时的完整性标记。
+  - 在 `core/agent_tasks/runtime.rs` 与 `store.rs` 中以已提交镜像（`committed_*`）和逆序补偿日志实现 `flush` 全有或全无事务落盘（跨任务 `meta.json`、`events.jsonl`、`spaces.json` 与 `idempotency-index.json` 任一写入失败均完整回滚磁盘与内存态，watch 通知与回调移至释放状态锁后执行，启动恢复同步校对 `events.jsonl` 最大序号防重号）；在 `claim_task` 与 `git_ops.rs::resolve_handoff_baseline` 中为原地及同目录外部工作区接力保留任务初始 Git 基线（历史改写时仍保留初始脏文件过滤集），并在 `collect_git_evidence` 中补齐 `rev-parse HEAD` 与 `git log` 失败时的完整性标记。
   - 统一 `RuntimeState::is_effectively_archived` 与 `ensure_active_capacity_for`：显式向已归档空间派单直接拒绝、自动派发候选与托盘计数同步复用可见性过滤，归档待领任务或整空间即释放活跃名额，从升级态放行或恢复已归档任务/空间时同样受 `max_active_tasks` / `max_inbox_handoffs` 约束。
 
 ## [v0.7.1] - 2026-12-18

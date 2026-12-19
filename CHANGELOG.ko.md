@@ -13,7 +13,7 @@
 
 ### 개선 및 수정
 - **작업 저장 롤백, 제자리(In-place) 인계 Diff 기준선 및 보관 스페이스·활성 상한 일관성 강화**: 작업 메타데이터 쓰기가 실패할 때 메모리 상태와 이벤트 순번이 어긋나던 문제를 수정하고, 제자리 모드에서 여러 Agent가 같은 파일을 이어 수정해도 최종 검토 Diff 목록에서 누락되지 않도록 개선했습니다. 또한 보관된 스페이스 가시성과 활성 작업 상한 판정을 등록·보관·복원·재개·자동 실행 전반에 걸쳐 통일했습니다.
-  - `core/agent_tasks/runtime.rs`의 `flush`에 커밋 스냅샷(`committed_*`) 기반 실패 롤백을 도입해 `meta.json` 원자적 교체가 성공한 경우에만 `events.jsonl`을 기록하고 구독자에게 알리도록 수정(시작 복구 시에도 `events.jsonl` 최대 순번과 동기화해 중복 방지)했습니다. `claim_task`와 `git_ops.rs::baseline_matches_workspace`에서 제자리·동일 디렉터리 외부 워크트리 인계 시 초기 Git 기준선을 유지하고, `collect_git_evidence`에서 `rev-parse HEAD` 및 `git log` 실패도 불완전 수집으로 표시하도록 보강했습니다.
+  - `core/agent_tasks/{runtime,store}.rs`의 `flush`에 커밋 스냅샷(`committed_*`)과 역순 보상 로그 기반 전체 롤백을 구현해 다중 작업 `meta.json`·`events.jsonl`·`spaces.json`·`idempotency-index.json` 중 어느 하나라도 실패하면 디스크와 메모리를 모두 복원(watch 알림과 콜백은 상태 락 해제 후 실행하고 시작 복구 시 `events.jsonl` 최대 순번과 동기화)했습니다. `claim_task`와 `git_ops.rs::resolve_handoff_baseline`에서 제자리·동일 디렉터리 외부 워크트리 인계 시 초기 Git 기준선을 유지(히스토리 재작성 후에도 초기 기존 변경 필터 보존)하고, `collect_git_evidence`에서 `rev-parse HEAD` 및 `git log` 실패도 불완전 수집으로 표시하도록 보강했습니다.
   - `RuntimeState::is_effectively_archived`와 `ensure_active_capacity_for`를 공통화해 보관된 스페이스를 명시한 작업 등록을 차단하고 자동 실행 후보·트레이 집계에서 제외했으며, 대기 작업이나 스페이스를 보관하면 활성 정원이 즉시 반환되고 에스컬레이션 재개·보관 복원 시에도 `max_active_tasks` / `max_inbox_handoffs` 상한을 일관 적용합니다.
 
 ## [v0.7.1] - 2026-12-18

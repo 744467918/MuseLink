@@ -39,7 +39,7 @@ use super::model::{
     TaskSpaceSummary, VerificationRun, WorkerIdentity, WorkspaceMode, sanitize_multiline,
     sanitize_single_line, truncate_utf8_bytes,
 };
-use super::store::{IdempotencyEntry, TaskStore};
+use super::store::{EventsUndo, IdempotencyEntry, TaskStore};
 use super::trash;
 
 pub const MAX_TASK_WAIT_MS: u64 = 25_000;
@@ -2091,22 +2091,23 @@ impl AgentTaskRuntime {
                 } else {
                     source_cwd.clone()
                 };
-                // 同一目录接力时保留任务初始基线，防止前任 Agent 未提交的改动被当成“任务前已有脏文件”过滤。
-                let base = original_baseline
-                    .filter(|b| {
-                        prev_effective_cwd == eff && git_ops::baseline_matches_workspace(&eff, b)
-                    })
-                    .unwrap_or_else(|| git_ops::capture_baseline(&eff));
+                // 同一目录接力时保留任务初始基线；若同仓库发生历史改写，则刷新基线提交但仍保留初始 preexisting_dirty_files。
+                let base = git_ops::resolve_handoff_baseline(
+                    &eff,
+                    original_baseline
+                        .as_ref()
+                        .filter(|_| prev_effective_cwd == eff),
+                );
                 (WorkspaceMode::ExternalWorktree, eff, None, base)
             }
             WorkspaceMode::Inplace => {
-                // 原地模式接力保留任务初次认领时的基线，既不丢失前任 Agent 改动，也继续排除任务开始前用户的原有脏文件。
-                let base = original_baseline
-                    .filter(|b| {
-                        prev_effective_cwd == source_cwd
-                            && git_ops::baseline_matches_workspace(&source_cwd, b)
-                    })
-                    .unwrap_or_else(|| git_ops::capture_baseline(&source_cwd));
+                // 原地模式接力保留任务初始基线；即使仓库历史被改写，也不把前任 Agent 未提交改动误归为已有脏文件。
+                let base = git_ops::resolve_handoff_baseline(
+                    &source_cwd,
+                    original_baseline
+                        .as_ref()
+                        .filter(|_| prev_effective_cwd == source_cwd),
+                );
                 (WorkspaceMode::Inplace, source_cwd.clone(), None, base)
             }
         };
@@ -3202,10 +3203,11 @@ impl AgentTaskRuntime {
         spec: &super::model::TaskSpec,
     ) -> Result<String, TaskError> {
         if let Some(ref requested) = spec.space {
+            let requested_lower = requested.to_lowercase();
             if let Some(found) = st
                 .spaces
                 .iter()
-                .find(|s| s.space_id == *requested || s.name.eq_ignore_ascii_case(requested))
+                .find(|s| s.space_id == *requested || s.name.to_lowercase() == requested_lower)
             {
                 if found.archived {
                     return Err(TaskError::Conflict("space is archived".to_owned()));
@@ -3419,20 +3421,141 @@ impl AgentTaskRuntime {
         self.flush(st)
     }
 
-    // 在持有状态锁期间完成本地 JSON 落盘：
-    // - 仅当 meta.json 替换成功后才追加 events.jsonl 并推进已提交镜像；
-    // - 任一任务落盘失败时立即从 committed_* 回滚内存状态，防止读到未提交状态或写入孤立事件序号；
-    // - 通知订阅者与 on_change 回调仅在持久化成功后触发（on_change 在释放锁后调用）。
+    // 在持有状态锁期间执行全有或全无（all-or-nothing）本地 JSON 事务落盘：
+    // - 每个任务先以可回滚方式追加 events.jsonl，再原子替换 meta.json，确保任一文件被锁时不产生状态/事件错位；
+    // - 多任务联动、spaces.json 或 idempotency-index.json 任一步失败时，按 LIFO 逆序回滚磁盘与全部内存态；
+    // - watch 通道推送、Condvar 唤醒与 on_change 回调均在释放状态锁后执行，避免读取方持借用阻塞状态锁或重入死锁。
     fn flush(&self, mut st: MutexGuard<'_, RuntimeState>) -> Result<(), TaskError> {
+        enum DiskUndo {
+            Events(EventsUndo),
+            TaskMeta {
+                task_id: String,
+                prev: Option<TaskRecord>,
+            },
+            Baseline {
+                task_id: String,
+                prev: Option<GitBaseline>,
+            },
+            Plan {
+                task_id: String,
+                prev: Option<TaskPlan>,
+            },
+            Result {
+                task_id: String,
+                prev: Option<TaskResult>,
+            },
+            Spaces,
+            Idempotency,
+        }
+
         let writes = std::mem::take(&mut st.pending);
         let memory_only_commit = writes.tasks.is_empty() && !writes.spaces && !writes.index;
-        let mut first_err: Option<String> = None;
-        let mut any_committed = false;
-        let mut all_tasks_ok = true;
+        if memory_only_commit {
+            let cursor = st.change_seq;
+            let cursor_res = self.store.save_cursor(cursor);
+            drop(st);
+            self.notify_after_commit(cursor);
+            return cursor_res.map_err(TaskError::Internal);
+        }
 
-        for (task, events, baseline) in writes.tasks {
-            let id = task.task_id.clone();
-            if !all_tasks_ok {
+        let mut undo_log: Vec<DiskUndo> = Vec::new();
+        let mut committed_batch: Vec<(String, TaskRecord, Option<GitBaseline>)> = Vec::new();
+        let tx_res: Result<(), String> = (|| {
+            for (task, events, baseline) in &writes.tasks {
+                let id = &task.task_id;
+                let prev_task = st.committed_tasks.get(id).cloned();
+                if let Some(base) = baseline {
+                    let prev_base = st.committed_baselines.get(id).cloned();
+                    self.store.save_baseline(id, base)?;
+                    undo_log.push(DiskUndo::Baseline {
+                        task_id: id.clone(),
+                        prev: prev_base,
+                    });
+                }
+                if let Some(plan) = &task.plan
+                    && events.iter().any(|e| e.kind.starts_with("plan_"))
+                {
+                    let prev_plan = prev_task.as_ref().and_then(|t| t.plan.clone());
+                    self.store.save_plan(id, plan)?;
+                    undo_log.push(DiskUndo::Plan {
+                        task_id: id.clone(),
+                        prev: prev_plan,
+                    });
+                }
+                if let Some(res) = &task.latest_result
+                    && events.iter().any(|e| e.status.is_some())
+                {
+                    let prev_res = prev_task.as_ref().and_then(|t| t.latest_result.clone());
+                    self.store.save_result(id, res)?;
+                    undo_log.push(DiskUndo::Result {
+                        task_id: id.clone(),
+                        prev: prev_res,
+                    });
+                }
+                if let Some(ev_undo) = self.store.append_events_rollbackable(id, events)? {
+                    undo_log.push(DiskUndo::Events(ev_undo));
+                }
+                self.store.save_task_meta(task)?;
+                undo_log.push(DiskUndo::TaskMeta {
+                    task_id: id.clone(),
+                    prev: prev_task,
+                });
+                committed_batch.push((id.clone(), task.clone(), baseline.clone()));
+            }
+            if writes.spaces {
+                self.store.save_spaces(&st.spaces)?;
+                undo_log.push(DiskUndo::Spaces);
+            }
+            if writes.index {
+                self.store.save_idempotency(&st.idempotency)?;
+                undo_log.push(DiskUndo::Idempotency);
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = tx_res {
+            while let Some(step) = undo_log.pop() {
+                match step {
+                    DiskUndo::Idempotency => {
+                        let _ = self.store.save_idempotency(&st.committed_idempotency);
+                    }
+                    DiskUndo::Spaces => {
+                        let _ = self.store.save_spaces(&st.committed_spaces);
+                    }
+                    DiskUndo::TaskMeta { task_id, prev } => {
+                        if let Some(old) = prev {
+                            let _ = self.store.save_task_meta(&old);
+                        } else {
+                            self.store.remove_uncommitted_task_dir(&task_id);
+                        }
+                    }
+                    DiskUndo::Events(ev_undo) => ev_undo.rollback(),
+                    DiskUndo::Result { task_id, prev } => {
+                        if let Some(old) = prev {
+                            let _ = self.store.save_result(&task_id, &old);
+                        } else {
+                            self.store.remove_task_aux_file(&task_id, "result.json");
+                        }
+                    }
+                    DiskUndo::Plan { task_id, prev } => {
+                        if let Some(old) = prev {
+                            let _ = self.store.save_plan(&task_id, &old);
+                        } else {
+                            self.store.remove_task_aux_file(&task_id, "plan.json");
+                        }
+                    }
+                    DiskUndo::Baseline { task_id, prev } => {
+                        if let Some(old) = prev {
+                            let _ = self.store.save_baseline(&task_id, &old);
+                        } else {
+                            self.store
+                                .remove_task_aux_file(&task_id, "git-baseline.json");
+                        }
+                    }
+                }
+            }
+            for (task, _, _) in writes.tasks {
+                let id = task.task_id;
                 if let Some(prev) = st.committed_tasks.get(&id).cloned() {
                     st.tasks.insert(id.clone(), prev);
                 } else {
@@ -3443,128 +3566,60 @@ impl AgentTaskRuntime {
                 } else {
                     st.baselines.remove(&id);
                 }
-                continue;
             }
-            let mut task_res: Result<(), String> = Ok(());
-            if let Some(ref base) = baseline {
-                task_res = task_res.and_then(|()| self.store.save_baseline(&id, base));
-            }
-            if let Some(ref plan) = task.plan
-                && events.iter().any(|e| e.kind.starts_with("plan_"))
-            {
-                task_res = task_res.and_then(|()| self.store.save_plan(&id, plan));
-            }
-            if let Some(ref res) = task.latest_result
-                && events.iter().any(|e| e.status.is_some())
-            {
-                task_res = task_res.and_then(|()| self.store.save_result(&id, res));
-            }
-            task_res = task_res.and_then(|()| self.store.save_task_meta(&task));
-
-            match task_res {
-                Ok(()) => {
-                    st.committed_tasks.insert(id.clone(), task);
-                    if let Some(base) = baseline {
-                        st.committed_baselines.insert(id.clone(), base);
-                    }
-                    any_committed = true;
-                    for event in events {
-                        if let Err(err) = self.store.append_event(&id, &event)
-                            && first_err.is_none()
-                        {
-                            first_err = Some(err);
-                        }
-                    }
-                }
-                Err(err) => {
-                    all_tasks_ok = false;
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                    if let Some(prev) = st.committed_tasks.get(&id).cloned() {
-                        st.tasks.insert(id.clone(), prev);
-                    } else {
-                        st.tasks.remove(&id);
-                    }
-                    if let Some(prev_base) = st.committed_baselines.get(&id).cloned() {
-                        st.baselines.insert(id, prev_base);
-                    } else {
-                        st.baselines.remove(&id);
-                    }
-                }
-            }
-        }
-
-        if writes.spaces {
-            if all_tasks_ok {
-                match self.store.save_spaces(&st.spaces) {
-                    Ok(()) => {
-                        st.committed_spaces = st.spaces.clone();
-                        any_committed = true;
-                    }
-                    Err(err) => {
-                        st.spaces = st.committed_spaces.clone();
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
-                    }
-                }
-            } else {
+            if writes.spaces {
                 st.spaces = st.committed_spaces.clone();
             }
-        }
-
-        if writes.index {
-            if all_tasks_ok {
-                match self.store.save_idempotency(&st.idempotency) {
-                    Ok(()) => {
-                        st.committed_idempotency = st.idempotency.clone();
-                        any_committed = true;
-                    }
-                    Err(err) => {
-                        st.idempotency = st.committed_idempotency.clone();
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
-                    }
-                }
-            } else {
+            if writes.index {
                 st.idempotency = st.committed_idempotency.clone();
             }
-        }
-
-        if writes.short_code_seq {
-            if all_tasks_ok {
-                st.committed_short_code_seq = st.short_code_seq;
-                // short-code-seq.json 是单调高水位缓存：任务 meta.json 与 idempotency 已落盘成功，
-                // 重启时会自动从所有任务的 short_code 恢复最大值；因此该缓存偶发写盘失败不应把已创建任务误报为失败。
-                let _ = self.store.save_short_code_seq(st.short_code_seq);
-            } else {
+            if writes.short_code_seq {
                 st.short_code_seq = st.committed_short_code_seq;
             }
-        }
-
-        let should_notify = any_committed || memory_only_commit;
-        if should_notify {
-            let cursor = st.change_seq;
-            if let Err(err) = self.store.save_cursor(cursor)
-                && first_err.is_none()
-            {
-                first_err = Some(err);
-            }
-            self.events_tx.send_replace(cursor);
-            self.changed.notify_all();
-        } else {
             st.change_seq = writes.previous_cursor;
+            drop(st);
+            return Err(TaskError::Internal(err));
         }
-        drop(st);
 
-        if should_notify && let Some(cb) = self.on_change.get() {
-            cb();
+        for (id, task, baseline) in committed_batch {
+            st.committed_tasks.insert(id.clone(), task);
+            if let Some(base) = baseline {
+                st.committed_baselines.insert(id, base);
+            }
         }
-        match first_err {
-            None => Ok(()),
-            Some(err) => Err(TaskError::Internal(err)),
+        if writes.spaces {
+            st.committed_spaces = st.spaces.clone();
+        }
+        if writes.index {
+            st.committed_idempotency = st.idempotency.clone();
+        }
+        if writes.short_code_seq {
+            st.committed_short_code_seq = st.short_code_seq;
+            // short-code-seq.json 是单调高水位缓存：任务 meta.json 与 idempotency 已落盘成功，
+            // 重启时会自动从所有任务的 short_code 恢复最大值；因此该缓存偶发写盘失败不应把已创建任务误报为失败。
+            let _ = self.store.save_short_code_seq(st.short_code_seq);
+        }
+
+        let cursor = st.change_seq;
+        // cursor.json 为单调游标缓存（重启时由所有任务 last_change_seq 最大值兜底恢复）。
+        let _ = self.store.save_cursor(cursor);
+        drop(st);
+        self.notify_after_commit(cursor);
+        Ok(())
+    }
+
+    fn notify_after_commit(&self, cursor: u64) {
+        self.events_tx.send_if_modified(|cur| {
+            if cursor > *cur {
+                *cur = cursor;
+                true
+            } else {
+                false
+            }
+        });
+        self.changed.notify_all();
+        if let Some(cb) = self.on_change.get() {
+            cb();
         }
     }
 
@@ -7213,6 +7268,320 @@ mod tests {
             git_ops::collect_git_evidence(&repo_dir, WorkspaceMode::Inplace, &valid_base, &[], &[]);
         assert!(bad_head_ev.head_commit.is_none());
         assert!(!bad_head_ev.collection_complete);
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn stability_20_multi_file_transactions_and_bonus_boundaries() {
+        let (base, project_dir, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let home = base.join("home");
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Production,
+            onboarding_qa: false,
+            home: home.clone(),
+        };
+
+        // --- Bonus 3: Unicode case-insensitive archived space check (Résumé vs RÉSUMÉ) ---
+        let sp_uni = rt.create_space("Résumé", None).unwrap();
+        rt.set_space_archived(&sp_uni.space_id, true).unwrap();
+        let mut req_uni = sample_req("s-uni-case", Some(WorkspaceMode::Inplace));
+        req_uni.space = Some("RÉSUMÉ".into());
+        assert!(matches!(
+            rt.submit_task(&p, req_uni, "127.0.0.1"),
+            Err(TaskError::Conflict(msg)) if msg == "space is archived"
+        ));
+
+        // --- Bonus 2 (#21 history rewrite): amending HEAD invalidates old base_commit, yet
+        //     preexisting_dirty_files stays preserved so Agent A's uncommitted edits are not lost ---
+        std::fs::write(project_dir.join("user_wip.txt"), "pre-task user edit\n").unwrap();
+        let mut req_rw = sample_req("s21-rewrite", Some(WorkspaceMode::Inplace));
+        req_rw.require_plan_review = false;
+        let (_, t_rw) = rt.submit_task(&p, req_rw, "127.0.0.1").unwrap();
+        let mut wa = worker();
+        wa.worker_id = "rw-a".into();
+        rt.claim_task(&t_rw.task_id, wa, None).unwrap();
+        std::fs::write(project_dir.join("src/app.rs"), "fn main() { /* rw-a */ }\n").unwrap();
+        rt.release_claim_with_details(&t_rw.task_id, "rw-a", "handoff", ReleaseDetails::default())
+            .unwrap();
+        // Rewrite HEAD hash (amend initial commit without touching working tree).
+        run_git(
+            &project_dir,
+            &["commit", "--amend", "--allow-empty", "-m", "amended init"],
+        );
+        let mut wb = worker();
+        wb.worker_id = "rw-b".into();
+        rt.claim_task(&t_rw.task_id, wb, None).unwrap();
+        let rw_res = rt
+            .submit_result(
+                &t_rw.task_id,
+                "rw-b",
+                ResultSubmitInput {
+                    summary: "done after amend".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            rw_res
+                .git_evidence
+                .task_changed_files
+                .iter()
+                .any(|f| f == "src/app.rs"),
+            "src/app.rs must remain tracked after HEAD rewrite"
+        );
+        assert!(
+            !rw_res
+                .git_evidence
+                .task_changed_files
+                .iter()
+                .any(|f| f == "user_wip.txt"),
+            "user_wip.txt must remain excluded after HEAD rewrite"
+        );
+        rt.cancel_task(None, "desktop:local", &t_rw.task_id, Some("done"))
+            .unwrap();
+
+        // --- Bonus 1: Holding watch::Receiver::borrow() must NOT block state mutex ---
+        {
+            let rx = rt.subscribe();
+            let held_ref = rx.borrow();
+            let rt_bg = Arc::clone(&rt);
+            let writer_thread = std::thread::spawn(move || {
+                rt_bg.create_space("WatchNonBlocking", None).unwrap();
+            });
+            // Wait briefly for writer_thread to finish disk commit and block on watch::Sender,
+            // then verify reading snapshot() does NOT deadlock against self.state.
+            std::thread::sleep(Duration::from_millis(80));
+            let _snap = rt.snapshot();
+            drop(held_ref);
+            writer_thread.join().unwrap();
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            // --- Codex #1: Locking idempotency-index.json rolls back the brand-new task completely ---
+            let idem_path = home.join("agent-tasks").join("idempotency-index.json");
+            let count_before_idem = rt.list_queued_auto_dispatch_candidates().len();
+            let idem_lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&idem_path)
+                .unwrap();
+            let req_idem = sample_req("tx-idem-lock", Some(WorkspaceMode::Inplace));
+            assert!(matches!(
+                rt.submit_task(&p, req_idem.clone(), "127.0.0.1"),
+                Err(TaskError::Internal(_))
+            ));
+            assert_eq!(
+                rt.list_queued_auto_dispatch_candidates().len(),
+                count_before_idem,
+                "rolled-back task must not appear in auto-dispatch candidates"
+            );
+            drop(idem_lock);
+
+            // Retrying with the exact same idempotency key creates exactly ONE task (and stays 1 after reload).
+            let (_, created) = rt.submit_task(&p, req_idem.clone(), "127.0.0.1").unwrap();
+            let (_, deduped) = rt.submit_task(&p, req_idem, "127.0.0.1").unwrap();
+            assert_eq!(created.task_id, deduped.task_id);
+            let (acc1, _) = AccessRuntime::open(&profile);
+            let rt1 = AgentTaskRuntime::new(
+                &home,
+                true,
+                WorkspaceMode::Inplace,
+                AgentTaskInboxMode::NotifyDirect,
+                acc1,
+            );
+            let matching_idem: Vec<_> = rt1
+                .list_space_tasks(None)
+                .into_iter()
+                .filter(|t| t.spec.idempotency_key == "tx-idem-lock")
+                .collect();
+            assert_eq!(
+                matching_idem.len(),
+                1,
+                "retrying after idempotency-index lock must never leave duplicate tasks"
+            );
+            rt1.cancel_task(None, "desktop:local", &created.task_id, Some("cleanup"))
+                .unwrap();
+
+            // --- Codex #2A: Multi-task reconcile_dependents rollback when EITHER parent or child meta.json is locked ---
+            let (_, parent) = rt1
+                .submit_task(
+                    &p,
+                    sample_req("tx-dag-parent", Some(WorkspaceMode::Inplace)),
+                    "127.0.0.1",
+                )
+                .unwrap();
+            let mut req_child = sample_req("tx-dag-child", Some(WorkspaceMode::Inplace));
+            req_child.depends_on = vec![parent.task_id.clone()];
+            let (_, child) = rt1.submit_task(&p, req_child, "127.0.0.1").unwrap();
+            assert_eq!(child.status, AgentTaskStatus::WaitingDependencies);
+
+            for locked_id in [&parent.task_id, &child.task_id] {
+                let meta_lock = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(rt1.store.task_dir(locked_id).join("meta.json"))
+                    .unwrap();
+                let res = rt1.cancel_task(
+                    None,
+                    "desktop:local",
+                    &parent.task_id,
+                    Some("cancel under lock"),
+                );
+                assert!(matches!(res, Err(TaskError::Internal(_))));
+                assert_eq!(
+                    rt1.get_task_detail(&parent.task_id).unwrap().status,
+                    AgentTaskStatus::Queued
+                );
+                assert_eq!(
+                    rt1.get_task_detail(&child.task_id).unwrap().status,
+                    AgentTaskStatus::WaitingDependencies
+                );
+                drop(meta_lock);
+
+                // Reload from disk to confirm neither parent nor child was partially persisted.
+                let (acc_chk, _) = AccessRuntime::open(&profile);
+                let rt_chk = AgentTaskRuntime::new(
+                    &home,
+                    true,
+                    WorkspaceMode::Inplace,
+                    AgentTaskInboxMode::NotifyDirect,
+                    acc_chk,
+                );
+                assert_eq!(
+                    rt_chk.get_task_detail(&parent.task_id).unwrap().status,
+                    AgentTaskStatus::Queued
+                );
+                assert_eq!(
+                    rt_chk.get_task_detail(&child.task_id).unwrap().status,
+                    AgentTaskStatus::WaitingDependencies
+                );
+            }
+            rt1.cancel_task(None, "desktop:local", &parent.task_id, Some("cleanup"))
+                .unwrap();
+            rt1.cancel_task(None, "desktop:local", &child.task_id, Some("cleanup"))
+                .unwrap();
+
+            // --- Codex #2B: Restoring a task from an archived space rolls back sibling flags & events if spaces.json is locked ---
+            let sp_tx = rt1.create_space("TxArchiveSpace", None).unwrap();
+            let mut r_s1 = sample_req("tx-sp-1", Some(WorkspaceMode::Inplace));
+            r_s1.space = Some(sp_tx.space_id.clone());
+            let mut r_s2 = sample_req("tx-sp-2", Some(WorkspaceMode::Inplace));
+            r_s2.space = Some(sp_tx.space_id.clone());
+            let (_, s1) = rt1.submit_task(&p, r_s1, "127.0.0.1").unwrap();
+            let (_, s2) = rt1.submit_task(&p, r_s2, "127.0.0.1").unwrap();
+            rt1.set_space_archived(&sp_tx.space_id, true).unwrap();
+            let s1_ev_before = rt1.store.read_events(&s1.task_id).len();
+            let s2_ev_before = rt1.store.read_events(&s2.task_id).len();
+
+            let spaces_lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(home.join("agent-tasks").join("spaces.json"))
+                .unwrap();
+            assert!(matches!(
+                rt1.set_task_archived(&s1.task_id, false),
+                Err(TaskError::Internal(_))
+            ));
+            drop(spaces_lock);
+
+            // Space must stay archived, sibling s2 must NOT be left archived, and no orphan events written.
+            assert!(
+                rt1.snapshot()
+                    .spaces
+                    .iter()
+                    .find(|s| s.space.space_id == sp_tx.space_id)
+                    .unwrap()
+                    .space
+                    .archived
+            );
+            assert!(!rt1.get_task_detail(&s1.task_id).unwrap().archived);
+            assert!(!rt1.get_task_detail(&s2.task_id).unwrap().archived);
+            assert_eq!(rt1.store.read_events(&s1.task_id).len(), s1_ev_before);
+            assert_eq!(rt1.store.read_events(&s2.task_id).len(), s2_ev_before);
+
+            let (acc_sp, _) = AccessRuntime::open(&profile);
+            let rt_sp = AgentTaskRuntime::new(
+                &home,
+                true,
+                WorkspaceMode::Inplace,
+                AgentTaskInboxMode::NotifyDirect,
+                acc_sp,
+            );
+            assert!(!rt_sp.get_task_detail(&s2.task_id).unwrap().archived);
+
+            // --- Codex #3: Locking events.jsonl rolls back release completely without advancing meta.json ---
+            let mut req_ev = sample_req("tx-events-lock", Some(WorkspaceMode::Inplace));
+            req_ev.require_plan_review = false;
+            let (_, t_ev) = rt_sp.submit_task(&p, req_ev, "127.0.0.1").unwrap();
+            let mut wev = worker();
+            wev.worker_id = "ev-w1".into();
+            rt_sp.claim_task(&t_ev.task_id, wev, None).unwrap();
+
+            let ev_lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(rt_sp.store.task_dir(&t_ev.task_id).join("events.jsonl"))
+                .unwrap();
+            let ev_err = rt_sp.release_claim_with_details(
+                &t_ev.task_id,
+                "ev-w1",
+                "release under events lock",
+                ReleaseDetails {
+                    side_effects: vec![SideEffectRecord {
+                        action: "sent webhook".into(),
+                        target: "hooks.example".into(),
+                        reversible: Some(false),
+                        recorded_by: None,
+                        recorded_at: None,
+                    }],
+                    ..Default::default()
+                },
+            );
+            assert!(matches!(ev_err, Err(TaskError::Internal(_))));
+            let d_ev = rt_sp.get_task_detail(&t_ev.task_id).unwrap();
+            assert_eq!(d_ev.status, AgentTaskStatus::Running);
+            assert_eq!(
+                d_ev.worker.as_ref().map(|w| w.worker_id.as_str()),
+                Some("ev-w1")
+            );
+            assert_eq!(d_ev.handoff_count, 0);
+            assert!(d_ev.side_effects.is_empty());
+            drop(ev_lock);
+
+            // Unlock -> original worker retries release cleanly and records both meta & claim_released event.
+            rt_sp
+                .release_claim_with_details(
+                    &t_ev.task_id,
+                    "ev-w1",
+                    "retry release after events unlock",
+                    ReleaseDetails {
+                        side_effects: vec![SideEffectRecord {
+                            action: "sent webhook".into(),
+                            target: "hooks.example".into(),
+                            reversible: Some(false),
+                            recorded_by: None,
+                            recorded_at: None,
+                        }],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let d_ev_ok = rt_sp.get_task_detail(&t_ev.task_id).unwrap();
+            assert_eq!(d_ev_ok.status, AgentTaskStatus::Queued);
+            assert_eq!(d_ev_ok.handoff_count, 1);
+            assert_eq!(d_ev_ok.side_effects.len(), 1);
+            assert!(
+                rt_sp
+                    .store
+                    .read_events(&t_ev.task_id)
+                    .iter()
+                    .any(|e| e.kind == "claim_released")
+            );
+        }
 
         let _ = std::fs::remove_dir_all(base);
     }

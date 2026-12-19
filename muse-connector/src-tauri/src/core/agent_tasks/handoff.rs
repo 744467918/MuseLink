@@ -255,9 +255,10 @@ impl AgentTaskRuntime {
                 return Err(TaskError::Invalid("unknown parent task".into()));
             }
             if spec.space.as_ref().is_some_and(|name| {
-                st.spaces.iter().any(|s| {
-                    s.archived && (s.space_id == *name || s.name.eq_ignore_ascii_case(name))
-                })
+                let lower = name.to_lowercase();
+                st.spaces
+                    .iter()
+                    .any(|s| s.archived && (s.space_id == *name || s.name.to_lowercase() == lower))
             }) {
                 return Err(TaskError::Conflict("space is archived".into()));
             }

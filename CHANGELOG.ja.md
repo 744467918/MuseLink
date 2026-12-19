@@ -13,7 +13,7 @@
 
 ### 改善・修正
 - **タスク永続化のロールバック、インプレース引き継ぎの差分ベースライン、アーカイブ済みスペースと稼働上限の一貫性を強化**：タスクメタデータの書き込み失敗時にメモリ状態とイベント連番がずれる問題を解消し、インプレース実行で複数 Agent が同一ファイルを編集して引き継いでも最終レビューの差分一覧から漏れないようにしました。あわせてアーカイブ済みスペースの可視性とアクティブタスク上限を、起票・アーカイブ・復元・上限再開・自動起動全体で統一しています。
-  - `core/agent_tasks/runtime.rs` の `flush` に確定スナップショット（`committed_*`）による失敗時ロールバックを導入し、`meta.json` の原子置換が成功した場合のみ `events.jsonl` 追記と通知を実行（起動復元時も `events.jsonl` 最大連番と整合させ重複を防止）。`claim_task` と `git_ops.rs::baseline_matches_workspace` でインプレース／同一ディレクトリ外部ワークツリーの引き継ぎ時に初期 Git ベースラインを引き継ぎ、`collect_git_evidence` で `rev-parse HEAD` や `git log` 失敗時にも不完全フラグを立てるようにしました。
+  - `core/agent_tasks/{runtime,store}.rs` の `flush` に確定スナップショット（`committed_*`）と逆順補償ログによる全件ロールバックを導入し、複数タスクの `meta.json`・`events.jsonl`・`spaces.json`・`idempotency-index.json` のいずれかが失敗した場合にディスクとメモリを完全復元（watch 通知とコールバックはロック解放後へ移動し、起動復元時も `events.jsonl` 最大連番と整合）。`claim_task` と `git_ops.rs::resolve_handoff_baseline` でインプレース／同一ディレクトリ外部ワークツリーの引き継ぎ時に初期 Git ベースラインを引き継ぎ（履歴書き換え後も初期の既存差分除外を保持）、`collect_git_evidence` で `rev-parse HEAD` や `git log` 失敗時にも不完全フラグを立てるようにしました。
   - `RuntimeState::is_effectively_archived` と `ensure_active_capacity_for` を共通化し、アーカイブ済みスペースへの明示起票を拒否するとともに自動起動候補・トレイ件数から除外。待機タスクやスペースのアーカイブ時に稼働枠を解放し、エスカレーション再開や復元時にも `max_active_tasks` / `max_inbox_handoffs` を一貫適用しました。
 
 ## [v0.7.1] - 2026-12-18

@@ -114,6 +114,26 @@ pub fn baseline_matches_workspace(cwd: &Path, baseline: &GitBaseline) -> bool {
     true
 }
 
+/// 同目录接力解析基线：
+/// - 若原基线仓库与基线提交均仍有效，直接沿用；
+/// - 若同一仓库发生历史改写（如 amend/rebase 导致旧 `base_commit` 失效），刷新 `base_commit`/`branch`
+///   但保留任务启动时的 `preexisting_dirty_files`，避免把前任 Agent 未提交改动误归类为“任务前已有脏文件”。
+pub fn resolve_handoff_baseline(cwd: &Path, original: Option<&GitBaseline>) -> GitBaseline {
+    if let Some(orig) = original {
+        if baseline_matches_workspace(cwd, orig) {
+            return orig.clone();
+        }
+        if orig.git_available {
+            let mut fresh = capture_baseline(cwd);
+            if fresh.git_available && fresh.repo_root == orig.repo_root {
+                fresh.preexisting_dirty_files = orig.preexisting_dirty_files.clone();
+            }
+            return fresh;
+        }
+    }
+    capture_baseline(cwd)
+}
+
 /// 在受控目录创建独立 Git Worktree；若原 `source_cwd` 是仓库子目录，则保持相同的子目录相对路径。
 pub fn create_managed_worktree(
     source_cwd: &Path,
