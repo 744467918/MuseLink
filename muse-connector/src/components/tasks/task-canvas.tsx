@@ -27,6 +27,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { AgentBrandLogo, MuseLogo } from "@/components/tasks/brand-logos";
 import {
   formatEndpointLabel,
+  formatTaskShortCode,
   hasPendingWorktreeMerge,
   isReverseHandoff,
   statusMeta,
@@ -204,6 +205,8 @@ export function TaskCanvas({
   topBar,
   sidebar,
   sidebarOpen = false,
+  sidebarWidth = 252,
+  onSidebarWidthChange,
   onCloseSidebar,
   inspector,
 }: {
@@ -215,6 +218,8 @@ export function TaskCanvas({
   topBar: React.ReactNode;
   sidebar?: React.ReactNode;
   sidebarOpen?: boolean;
+  sidebarWidth?: number;
+  onSidebarWidthChange?: (width: number) => void;
   onCloseSidebar?: () => void;
   inspector: React.ReactNode;
 }) {
@@ -254,6 +259,8 @@ export function TaskCanvas({
   });
   const [resizingInspector, setResizingInspector] = useState(false);
   const inspectorResizeRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const [resizingSidebar, setResizingSidebar] = useState(false);
+  const sidebarResizeRef = useRef<{ startX: number; startWidth: number } | null>(null);
   const canvasViewportRef = useRef<HTMLDivElement | null>(null);
   const nodeElMapRef = useRef<Map<string, HTMLButtonElement>>(new Map());
   const edgePathMapRef = useRef<Map<number, SVGPathElement>>(new Map());
@@ -589,6 +596,32 @@ export function TaskCanvas({
     }
   };
 
+  const handleSidebarResizeDown = (e: PointerEvent<HTMLDivElement>) => {
+    if (!onSidebarWidthChange) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    sidebarResizeRef.current = { startX: e.clientX, startWidth: sidebarWidth };
+    setResizingSidebar(true);
+  };
+
+  const handleSidebarResizeMove = (e: PointerEvent<HTMLDivElement>) => {
+    const drag = sidebarResizeRef.current;
+    if (!drag || !onSidebarWidthChange) return;
+    const nextW = Math.max(180, Math.min(380, Math.round(drag.startWidth + (e.clientX - drag.startX))));
+    onSidebarWidthChange(nextW);
+  };
+
+  const handleSidebarResizeUp = (e: PointerEvent<HTMLDivElement>) => {
+    const drag = sidebarResizeRef.current;
+    if (!drag) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    sidebarResizeRef.current = null;
+    setResizingSidebar(false);
+  };
+
   useEffect(() => {
     if (!focusTaskRequest) return;
     if (focusTaskRequest.nonce === lastFocusedNonceRef.current) return;
@@ -684,20 +717,49 @@ export function TaskCanvas({
     dragRef.current = null;
   };
 
+  const applyZoom = (delta: number, anchor?: { x: number; y: number }) => {
+    const prevZoom = zoomRef.current;
+    const nextZoom = Math.max(0.6, Math.min(1.5, Number((prevZoom + delta).toFixed(2))));
+    if (nextZoom === prevZoom) return;
+    const viewport = canvasViewportRef.current;
+    setZoom(nextZoom);
+    if (viewport && viewport.clientWidth > 0 && viewport.clientHeight > 0) {
+      const ax = anchor?.x ?? viewport.clientWidth / 2;
+      const ay = anchor?.y ?? viewport.clientHeight / 2;
+      setPan((prev) => ({
+        x: Math.round(ax - ((ax - prev.x) / prevZoom) * nextZoom),
+        y: Math.round(ay - ((ay - prev.y) / prevZoom) * nextZoom),
+      }));
+    }
+  };
+
   const handleWheel = (e: WheelEvent<HTMLDivElement>) => {
     if (!e.ctrlKey && !e.metaKey) return;
     e.preventDefault();
     const step = e.deltaY < 0 ? 0.1 : -0.1;
-    setZoom((z) => Math.max(0.6, Math.min(1.5, Number((z + step).toFixed(2)))));
+    const rect = e.currentTarget.getBoundingClientRect();
+    applyZoom(step, { x: e.clientX - rect.left, y: e.clientY - rect.top });
   };
 
   const adjustZoom = (delta: number) => {
-    setZoom((z) => Math.max(0.6, Math.min(1.5, Number((z + delta).toFixed(2)))));
+    applyZoom(delta);
   };
 
   const resetView = () => {
     centerView(1);
   };
+
+  const activeZoom = tasks.length === 0 ? 1 : zoom;
+  const gridStep = 16 * activeZoom;
+  const dotRadius = Number(
+    Math.max(0.42, Math.min(0.75, 0.5 * Math.pow(activeZoom, 0.7))).toFixed(2),
+  );
+  const dotOpacity = Number(
+    Math.max(0.72, Math.min(1, 0.58 + activeZoom * 0.42)).toFixed(2),
+  );
+  const gridOffsetX = (tasks.length === 0 ? 0 : pan.x) - gridStep / 2;
+  const gridOffsetY = (tasks.length === 0 ? 0 : pan.y) - gridStep / 2;
+  const dotPatternId = `canvas-dots-${svgScopeId}`;
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-background">
@@ -716,8 +778,32 @@ export function TaskCanvas({
                 className="absolute inset-0 z-10 bg-black/45 md:hidden"
               />
             ) : null}
-            <aside className="absolute inset-y-0 left-0 z-20 flex h-full min-h-0 w-[260px] shrink-0 flex-col overflow-hidden shadow-2xl md:static md:z-auto md:shadow-none">
+            <aside
+              style={{ "--sidebar-w": `${sidebarWidth}px` } as CSSProperties}
+              className="absolute inset-y-0 left-0 z-20 flex h-full min-h-0 w-[260px] shrink-0 flex-col overflow-hidden shadow-2xl md:relative md:z-auto md:w-[var(--sidebar-w)] md:shadow-none"
+            >
               {sidebar}
+              {onSidebarWidthChange ? (
+                <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-label={t("拖动调整任务空间栏宽度")}
+                  onPointerDown={handleSidebarResizeDown}
+                  onPointerMove={handleSidebarResizeMove}
+                  onPointerUp={handleSidebarResizeUp}
+                  onPointerCancel={handleSidebarResizeUp}
+                  className="group absolute inset-y-0 right-0 z-30 hidden w-2 cursor-col-resize select-none md:block"
+                >
+                  <span
+                    className={cn(
+                      "pointer-events-none absolute inset-y-0 right-0 w-px transition-colors",
+                      resizingSidebar
+                        ? "bg-resize-border"
+                        : "bg-transparent group-hover:bg-resize-border",
+                    )}
+                  />
+                </div>
+              ) : null}
             </aside>
           </>
         ) : null}
@@ -725,18 +811,33 @@ export function TaskCanvas({
         <div
           ref={canvasViewportRef}
           className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-background"
-          style={
-            tasks.length === 0
-              ? {
-                  backgroundImage:
-                    "radial-gradient(circle, var(--canvas-dot) 0.625px, transparent 0.625px)",
-                  backgroundSize: "24px 24px",
-                }
-              : undefined
-          }
         >
+          <svg
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 h-full w-full"
+          >
+            <defs>
+              <pattern
+                id={dotPatternId}
+                width={gridStep}
+                height={gridStep}
+                patternUnits="userSpaceOnUse"
+                x={gridOffsetX}
+                y={gridOffsetY}
+              >
+                <circle
+                  cx={gridStep / 2}
+                  cy={gridStep / 2}
+                  r={dotRadius}
+                  fill="var(--canvas-dot)"
+                  fillOpacity={dotOpacity}
+                />
+              </pattern>
+            </defs>
+            <rect width="100%" height="100%" fill={`url(#${dotPatternId})`} />
+          </svg>
           {tasks.length === 0 ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center text-caption text-muted-foreground">
+            <div className="relative flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center text-caption text-muted-foreground">
               <Inbox className="size-5 opacity-45" />
               <span>
                 {t("当前空间暂无任务节点；Muse 派发任务后将在此按依赖关系自动排布。")}
@@ -750,12 +851,6 @@ export function TaskCanvas({
               onPointerCancel={handlePointerUp}
               onWheel={handleWheel}
               className="relative flex-1 cursor-grab overflow-hidden active:cursor-grabbing"
-              style={{
-                backgroundImage:
-                  "radial-gradient(circle, var(--canvas-dot) 0.625px, transparent 0.625px)",
-                backgroundSize: `${Math.round(24 * zoom)}px ${Math.round(24 * zoom)}px`,
-                backgroundPosition: `${pan.x}px ${pan.y}px`,
-              }}
             >
               <div
                 className="relative origin-top-left"
@@ -931,6 +1026,7 @@ export function TaskCanvas({
 
                 {positionedNodes.map(({ task, x, y }) => {
                   const meta = statusMeta(t, task.status);
+                  const shortCodeLabel = formatTaskShortCode(task.short_code);
                   const isPendingHandoff = Boolean(task.previous_attempt && task.status === "queued");
                   const statusLabel = isPendingHandoff ? t("待接手") : meta.label;
                   const statusVariant = isPendingHandoff ? "warning" : meta.variant;
@@ -1018,6 +1114,11 @@ export function TaskCanvas({
                       >
                         <div className="flex items-start justify-between gap-2">
                         <span className="line-clamp-2 min-w-0 flex-1 text-xs leading-[17px] font-medium text-foreground">
+                          {shortCodeLabel ? (
+                            <span className="mr-1.5 font-mono text-xs font-medium text-muted-foreground tabular-nums">
+                              {shortCodeLabel}
+                            </span>
+                          ) : null}
                           {task.spec.title}
                         </span>
                         <Badge variant={statusVariant} className="shrink-0 px-[7px] py-[2px] text-[10px] leading-none">
@@ -1063,10 +1164,21 @@ export function TaskCanvas({
                             </>
                           )}
                         </span>
-                        <span className="opacity-55">·</span>
-                        <span className="shrink-0 tabular-nums">
-                          R{task.revision}/{task.spec.max_revisions}
-                        </span>
+                        {task.revision > 1 ? (
+                          <>
+                            <span className="opacity-55">·</span>
+                            <span
+                              className="shrink-0 tabular-nums"
+                              title={t(
+                                "当前第 {0} 轮修改，最多 {1} 轮",
+                                task.revision,
+                                task.spec.max_revisions,
+                              )}
+                            >
+                              {t("第 {0}/{1} 轮", task.revision, task.spec.max_revisions)}
+                            </span>
+                          </>
+                        ) : null}
                       </div>
 
                       {hasTags ? (
@@ -1202,22 +1314,27 @@ export function TaskCanvas({
             />
             <aside
               style={{ "--inspector-w": `${inspectorWidth}px` } as CSSProperties}
-              className="absolute inset-y-0 right-0 z-20 flex h-full min-h-0 w-[min(360px,92%)] shrink-0 flex-col overflow-hidden border-l border-border bg-card shadow-2xl lg:relative lg:z-auto lg:w-[var(--inspector-w)] lg:shadow-none"
+              className="absolute inset-y-0 right-0 z-20 flex h-full min-h-0 w-[min(360px,92%)] shrink-0 flex-col overflow-hidden border-l border-border bg-card shadow-2xl lg:relative lg:z-auto lg:w-[var(--inspector-w)] lg:border-l-0 lg:shadow-none"
             >
               <div
                 role="separator"
                 aria-orientation="vertical"
                 aria-label={t("拖动调整详情栏宽度")}
-                title={t("拖动调整宽度")}
                 onPointerDown={handleInspectorResizeDown}
                 onPointerMove={handleInspectorResizeMove}
                 onPointerUp={handleInspectorResizeUp}
                 onPointerCancel={handleInspectorResizeUp}
-                className={cn(
-                  "absolute inset-y-0 left-0 z-30 hidden w-1.5 cursor-col-resize transition-colors lg:block",
-                  resizingInspector ? "bg-link-accent/55" : "hover:bg-link-accent/40",
-                )}
-              />
+                className="group absolute inset-y-0 left-0 z-30 hidden w-2 cursor-col-resize select-none lg:block"
+              >
+                <span
+                  className={cn(
+                    "pointer-events-none absolute inset-y-0 left-0 w-px transition-colors",
+                    resizingInspector
+                      ? "bg-resize-border"
+                      : "bg-border group-hover:bg-resize-border",
+                  )}
+                />
+              </div>
               {inspector}
             </aside>
           </>

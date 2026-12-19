@@ -116,10 +116,33 @@ export interface TaskMessage {
   body: string;
   created_at: string;
 }
+export interface FailedAttempt {
+  approach: string;
+  outcome?: string;
+  reason_ruled_out?: string;
+  recorded_by?: string | null;
+  recorded_at?: string | null;
+}
+export interface SideEffectRecord {
+  action: string;
+  target?: string;
+  reversible?: boolean | null;
+  recorded_by?: string | null;
+  recorded_at?: string | null;
+}
+export interface ContextPointer {
+  path: string;
+  note?: string;
+}
 export interface PreviousAttempt {
   worker?: WorkerIdentity | null;
   reason: string;
   progress_summary?: string | null;
+  next_step?: string | null;
+  unverified?: string[];
+  pointers?: ContextPointer[];
+  head_commit?: string | null;
+  auto_drafted?: boolean;
   released_by: string;
   released_at: string;
   changed_files: string[];
@@ -364,6 +387,9 @@ export interface TaskResult {
   handoff_files?: HandoffFileEntry[];
   verification_runs: Array<{ command: string; exit_code: number; summary: string }>;
   checklist: Array<{ criterion: string; status: "passed" | "failed" | "blocked"; evidence: string }>;
+  failed_attempts?: FailedAttempt[];
+  unverified?: string[];
+  side_effects?: SideEffectRecord[];
   summary: string;
   summary_truncated: boolean;
   full_log_rel_path?: string | null;
@@ -405,6 +431,11 @@ export interface MuseResult {
 
 export interface TaskDetailView {
   previous_attempt?: PreviousAttempt | null;
+  short_code?: string | null;
+  failed_attempts?: FailedAttempt[];
+  side_effects?: SideEffectRecord[];
+  handoff_count?: number;
+  max_handoffs?: number;
   host_restarted_stale?: boolean;
   direction?: TaskDirection;
   from?: TaskEndpoint;

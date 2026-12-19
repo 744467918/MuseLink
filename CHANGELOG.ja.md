@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 追加・改善
+- **構造化引き継ぎメモ・反復引き継ぎ上限ガードと連携画面の操作性改善**：連携タスクで検証済みの無効な方針、リポジトリ外の操作記録、未検証項目、次の手順を残せるようになり、複数回の Agent 引き継ぎを経ても過去の記録が上書きされなくなりました。引き継ぎ回数が上限に達すると自動で一時停止して手動確認へ移行し、短いタスク番号（`#1`）、幅変更できるタスクスペース欄、空のデフォルトスペース末尾配置、鮮明なベクタードット背景とカーソル基準ズームも整備しました。
+  - `core/agent_tasks/{model,store,collaboration,runtime,handoff}.rs` でタスク単位の有界累積記録（`failed_attempts` 上限 10 件・重複統合、`side_effects` 上限 12 件・`reversible == false` 優先保持、`handoff_count` / `max_handoffs` 既定 4 回で自動・Agent 側引き継ぎを `EscalatedToUser` へ移行し、デスクトップからの手動切り替えは直接再開しつつ上限を整合）と最新スナップショット `PreviousAttempt`（`next_step`・`unverified`・`pointers`・`head_commit`・`auto_drafted`）を分離し、単調増加の短いタスクコードを `short-code-seq.json` に原子永続化（UI では `#N` 表示）しました。
+  - 既存の `muselink_release_task` と `muselink_submit_result` MCP ツールへ任意フィールドを追加（ツール総数は増やさずコンテキスト消費を抑制し、不正な型は黙って捨てず明示エラーを返却）し、`claim_task` の `boundary_notice` へ報告前の Git 実態確認と履歴確認の案内を追加しました。`task-detail.tsx`・`task-sidebar.tsx`・`task-canvas.tsx`・`task-meta.ts`・`pages/tasks.tsx`・`index.css`・`i18n.tsx` および 4 言語 UI に既定折りたたみの「引き継ぎメモ」（自己申告の明示と不可逆操作のみの警告）、ツール名付きの外部ウィンドウ停止案内、`#4D4D52` のリサイズ境界線、16px SVG ベクタードット背景と基準点ズームを反映済みです。
+
 ## [v0.7.1] - 2026-12-18
 
 ### セキュリティ修正

@@ -22,8 +22,9 @@ use subtle::ConstantTimeEq;
 use tokio::sync::watch;
 
 use super::agent_tasks::{
-    AgentTaskRuntime, AgentTaskStatus, ChecklistItem, PlanSubmitInput, ResultSubmitInput,
-    TaskError, VerificationRun, WorkerIdentity,
+    AgentTaskRuntime, AgentTaskStatus, ChecklistItem, ContextPointer, FailedAttempt,
+    PlanSubmitInput, ReleaseDetails, ResultSubmitInput, SideEffectRecord, TaskError,
+    VerificationRun, WorkerIdentity,
 };
 use super::token;
 
@@ -520,16 +521,34 @@ fn dispatch_tool(tasks: &AgentTaskRuntime, name: &str, args: Value) -> Result<Va
                 task_id: String,
                 worker_id: String,
                 reason: String,
+                #[serde(default)]
                 progress_summary: Option<String>,
+                #[serde(default)]
+                next_step: Option<String>,
+                #[serde(default)]
+                unverified: Vec<String>,
+                #[serde(default)]
+                pointers: Vec<ContextPointer>,
+                #[serde(default)]
+                failed_attempts: Vec<FailedAttempt>,
+                #[serde(default)]
+                side_effects: Vec<SideEffectRecord>,
             }
             let input: Release =
                 serde_json::from_value(args).map_err(|_| "invalid release request")?;
             let view = tasks
-                .release_claim(
+                .release_claim_with_details(
                     input.task_id.trim(),
                     input.worker_id.trim(),
                     &input.reason,
-                    input.progress_summary.as_deref(),
+                    ReleaseDetails {
+                        progress_summary: input.progress_summary,
+                        next_step: input.next_step,
+                        unverified: input.unverified,
+                        pointers: input.pointers,
+                        failed_attempts: input.failed_attempts,
+                        side_effects: input.side_effects,
+                    },
                 )
                 .map_err(map_task_err)?;
             Ok(json!(view))
@@ -643,6 +662,21 @@ fn dispatch_tool(tasks: &AgentTaskRuntime, name: &str, args: Value) -> Result<Va
                 .cloned()
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
+            let failed_attempts: Vec<FailedAttempt> = match args.get("failed_attempts") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| format!("invalid failed_attempts: {e}"))?,
+            };
+            let unverified: Vec<String> = match args.get("unverified") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| format!("invalid unverified: {e}"))?,
+            };
+            let side_effects: Vec<SideEffectRecord> = match args.get("side_effects") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| format!("invalid side_effects: {e}"))?,
+            };
             let external_ref = args.get("external_ref").cloned();
             let self_reported_usage = args.get("self_reported_usage").cloned();
             let result = tasks
@@ -653,6 +687,9 @@ fn dispatch_tool(tasks: &AgentTaskRuntime, name: &str, args: Value) -> Result<Va
                         summary,
                         checklist,
                         verification_runs,
+                        failed_attempts,
+                        unverified,
+                        side_effects,
                         external_ref,
                         self_reported_usage,
                     },
@@ -717,11 +754,16 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name":"muselink_release_task",
-            "description":"Return your claim to the queue and preserve the managed worktree for the next worker. Stop editing before releasing.",
+            "description":"Return your claim to the queue and preserve the managed worktree for the next worker. Verify git status before reporting; include next_step, unverified items, pointers, failed_attempts, and side_effects when applicable.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["task_id","worker_id","reason"],"properties":{
                 "task_id":{"type":"string"},"worker_id":{"type":"string"},
                 "reason":{"type":"string","minLength":1,"maxLength":300},
-                "progress_summary":{"type":"string","maxLength":4000}
+                "progress_summary":{"type":"string","maxLength":4000},
+                "next_step":{"type":"string","maxLength":500},
+                "unverified":{"type":"array","maxItems":8,"items":{"type":"string"}},
+                "pointers":{"type":"array","maxItems":8,"items":{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"note":{"type":"string"}}}},
+                "failed_attempts":{"type":"array","maxItems":10,"items":{"type":"object","required":["approach"],"properties":{"approach":{"type":"string"},"outcome":{"type":"string"},"reason_ruled_out":{"type":"string"}}}},
+                "side_effects":{"type":"array","maxItems":12,"items":{"type":"object","required":["action"],"properties":{"action":{"type":"string"},"target":{"type":"string"},"reversible":{"type":"boolean"}}}}
             }}
         },
         {
@@ -858,6 +900,37 @@ fn tool_definitions() -> Value {
                                 "criterion": { "type": "string" },
                                 "status": { "type": "string", "enum": ["passed", "failed", "blocked"] },
                                 "evidence": { "type": "string" }
+                            }
+                        }
+                    },
+                    "failed_attempts": {
+                        "type": "array",
+                        "maxItems": 10,
+                        "items": {
+                            "type": "object",
+                            "required": ["approach"],
+                            "properties": {
+                                "approach": { "type": "string" },
+                                "outcome": { "type": "string" },
+                                "reason_ruled_out": { "type": "string" }
+                            }
+                        }
+                    },
+                    "unverified": {
+                        "type": "array",
+                        "maxItems": 8,
+                        "items": { "type": "string" }
+                    },
+                    "side_effects": {
+                        "type": "array",
+                        "maxItems": 12,
+                        "items": {
+                            "type": "object",
+                            "required": ["action"],
+                            "properties": {
+                                "action": { "type": "string" },
+                                "target": { "type": "string" },
+                                "reversible": { "type": "boolean" }
                             }
                         }
                     },
@@ -1352,5 +1425,237 @@ mod tests {
         assert_eq!(infer("github-copilot/1.0").as_deref(), Some("Copilot"));
         assert_ne!(infer("api-companion/1.0").as_deref(), Some("Pi"));
         assert_ne!(infer("api-companion/1.0").as_deref(), Some("OMP"));
+    }
+
+    #[tokio::test]
+    async fn mcp_release_and_submit_structured_handoff_ledger() {
+        let base = std::env::temp_dir().join(format!("muse-mcp-ledger-{}", token::generate()));
+        let home = base.join("home");
+        let root_dir = base.join("workspace");
+        let proj = root_dir.join("demo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: BTreeMap::from([("work".to_owned(), root_dir)]),
+            network_roots: BTreeMap::new(),
+            folder_grants: None,
+            disks: None,
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+        };
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Production,
+            onboarding_qa: false,
+            home: home.clone(),
+        };
+        let (access, _) = AccessRuntime::open(&profile);
+        access.save_and_reconcile(policy, true, || {}).unwrap();
+        let rt = AgentTaskRuntime::new(
+            &home,
+            true,
+            WorkspaceMode::Inplace,
+            AgentTaskInboxMode::NotifyDirect,
+            access,
+        );
+        let principal = AgentPrincipal {
+            token_id: "tok_mcp_ledger".to_owned(),
+            muse_name: Some("Muse".to_owned()),
+            previous_muse_name: None,
+            note: String::new(),
+            token_hint: "mfa_ledg…1234".to_owned(),
+            scopes: AgentTokenScopes {
+                search: true,
+                read: true,
+                write: true,
+                exec: false,
+                agent_tasks: true,
+            },
+            agent_task_inbox_mode: AgentTaskInboxMode::NotifyDirect,
+            roots: None,
+        };
+        let (_, submitted) = rt
+            .submit_task(
+                &principal,
+                AgentTaskSubmitRequest {
+                    title: "MCP ledger roundtrip".into(),
+                    goal: "Verify release and submit ledger fields".into(),
+                    root: "work".into(),
+                    cwd: "demo".into(),
+                    acceptance_criteria: vec!["ledger works".into()],
+                    out_of_scope: vec!["no unrelated files".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::Inplace),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(600),
+                    max_revisions: Some(3),
+                    idempotency_key: "mcp-ledger-1".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+
+        let mcp_state = LocalMcpState::open(&home, rt.clone());
+        let secret = mcp_state.token_secret();
+        let app = router(mcp_state);
+
+        let call = |id: i64, name: &str, arguments: Value| {
+            let app = app.clone();
+            let secret = secret.clone();
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            });
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/mcp")
+                            .header(header::HOST, "127.0.0.1:18796")
+                            .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+                            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let bytes = to_bytes(resp.into_body(), 256 * 1024).await.unwrap();
+                let rpc: Value = serde_json::from_slice(&bytes).unwrap();
+                assert!(
+                    !rpc["result"]["isError"].as_bool().unwrap_or(false),
+                    "unexpected tool error: {rpc}"
+                );
+                let text = rpc["result"]["content"][0]["text"].as_str().unwrap();
+                serde_json::from_str::<Value>(text).unwrap()
+            }
+        };
+
+        // 1. Worker A claims and releases with full structured handoff fields.
+        let claim1 = call(
+            1,
+            "muselink_claim_task",
+            json!({
+                "task_id": submitted.task_id,
+                "worker_kind": "codex",
+                "worker_id": "mcp-w1"
+            }),
+        )
+        .await;
+        assert_eq!(claim1["short_code"], "T-1");
+
+        let rel = call(
+            2,
+            "muselink_release_task",
+            json!({
+                "task_id": submitted.task_id,
+                "worker_id": "mcp-w1",
+                "reason": "switching model",
+                "progress_summary": "Analyzed schema",
+                "next_step": "Wire endpoint handler",
+                "unverified": ["e2e smoke test"],
+                "pointers": [{"path": "src/api.rs", "note": "router mount"}],
+                "failed_attempts": [{"approach": "sync lock", "outcome": "deadlock", "reason_ruled_out": "blocks async"}],
+                "side_effects": [{"action": "created temp table", "target": "local-db", "reversible": true}]
+            }),
+        )
+        .await;
+        assert_eq!(rel["handoff_count"], 1);
+        assert_eq!(rel["failed_attempts"].as_array().unwrap().len(), 1);
+        assert_eq!(rel["side_effects"].as_array().unwrap().len(), 1);
+
+        // 2. Worker B claims (sees ledger) and submits result with additional unverified & failed_attempt.
+        let claim2 = call(
+            3,
+            "muselink_claim_task",
+            json!({
+                "task_id": submitted.task_id,
+                "worker_kind": "claude_code",
+                "worker_id": "mcp-w2"
+            }),
+        )
+        .await;
+        assert_eq!(claim2["failed_attempts"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            claim2["previous_attempt"]["next_step"],
+            "Wire endpoint handler"
+        );
+        assert_eq!(
+            claim2["previous_attempt"]["pointers"][0]["path"],
+            "src/api.rs"
+        );
+
+        // Malformed side_effects (e.g. string instead of boolean for `reversible`) must return
+        // an explicit MCP tool error instead of silently dropping the recorded actions.
+        let bad_body = json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "muselink_submit_result",
+                "arguments": {
+                    "task_id": submitted.task_id,
+                    "worker_id": "mcp-w2",
+                    "summary": "Implemented handler",
+                    "side_effects": [{"action": "sent webhook", "reversible": "false"}]
+                }
+            }
+        });
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:18796")
+                    .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+                    .body(Body::from(serde_json::to_vec(&bad_body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::OK);
+        let bad_bytes = to_bytes(bad_resp.into_body(), 64 * 1024).await.unwrap();
+        let bad_rpc: Value = serde_json::from_slice(&bad_bytes).unwrap();
+        assert!(bad_rpc["result"]["isError"].as_bool().unwrap_or(false));
+        assert!(
+            bad_rpc["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("invalid side_effects")
+        );
+
+        let res = call(
+            4,
+            "muselink_submit_result",
+            json!({
+                "task_id": submitted.task_id,
+                "worker_id": "mcp-w2",
+                "summary": "Implemented handler",
+                "unverified": ["load test"],
+                "failed_attempts": [{"approach": "polling fallback", "outcome": "too slow"}],
+                "side_effects": [{"action": "sent webhook", "target": "staging", "reversible": false}]
+            }),
+        )
+        .await;
+        assert_eq!(res["unverified"][0], "load test");
+        assert_eq!(res["failed_attempts"].as_array().unwrap().len(), 1);
+        assert_eq!(res["side_effects"].as_array().unwrap().len(), 1);
+
+        // Task detail accumulates ledger entries from both Worker A and Worker B.
+        let detail = rt.get_task_detail(&submitted.task_id).unwrap();
+        assert_eq!(detail.failed_attempts.len(), 2);
+        assert_eq!(detail.side_effects.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

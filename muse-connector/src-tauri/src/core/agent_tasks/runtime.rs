@@ -11,8 +11,11 @@ mod handoff;
 #[path = "inspection.rs"]
 mod inspection;
 use super::model::{
-    DEFAULT_MAX_INBOX_HANDOFFS, MessageSenderRole, MuseResult, MuseResultOutcome, PreviousAttempt,
+    ContextPointer, DEFAULT_MAX_HANDOFFS, DEFAULT_MAX_INBOX_HANDOFFS, FailedAttempt,
+    MessageSenderRole, MuseResult, MuseResultOutcome, PreviousAttempt, SideEffectRecord,
     TaskDirection, TaskEndpoint, TaskMessage, TaskMessageKind, UpstreamTaskContext,
+    clean_context_pointers, clean_failed_attempts, clean_side_effects, clean_unverified,
+    merge_failed_attempts, merge_side_effects, parse_short_code_seq,
 };
 pub use inspection::TaskQuery;
 use std::time::{Duration, Instant};
@@ -77,11 +80,24 @@ pub struct PlanSubmitInput {
     pub risks: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
+pub struct ReleaseDetails {
+    pub progress_summary: Option<String>,
+    pub next_step: Option<String>,
+    pub unverified: Vec<String>,
+    pub pointers: Vec<ContextPointer>,
+    pub failed_attempts: Vec<FailedAttempt>,
+    pub side_effects: Vec<SideEffectRecord>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct ResultSubmitInput {
     pub summary: String,
     pub checklist: Vec<ChecklistItem>,
     pub verification_runs: Vec<VerificationRun>,
+    pub failed_attempts: Vec<FailedAttempt>,
+    pub unverified: Vec<String>,
+    pub side_effects: Vec<SideEffectRecord>,
     pub external_ref: Option<Value>,
     pub self_reported_usage: Option<Value>,
 }
@@ -89,6 +105,8 @@ pub struct ResultSubmitInput {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct McpTaskSummary {
     pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_code: Option<String>,
     pub space_id: String,
     pub title: String,
     pub goal: String,
@@ -99,6 +117,8 @@ pub struct McpTaskSummary {
     pub require_plan_review: bool,
     pub revision: u32,
     pub max_revisions: u32,
+    #[serde(default)]
+    pub handoff_count: u32,
     pub claimed_by: Option<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -108,6 +128,16 @@ pub struct McpTaskSummary {
 pub struct McpClaimPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_attempt: Option<PreviousAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_attempts: Vec<FailedAttempt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub side_effects: Vec<SideEffectRecord>,
+    #[serde(default)]
+    pub handoff_count: u32,
+    #[serde(default = "super::model::default_max_handoffs")]
+    pub max_handoffs: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub upstream_contexts: Vec<UpstreamTaskContext>,
     pub task_id: String,
@@ -141,6 +171,7 @@ struct PendingWrites {
     previous_cursor: u64,
     spaces: bool,
     index: bool,
+    short_code_seq: bool,
     tasks: Vec<(TaskRecord, Vec<TaskEvent>, Option<GitBaseline>)>,
 }
 
@@ -164,6 +195,15 @@ struct RuntimeState {
     preparing: std::collections::HashSet<String>,
     idempotency: HashMap<String, IdempotencyEntry>,
     change_seq: u64,
+    short_code_seq: u64,
+}
+
+impl RuntimeState {
+    pub(super) fn allocate_short_code(&mut self) -> String {
+        self.short_code_seq = self.short_code_seq.saturating_add(1);
+        self.pending.short_code_seq = true;
+        format!("T-{}", self.short_code_seq)
+    }
 }
 
 type ArchivedBytesCacheEntry = (Vec<(String, Option<PathBuf>)>, std::time::Instant, u64);
@@ -208,6 +248,13 @@ impl AgentTaskRuntime {
         let mut change_seq = store
             .load_cursor()
             .max(tasks.values().map(|t| t.last_change_seq).max().unwrap_or(0));
+        let short_code_seq = store.load_short_code_seq().max(
+            tasks
+                .values()
+                .filter_map(|t| t.short_code.as_deref().and_then(parse_short_code_seq))
+                .max()
+                .unwrap_or(0),
+        );
         // Give legacy tasks distinct first-sync positions, even across limited pages.
         let mut legacy: Vec<_> = tasks
             .values_mut()
@@ -246,6 +293,7 @@ impl AgentTaskRuntime {
                 preparing: Default::default(),
                 idempotency,
                 change_seq,
+                short_code_seq,
             }),
             changed: Condvar::new(),
             events_tx,
@@ -1032,8 +1080,14 @@ impl AgentTaskRuntime {
         let approval_expires_at_ms =
             (!direct_inbox).then_some(now_ms + (DEFAULT_APPROVAL_TTL_SECS as i64) * 1000);
 
+        let short_code = Some(st.allocate_short_code());
         let mut record = TaskRecord {
             previous_attempt: None,
+            short_code,
+            failed_attempts: Vec::new(),
+            side_effects: Vec::new(),
+            handoff_count: 0,
+            max_handoffs: DEFAULT_MAX_HANDOFFS,
             host_restarted_stale: false,
             dependency_override: false,
             pending_events: Vec::new(),
@@ -1259,7 +1313,7 @@ impl AgentTaskRuntime {
                     req.message
                         .as_deref()
                         .unwrap_or("claim reclaimed by controller"),
-                    None,
+                    ReleaseDetails::default(),
                 );
             }
             AgentTaskReplyAction::Comment => {
@@ -1623,6 +1677,7 @@ impl AgentTaskRuntime {
                 };
                 McpTaskSummary {
                     task_id: t.task_id.clone(),
+                    short_code: t.short_code.clone(),
                     space_id: t.space_id.clone(),
                     title: t.spec.title.clone(),
                     goal,
@@ -1633,6 +1688,7 @@ impl AgentTaskRuntime {
                     require_plan_review: t.spec.require_plan_review,
                     revision: t.revision,
                     max_revisions: t.spec.max_revisions,
+                    handoff_count: t.handoff_count,
                     claimed_by: t.worker.as_ref().map(|w| {
                         w.worker_name
                             .clone()
@@ -1947,6 +2003,11 @@ impl AgentTaskRuntime {
         );
 
         let record_task_id = record.task_id.clone();
+        let record_short_code = record.short_code.clone();
+        let record_failed_attempts = record.failed_attempts.clone();
+        let record_side_effects = record.side_effects.clone();
+        let record_handoff_count = record.handoff_count;
+        let record_max_handoffs = record.max_handoffs;
         let record_space_id = record.space_id.clone();
         let record_status = record.status;
         let record_revision = record.revision;
@@ -1994,6 +2055,23 @@ impl AgentTaskRuntime {
                 prev.reason,
                 prev.progress_summary.as_deref().unwrap_or_default()
             ));
+            if let Some(next_step) = &prev.next_step {
+                notice.push_str(&format!("\nNext step from previous attempt: {next_step}"));
+            }
+            if !prev.unverified.is_empty() {
+                notice.push_str(&format!(
+                    "\nUnverified items ({}): {}",
+                    prev.unverified.len(),
+                    prev.unverified.join("; ")
+                ));
+            }
+        }
+        if !record_failed_attempts.is_empty() || !record_side_effects.is_empty() {
+            notice.push_str(&format!(
+                "\nHANDOFF LEDGER: Review {} ruled-out failed_attempts and {} recorded side_effects before editing or running external commands.",
+                record_failed_attempts.len(),
+                record_side_effects.len()
+            ));
         }
         if reused {
             notice.push_str("\nReusing the previous worker's managed worktree. Inspect existing changes before continuing.");
@@ -2004,6 +2082,11 @@ impl AgentTaskRuntime {
         }
         let payload = McpClaimPayload {
             previous_attempt,
+            short_code: record_short_code,
+            failed_attempts: record_failed_attempts,
+            side_effects: record_side_effects,
+            handoff_count: record_handoff_count,
+            max_handoffs: record_max_handoffs,
             upstream_contexts,
             task_id: record_task_id,
             space_id: record_space_id,
@@ -2236,6 +2319,12 @@ impl AgentTaskRuntime {
         }
 
         let now = now_iso();
+        let actor_label = format!("worker:{worker_id}");
+        let failed_attempts = clean_failed_attempts(input.failed_attempts, &actor_label, &now);
+        let side_effects = clean_side_effects(input.side_effects, &actor_label, &now);
+        let unverified = clean_unverified(input.unverified);
+        merge_failed_attempts(&mut record.failed_attempts, failed_attempts.clone());
+        merge_side_effects(&mut record.side_effects, side_effects.clone());
         let result = TaskResult {
             task_id: record.task_id.clone(),
             status: AgentTaskStatus::AwaitingReview,
@@ -2245,6 +2334,9 @@ impl AgentTaskRuntime {
             handoff_files,
             verification_runs: input.verification_runs.into_iter().take(24).collect(),
             checklist: input.checklist.into_iter().take(24).collect(),
+            failed_attempts,
+            unverified,
+            side_effects,
             summary,
             summary_truncated,
             full_log_rel_path: Some(self.store.full_log_rel_path(task_id)),
@@ -3117,6 +3209,7 @@ impl AgentTaskRuntime {
         let writes = std::mem::take(&mut st.pending);
         let spaces = writes.spaces.then(|| st.spaces.clone());
         let index = writes.index.then(|| st.idempotency.clone());
+        let short_code_seq = writes.short_code_seq.then_some(st.short_code_seq);
         let cursor = st.change_seq;
         drop(st);
         let result = {
@@ -3153,6 +3246,9 @@ impl AgentTaskRuntime {
             if let Some(index) = index {
                 result = result.and(self.store.save_idempotency(&index));
             }
+            if let Some(seq) = short_code_seq {
+                result = result.and(self.store.save_short_code_seq(seq));
+            }
             *writer = cursor;
             self.write_turn.notify_all();
             result
@@ -3186,6 +3282,11 @@ impl AgentTaskRuntime {
         TaskDetailView {
             task_id: record.task_id.clone(),
             previous_attempt: record.previous_attempt.clone(),
+            short_code: record.short_code.clone(),
+            failed_attempts: record.failed_attempts.clone(),
+            side_effects: record.side_effects.clone(),
+            handoff_count: record.handoff_count,
+            max_handoffs: record.max_handoffs,
             host_restarted_stale: record.host_restarted_stale,
             direction: record.direction,
             from: record.effective_from(),
@@ -3283,6 +3384,7 @@ fn approval_view_of(record: &TaskRecord, now_ms: i64) -> TaskApprovalView {
         from: record.effective_from(),
         to: record.effective_to(),
         task_id: record.task_id.clone(),
+        short_code: record.short_code.clone(),
         space_id: record.space_id.clone(),
         title: record.spec.title.clone(),
         goal: record.spec.goal.clone(),
@@ -3346,6 +3448,11 @@ fn status_view_of(
     AgentTaskStatusView {
         task_id: record.task_id.clone(),
         previous_attempt: record.previous_attempt.clone(),
+        short_code: record.short_code.clone(),
+        failed_attempts: record.failed_attempts.clone(),
+        side_effects: record.side_effects.clone(),
+        handoff_count: record.handoff_count,
+        max_handoffs: record.max_handoffs,
         host_restarted_stale: record.host_restarted_stale,
         direction: record.direction,
         from: record.effective_from(),
@@ -3422,6 +3529,7 @@ fn build_boundary_notice(
             handoff_dir.display()
         ),
         "Do NOT read or modify user credentials (~/.ssh, ~/.muse-bridge, browser profiles) or .git/hooks / .git/config.".to_owned(),
+        "VERIFY BEFORE REPORTING: Cross-check actual git status/diff before releasing or submitting; record ruled-out failed_attempts, unverified items, and external side_effects.".to_owned(),
     ];
     if !spec.scope_paths.is_empty() {
         lines.push(format!(
@@ -3725,6 +3833,7 @@ mod tests {
                     }],
                     external_ref: None,
                     self_reported_usage: None,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -3784,6 +3893,7 @@ mod tests {
                 verification_runs: vec![],
                 external_ref: None,
                 self_reported_usage: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3826,6 +3936,7 @@ mod tests {
                 verification_runs: vec![],
                 external_ref: None,
                 self_reported_usage: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3923,6 +4034,7 @@ mod tests {
                     verification_runs: vec![],
                     external_ref: None,
                     self_reported_usage: None,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -4080,6 +4192,7 @@ mod tests {
             verification_runs: vec![],
             external_ref: None,
             self_reported_usage: None,
+            ..Default::default()
         }
     }
     fn reply(action: AgentTaskReplyAction) -> AgentTaskReplyRequest {
@@ -4842,6 +4955,7 @@ mod tests {
                 checklist: vec![],
                 external_ref: None,
                 self_reported_usage: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -4985,6 +5099,7 @@ mod tests {
                 checklist: vec![],
                 external_ref: None,
                 self_reported_usage: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5029,6 +5144,7 @@ mod tests {
                 checklist: vec![],
                 external_ref: None,
                 self_reported_usage: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5145,6 +5261,7 @@ mod tests {
                 checklist: vec![],
                 external_ref: None,
                 self_reported_usage: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5229,6 +5346,7 @@ mod tests {
                 checklist: vec![],
                 external_ref: None,
                 self_reported_usage: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5431,6 +5549,7 @@ mod tests {
                 checklist: vec![],
                 external_ref: None,
                 self_reported_usage: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5491,6 +5610,275 @@ mod tests {
             .unwrap();
         assert!(is_ancestor.success());
         assert!(rt.get_task_detail(&view.task_id).unwrap().worktree_merged);
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn handoff_ledger_survives_multi_hop_circuit_breaks_and_persists_short_codes() {
+        use crate::core::agent_tokens::AgentTokenDraft;
+        let (base, _project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let home = base.join("home");
+        rt.access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "Muse".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: true,
+                        exec: false,
+                        agent_tasks: true,
+                    },
+                    agent_task_inbox_mode: AgentTaskInboxMode::NotifyDirect,
+                    roots: None,
+                },
+                false,
+                |_| {},
+            )
+            .unwrap();
+
+        // Global monotonic short codes across normal tasks & reverse handoffs.
+        let mut req1 = sample_req("ledger-t1", Some(WorkspaceMode::Inplace));
+        req1.require_plan_review = false;
+        let (_, t1) = rt.submit_task(&principal, req1, "127.0.0.1").unwrap();
+        assert_eq!(t1.short_code.as_deref(), Some("T-1"));
+
+        let rev = rt
+            .handoff_to_muse(
+                serde_json::from_value(serde_json::json!({
+                    "worker_kind": "codex",
+                    "worker_id": "w-rev",
+                    "title": "Reverse check",
+                    "summary": "Review done"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(rev["short_code"].as_str(), Some("T-2"));
+
+        // Hop 1: Worker A records a ruled-out approach + an irreversible side effect.
+        let mut w1 = worker();
+        w1.worker_id = "w-hop-1".into();
+        let c1 = rt.claim_task(&t1.task_id, w1, None).unwrap();
+        assert_eq!(c1.short_code.as_deref(), Some("T-1"));
+        assert!(c1.boundary_notice.contains("VERIFY BEFORE REPORTING"));
+        let r1 = rt
+            .release_claim_with_details(
+                &t1.task_id,
+                "w-hop-1",
+                "quota reached on hop 1",
+                ReleaseDetails {
+                    progress_summary: Some("Tried cache approach".into()),
+                    next_step: Some("Switch to streaming parser".into()),
+                    unverified: vec!["integration test".into()],
+                    pointers: vec![ContextPointer {
+                        path: "src/parser.rs".into(),
+                        note: "entry point".into(),
+                    }],
+                    failed_attempts: vec![FailedAttempt {
+                        approach: "in-memory cache".into(),
+                        outcome: "OOM on large file".into(),
+                        reason_ruled_out: "exceeds 512MB budget".into(),
+                        recorded_by: None,
+                        recorded_at: None,
+                    }],
+                    side_effects: vec![SideEffectRecord {
+                        action: "applied DB migration 004".into(),
+                        target: "staging-db".into(),
+                        reversible: Some(false),
+                        recorded_by: None,
+                        recorded_at: None,
+                    }],
+                },
+            )
+            .unwrap();
+        assert_eq!(r1.status, AgentTaskStatus::Queued);
+        assert_eq!(r1.handoff_count, 1);
+
+        // Hop 2: Worker B releases with its own approach; Hop 1 ledger entries must survive.
+        let mut w2 = worker();
+        w2.worker_id = "w-hop-2".into();
+        let c2 = rt.claim_task(&t1.task_id, w2, None).unwrap();
+        assert_eq!(c2.failed_attempts.len(), 1);
+        assert_eq!(c2.side_effects.len(), 1);
+        assert_eq!(
+            c2.previous_attempt
+                .as_ref()
+                .and_then(|p| p.next_step.as_deref()),
+            Some("Switch to streaming parser")
+        );
+        assert!(c2.boundary_notice.contains("HANDOFF LEDGER"));
+
+        let r2 = rt
+            .release_claim_with_details(
+                &t1.task_id,
+                "w-hop-2",
+                "quota reached on hop 2",
+                ReleaseDetails {
+                    progress_summary: Some("Streaming prototype half done".into()),
+                    next_step: Some("Finish error handling".into()),
+                    unverified: vec!["error path test".into()],
+                    pointers: vec![ContextPointer {
+                        path: "src/stream.rs".into(),
+                        note: "partial implementation".into(),
+                    }],
+                    failed_attempts: vec![
+                        // Duplicate approach (case-insensitive) updates existing entry.
+                        FailedAttempt {
+                            approach: "In-Memory Cache".into(),
+                            outcome: "OOM confirmed".into(),
+                            reason_ruled_out: "do not retry".into(),
+                            recorded_by: None,
+                            recorded_at: None,
+                        },
+                        FailedAttempt {
+                            approach: "regex line split".into(),
+                            outcome: "breaks multiline strings".into(),
+                            reason_ruled_out: "needs state machine".into(),
+                            recorded_by: None,
+                            recorded_at: None,
+                        },
+                    ],
+                    side_effects: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(r2.status, AgentTaskStatus::Queued);
+        assert_eq!(r2.handoff_count, 2);
+        assert_eq!(r2.failed_attempts.len(), 2);
+        assert_eq!(r2.side_effects.len(), 1);
+        assert_eq!(r2.side_effects[0].action, "applied DB migration 004");
+        assert_eq!(r2.side_effects[0].reversible, Some(false));
+
+        // Hop 3 -> Queued (handoff_count = 3); Hop 4 -> circuit breaker EscalatedToUser (4/4).
+        let mut w3 = worker();
+        w3.worker_id = "w-hop-3".into();
+        let c3 = rt.claim_task(&t1.task_id, w3, None).unwrap();
+        assert_eq!(c3.failed_attempts.len(), 2);
+        assert_eq!(c3.side_effects.len(), 1);
+        assert_eq!(
+            c3.previous_attempt
+                .as_ref()
+                .and_then(|p| p.next_step.as_deref()),
+            Some("Finish error handling")
+        );
+        let r3 = rt
+            .release_claim(&t1.task_id, "w-hop-3", "hop 3 pause", None)
+            .unwrap();
+        assert_eq!(r3.status, AgentTaskStatus::Queued);
+        assert_eq!(r3.handoff_count, 3);
+
+        let mut w4 = worker();
+        w4.worker_id = "w-hop-4".into();
+        rt.claim_task(&t1.task_id, w4, None).unwrap();
+        let r4 = rt
+            .release_claim(&t1.task_id, "w-hop-4", "hop 4 pause", None)
+            .unwrap();
+        assert_eq!(r4.status, AgentTaskStatus::EscalatedToUser);
+        assert_eq!(r4.handoff_count, 4);
+        assert_eq!(r4.max_handoffs, 4);
+        assert_eq!(
+            r4.terminal_reason.as_deref(),
+            Some("max handoffs (4) reached; escalated to user")
+        );
+        let detail = rt.get_task_detail(&t1.task_id).unwrap();
+        assert!(
+            detail
+                .events
+                .iter()
+                .any(|e| e.kind == "handoff_limit_reached")
+        );
+
+        // Human explicit requeue from EscalatedToUser bumps max_handoffs and resumes cleanly.
+        let resumed = rt
+            .reply_task(
+                None,
+                "desktop:local",
+                &t1.task_id,
+                AgentTaskReplyRequest {
+                    action: AgentTaskReplyAction::Requeue,
+                    message: Some("try once more with stronger model".into()),
+                    failed_criteria: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(resumed.status, AgentTaskStatus::Queued);
+        assert_eq!(resumed.max_handoffs, 5);
+        assert_eq!(resumed.failed_attempts.len(), 2);
+        assert_eq!(resumed.side_effects.len(), 1);
+
+        // Desktop user manual requeue right at the boundary (4/5 -> 5) must NOT self-escalate;
+        // it reopens directly to Queued and keeps max_handoffs > handoff_count.
+        let mut w5 = worker();
+        w5.worker_id = "w-hop-5".into();
+        rt.claim_task(&t1.task_id, w5, None).unwrap();
+        let desktop_requeued = rt
+            .requeue_task_with_progress(&t1.task_id, "desktop:local", "manual switch", None)
+            .unwrap();
+        assert_eq!(desktop_requeued.status, AgentTaskStatus::Queued);
+        assert_eq!(desktop_requeued.handoff_count, 5);
+        assert!(desktop_requeued.max_handoffs > desktop_requeued.handoff_count);
+
+        // Oversized next_step (> 500 chars) is safely truncated instead of rejecting handoff.
+        let mut w6 = worker();
+        w6.worker_id = "w-hop-6".into();
+        rt.claim_task(&t1.task_id, w6, None).unwrap();
+        let long_next = "a".repeat(620);
+        let r6 = rt
+            .release_claim_with_details(
+                &t1.task_id,
+                "w-hop-6",
+                "hit limit with verbose next_step",
+                ReleaseDetails {
+                    next_step: Some(long_next),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            r6.previous_attempt
+                .as_ref()
+                .and_then(|p| p.next_step.as_ref())
+                .map(|s| s.chars().count()),
+            Some(500)
+        );
+
+        // Reload from disk: short code sequence persists monotonically & allocates T-3.
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Production,
+            onboarding_qa: false,
+            home: home.clone(),
+        };
+        let (reloaded_access, _) = AccessRuntime::open(&profile);
+        let reloaded = AgentTaskRuntime::new(
+            &home,
+            true,
+            WorkspaceMode::Inplace,
+            AgentTaskInboxMode::NotifyDirect,
+            reloaded_access,
+        );
+        let mut req3 = sample_req("ledger-t3", Some(WorkspaceMode::Inplace));
+        req3.require_plan_review = false;
+        let (_, t3) = reloaded.submit_task(&principal, req3, "127.0.0.1").unwrap();
+        assert_eq!(t3.short_code.as_deref(), Some("T-3"));
+        let reloaded_t1 = reloaded.get_task_detail(&t1.task_id).unwrap();
+        assert_eq!(reloaded_t1.short_code.as_deref(), Some("T-1"));
+        assert_eq!(reloaded_t1.failed_attempts.len(), 2);
+        assert_eq!(reloaded_t1.side_effects.len(), 1);
+
+        // Backward compatibility: legacy PreviousAttempt JSON without new fields deserializes cleanly.
+        let legacy_prev: PreviousAttempt = serde_json::from_value(serde_json::json!({
+            "worker": null,
+            "reason": "old reason",
+            "released_by": "desktop:local",
+            "released_at": "2026-12-01T00:00:00Z"
+        }))
+        .unwrap();
+        assert!(legacy_prev.next_step.is_none());
+        assert!(legacy_prev.unverified.is_empty());
+        assert!(legacy_prev.pointers.is_empty());
+        assert!(!legacy_prev.auto_drafted);
 
         let _ = std::fs::remove_dir_all(base);
     }

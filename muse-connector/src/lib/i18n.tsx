@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, type Context, type ReactNode } from "react";
 import { english, japanese, korean } from "@/lib/messages";
 
 export type Language = "zh-CN" | "en" | "ja" | "ko";
@@ -18,7 +18,15 @@ export function detectBrowserLanguage(): Language {
   return "en";
 }
 
-const LanguageContext = createContext<Language>("en");
+// Persist Context identity across Vite HMR module reloads (e.g. when messages.ts updates)
+// so already-mounted providers and hot-reloaded consumers never split across two contexts.
+const LANGUAGE_CONTEXT_KEY = Symbol.for("muselink.languageContext");
+type GlobalWithLanguageContext = typeof globalThis & {
+  [LANGUAGE_CONTEXT_KEY]?: Context<Language>;
+};
+const LanguageContext: Context<Language> =
+  (globalThis as GlobalWithLanguageContext)[LANGUAGE_CONTEXT_KEY] ??
+  ((globalThis as GlobalWithLanguageContext)[LANGUAGE_CONTEXT_KEY] = createContext<Language>("en"));
 const catalogs: Record<Exclude<Language, "zh-CN">, Record<Message, string>> = { en: english, ja: japanese, ko: korean };
 const diagnosticPatterns = [
   [/^读取连接器状态失败：([\s\S]+)$/, "读取连接器状态失败：{0}"],
@@ -96,7 +104,7 @@ function canonicalDiagnosticKey(message: string): Message | null {
 export function useLanguage() {
   const language = useContext(LanguageContext);
   const t = useCallback<Translate>((message, ...values) => {
-    const pattern = language === "zh-CN" ? message : catalogs[language][message];
+    const pattern = language === "zh-CN" ? message : (catalogs[language][message] ?? message);
     return values.length ? pattern.replace(/\{(\d+)\}/g, (placeholder, index) => String(values[Number(index)] ?? placeholder)) : pattern;
   }, [language]);
 

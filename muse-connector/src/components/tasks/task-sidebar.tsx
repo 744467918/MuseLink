@@ -26,6 +26,7 @@ import { AgentBrandLogo, MuseLogo } from "@/components/tasks/brand-logos";
 import {
   buildSpacePickupPrompt,
   formatEndpointLabel,
+  formatTaskShortCode,
   hasPendingWorktreeMerge,
   isArchivable,
   isReverseHandoff,
@@ -47,6 +48,7 @@ function TaskTreeItem({
 }) {
   const { t } = useLanguage();
   const meta = statusMeta(t, task.status);
+  const shortCodeLabel = formatTaskShortCode(task.short_code);
   const isPendingHandoff = Boolean(task.previous_attempt && task.status === "queued");
   const statusLabel = isPendingHandoff ? t("待接手") : meta.label;
   const statusTextClass = isPendingHandoff ? "text-status-warning" : meta.textClass;
@@ -91,6 +93,11 @@ function TaskTreeItem({
     >
       <div className="flex items-center justify-between gap-2">
         <span className="min-w-0 flex-1 truncate text-xs leading-snug font-medium text-foreground">
+          {shortCodeLabel ? (
+            <span className="mr-1.5 font-mono text-xs font-medium text-muted-foreground tabular-nums">
+              {shortCodeLabel}
+            </span>
+          ) : null}
           {task.spec.title}
         </span>
         <div className="flex h-4 shrink-0 items-center">

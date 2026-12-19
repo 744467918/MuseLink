@@ -21,6 +21,8 @@ pub struct TaskQuery {
 #[derive(Serialize)]
 struct AgentTaskListItem<'a> {
     task_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    short_code: Option<&'a str>,
     space_id: &'a str,
     title: &'a str,
     direction: TaskDirection,
@@ -81,6 +83,7 @@ impl TaskRecord {
         AgentTaskListItem {
             host_restarted_stale: self.host_restarted_stale,
             task_id: &self.task_id,
+            short_code: self.short_code.as_deref(),
             space_id: &self.space_id,
             title: &self.spec.title,
             direction: self.direction,

@@ -69,6 +69,17 @@ impl TaskStore {
         atomic_write_json(&self.root.join("cursor.json"), &cursor)
     }
 
+    pub(crate) fn load_short_code_seq(&self) -> u64 {
+        fs::read(self.root.join("short-code-seq.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or(0)
+    }
+    pub(crate) fn save_short_code_seq(&self, seq: u64) -> Result<(), String> {
+        self.ensure_base_dirs()?;
+        atomic_write_json(&self.root.join("short-code-seq.json"), &seq)
+    }
+
     pub(crate) fn worktree_path_for(&self, task_id: &str) -> PathBuf {
         self.worktrees_root.join(task_id)
     }

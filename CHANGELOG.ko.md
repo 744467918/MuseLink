@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 추가 및 개선
+- **구조화된 인계 메모, 반복 인계 상한 보호 및 협업 화면 사용성 개선**: 협업 작업에서 검증된 무효 방안, 저장소 외부 작업 기록, 미검증 항목, 다음 단계를 남길 수 있으며 여러 차례 Agent가 바뀌어도 이전 기록이 덮어씌워지지 않습니다. 반복 인계가 상한에 도달하면 자동 인계를 멈추고 사용자 확인으로 전환하며, 짧은 작업 번호(`#1`), 너비 조절 가능한 작업 스페이스 사이드바, 빈 기본 스페이스 하단 자동 정렬, 선명한 벡터 도트 그리드와 커서/중앙 기준 줌도 함께 개선했습니다.
+  - `core/agent_tasks/{model,store,collaboration,runtime,handoff}.rs`에서 작업 단위 유계 누적 기록(`failed_attempts` 최대 10건 중복 병합, `side_effects` 최대 12건 `reversible == false` 우선 보존, `handoff_count` / `max_handoffs` 기본 4회 도달 시 비데스크톱 인계를 `EscalatedToUser`로 전환하며 데스크톱 수동 전환은 즉시 재개·상한 동기화)과 최신 스냅샷 `PreviousAttempt`(`next_step`·`unverified`·`pointers`·`head_commit`·`auto_drafted`)를 분리하고, 단조 증가 짧은 작업 코드를 `short-code-seq.json`에 원자적으로 영속화(UI에는 `#N`으로 표시)했습니다.
+  - 기존 `muselink_release_task` 및 `muselink_submit_result` MCP 도구에 선택 필드를 확장(도구 개수를 늘리지 않아 컨텍스트 오버헤드 최소화, 잘못된 형식은 조용히 버리지 않고 명시적 오류 반환)하고 `claim_task`의 `boundary_notice`에 보고 전 Git 상태 검증과 이력 확인 안내를 추가했으며, `task-detail.tsx`·`task-sidebar.tsx`·`task-canvas.tsx`·`task-meta.ts`·`pages/tasks.tsx`·`index.css`·`i18n.tsx`와 4개 언어 UI에 기본 접힘 「인계 메모」(Agent 자체 보고 명시 및 비가역 작업만 경고), 감지된 도구명을 포함한 별도 창 중지 안내, `#4D4D52` 리사이즈 테두리, 16px SVG 벡터 도트 그리드와 기준점 줌을 반영했습니다.
+
 ## [v0.7.1] - 2026-12-18
 
 ### 보안 수정

@@ -273,13 +273,31 @@ impl AgentTaskRuntime {
         reason: &str,
         progress: Option<&str>,
     ) -> Result<AgentTaskStatusView, TaskError> {
+        self.release_claim_with_details(
+            id,
+            worker_id,
+            reason,
+            ReleaseDetails {
+                progress_summary: progress.map(str::to_owned),
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn release_claim_with_details(
+        &self,
+        id: &str,
+        worker_id: &str,
+        reason: &str,
+        details: ReleaseDetails,
+    ) -> Result<AgentTaskStatusView, TaskError> {
         self.release_to_queue(
             id,
             self.current_state(),
             Some(worker_id),
             &format!("worker:{worker_id}"),
             reason,
-            progress,
+            details,
         )
     }
 
@@ -290,7 +308,17 @@ impl AgentTaskRuntime {
         reason: &str,
         progress: Option<&str>,
     ) -> Result<AgentTaskStatusView, TaskError> {
-        self.release_to_queue(id, self.current_state(), None, actor, reason, progress)
+        self.release_to_queue(
+            id,
+            self.current_state(),
+            None,
+            actor,
+            reason,
+            ReleaseDetails {
+                progress_summary: progress.map(str::to_owned),
+                ..Default::default()
+            },
+        )
     }
 
     pub(super) fn release_to_queue(
@@ -300,7 +328,7 @@ impl AgentTaskRuntime {
         worker_id: Option<&str>,
         actor: &str,
         reason: &str,
-        progress: Option<&str>,
+        details: ReleaseDetails,
     ) -> Result<AgentTaskStatusView, TaskError> {
         // Capture the owner's exact version before leaving the mutex for Git.
         let (version, cwd, mode, baseline, scope, excluded, worktree) = {
@@ -336,18 +364,33 @@ impl AgentTaskRuntime {
             )
         };
         drop(st);
-        if reason.chars().count() > 300 || progress.is_some_and(|s| s.chars().count() > 4000) {
+        if reason.chars().count() > 300
+            || details
+                .progress_summary
+                .as_deref()
+                .is_some_and(|s| s.chars().count() > 4000)
+        {
             return Err(TaskError::Invalid(
-                "reason exceeds 300 characters or progress_summary exceeds 4000 characters".into(),
+                "reason (<=300) or progress_summary (<=4000) exceeds limit".into(),
             ));
         }
         let reason = sanitize_single_line(reason, 300);
         if reason.is_empty() {
             return Err(TaskError::Invalid("reason is required".into()));
         }
-        let progress_summary = progress
+        let progress_summary = details
+            .progress_summary
+            .as_deref()
             .map(|s| sanitize_multiline(s, 4000))
             .filter(|s| !s.is_empty());
+        // next_step 超长时安全截断，避免临近限额的 Agent 因字数略超而被拒绝交棒。
+        let next_step = details
+            .next_step
+            .as_deref()
+            .map(|s| sanitize_single_line(s, 500))
+            .filter(|s| !s.is_empty());
+        let unverified = clean_unverified(details.unverified);
+        let pointers = clean_context_pointers(details.pointers);
         let worktree_preserved = worktree.is_some_and(|p| p.is_dir());
         let evidence = git_ops::collect_git_evidence(&cwd, mode, &baseline, &scope, &excluded);
         let mut st = self.current_state();
@@ -358,9 +401,14 @@ impl AgentTaskRuntime {
             ));
         }
         let now = now_iso();
-        if t.status == EscalatedToUser && t.revision >= t.spec.max_revisions {
+        let was_escalated = t.status == EscalatedToUser;
+        if was_escalated && t.revision >= t.spec.max_revisions {
             t.spec.max_revisions = t.revision.saturating_add(1);
         }
+        let incoming_failed = clean_failed_attempts(details.failed_attempts, actor, &now);
+        let incoming_effects = clean_side_effects(details.side_effects, actor, &now);
+        merge_failed_attempts(&mut t.failed_attempts, incoming_failed);
+        merge_side_effects(&mut t.side_effects, incoming_effects);
         for q in t.clarifications.iter_mut().filter(|q| q.answer.is_none()) {
             q.answer = Some(format!("closed on agent handoff: {reason}"));
             q.answered_by = Some("system:handoff".to_owned());
@@ -370,6 +418,11 @@ impl AgentTaskRuntime {
             worker: t.worker.take(),
             reason: reason.clone(),
             progress_summary,
+            next_step,
+            unverified,
+            pointers,
+            head_commit: evidence.head_commit,
+            auto_drafted: false,
             released_by: actor.into(),
             released_at: now.clone(),
             changed_files: evidence.task_changed_files,
@@ -378,15 +431,57 @@ impl AgentTaskRuntime {
         });
         t.to = Some(TaskEndpoint::agent(None));
         t.host_restarted_stale = false;
-        t.terminal_reason = None;
-        t.status = Queued;
-        t.updated_at = now;
-        let event = if worker_id.is_some() {
-            "claim_released"
+        let max_handoffs = t.max_handoffs.max(1);
+        t.max_handoffs = max_handoffs;
+        let human_desktop_override = worker_id.is_none() && actor == "desktop:local";
+        if was_escalated && worker_id.is_none() {
+            // 主人显式从升级态重新放行时，放宽上限 1 次并直接入队，避免任务永久卡死或出现分母小于分子。
+            if t.handoff_count >= t.max_handoffs {
+                t.max_handoffs = t.handoff_count.saturating_add(1);
+            }
+            t.terminal_reason = None;
+            t.status = Queued;
+            t.updated_at = now;
+            self.push_event(t, "claim_requeued", actor, Some(Queued), Some(reason));
         } else {
-            "claim_requeued"
-        };
-        self.push_event(t, event, actor, Some(Queued), Some(reason));
+            t.handoff_count = t.handoff_count.saturating_add(1);
+            if human_desktop_override {
+                // 桌面端主人亲自点击「更换 Agent 接手」本身即人工拍板，不反手被熔断器拦下；
+                // 若触及原上限则自动放宽 1 次，保持 handoff_count <= max_handoffs。
+                if t.handoff_count >= t.max_handoffs {
+                    t.max_handoffs = t.handoff_count.saturating_add(1);
+                }
+                t.terminal_reason = None;
+                t.status = Queued;
+                t.updated_at = now;
+                self.push_event(t, "claim_requeued", actor, Some(Queued), Some(reason));
+            } else if t.handoff_count >= t.max_handoffs {
+                let limit_reason = format!(
+                    "max handoffs ({}) reached; escalated to user",
+                    t.max_handoffs
+                );
+                t.terminal_reason = Some(limit_reason.clone());
+                t.status = EscalatedToUser;
+                t.updated_at = now;
+                self.push_event(
+                    t,
+                    "handoff_limit_reached",
+                    actor,
+                    Some(EscalatedToUser),
+                    Some(limit_reason),
+                );
+            } else {
+                t.terminal_reason = None;
+                t.status = Queued;
+                t.updated_at = now;
+                let event = if worker_id.is_some() {
+                    "claim_released"
+                } else {
+                    "claim_requeued"
+                };
+                self.push_event(t, event, actor, Some(Queued), Some(reason));
+            }
+        }
         self.finish_view(st, id)
     }
 

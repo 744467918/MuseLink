@@ -21,7 +21,8 @@
   --destructive: #ededed;
   --destructive-foreground: #101010;
   --border: #26262a;
-  --canvas-dot: #343434;
+  --resize-border: #4d4d52;
+  --canvas-dot: #44444a;
   --canvas-edge: #313133;
   --input: #34343a;
   --ring: #a1a1aa;
@@ -70,6 +71,7 @@
   --color-destructive: var(--destructive);
   --color-destructive-foreground: var(--destructive-foreground);
   --color-border: var(--border);
+  --color-resize-border: var(--resize-border);
   --color-input: var(--input);
   --color-ring: var(--ring);
   --color-status-success: var(--status-success);

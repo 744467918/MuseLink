@@ -50,7 +50,9 @@ import {
   formatEventActor,
   formatEventDetail,
   formatEventKind,
+  formatTaskShortCode,
   formatTerminalReason,
+  getExternalAgentLabel,
   hasPendingWorktreeMerge,
   isArchivable,
   isReverseHandoff,
@@ -272,6 +274,7 @@ export function TaskDetail({
   }
 
   const rawMeta = statusMeta(t, task.status);
+  const shortCodeLabel = formatTaskShortCode(task.short_code);
   const isPendingHandoff = Boolean(task.previous_attempt && task.status === "queued");
   const meta = isPendingHandoff
     ? { label: t("待接手"), variant: "warning" as const, textClass: "text-status-warning" }
@@ -542,10 +545,17 @@ export function TaskDetail({
   const resultSummary = task.latest_result?.summary ?? "";
   const summaryMayClamp =
     resultSummary.trim().length > 260 || resultSummary.split("\n").length > 6;
-  const resultGitHeader =
-    task.latest_result?.git_evidence.git_available
-      ? `${task.latest_result.git_evidence.branch ?? "HEAD"} · ${task.latest_result.git_evidence.base_commit ?? "?"} → ${task.latest_result.git_evidence.head_commit ?? "?"} · R${task.latest_result.revision}`
-      : `R${task.latest_result?.revision ?? 1}`;
+  const resultRevision = task.latest_result?.revision ?? 1;
+  const resultRevLabel = resultRevision > 1 ? t("第 {0} 轮", resultRevision) : "";
+  const resultGitHeader = task.latest_result?.git_evidence.git_available
+    ? [
+        task.latest_result.git_evidence.branch ?? "HEAD",
+        `${task.latest_result.git_evidence.base_commit ?? "?"} → ${task.latest_result.git_evidence.head_commit ?? "?"}`,
+        resultRevLabel,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : resultRevLabel;
 
   const resultSection = task.latest_result ? (
     <div className="flex flex-col gap-3 rounded-[10px] border border-border bg-card/45 p-3.5">
@@ -553,9 +563,11 @@ export function TaskDetail({
         <span className="text-xs font-medium text-foreground">
           {t("交付结果")}
         </span>
-        <span className="truncate font-mono text-[11px] text-muted-foreground">
-          {resultGitHeader}
-        </span>
+        {resultGitHeader ? (
+          <span className="truncate font-mono text-[11px] text-muted-foreground">
+            {resultGitHeader}
+          </span>
+        ) : null}
       </div>
 
       {task.latest_result.git_evidence.drift_warnings.length > 0 ? (
@@ -662,6 +674,20 @@ export function TaskDetail({
               </div>
             ))}
           </div>
+        </div>
+      ) : null}
+
+      {/* 3.5 待验证项（提醒审阅者关注尚未覆盖的检查） */}
+      {task.latest_result.unverified && task.latest_result.unverified.length > 0 ? (
+        <div className="flex flex-col gap-1 border-t border-border/60 pt-2.5">
+          <span className="text-[11px] font-medium text-muted-foreground">
+            {t("待验证项")}
+          </span>
+          <ul className="list-disc space-y-0.5 pl-4 text-xs leading-[18px] text-status-warning">
+            {task.latest_result.unverified.map((item, idx) => (
+              <li key={idx}>{item}</li>
+            ))}
+          </ul>
         </div>
       ) : null}
 
@@ -1373,6 +1399,12 @@ export function TaskDetail({
       task.status === "failed" ||
       task.status === "escalated_to_user");
 
+  const isHandoffLimitEscalated = Boolean(
+    task.terminal_reason && /^max handoffs \(\d+\) reached/i.test(task.terminal_reason.trim()),
+  );
+  const escalatedTitleText = isHandoffLimitEscalated
+    ? t("此任务已暂停自动交接，需要你人工介入确认")
+    : t("此任务已暂停自动返工，需要你人工介入确认");
   const escalatedReasonText = task.terminal_reason
     ? formatTerminalReason(t, diagnostic, task.terminal_reason)
     : t("任务已达到最大返工轮次上限。你可以检查下方的代码差异与交接文件，决定合并副本、放弃副本，或归档后重新派发。");
@@ -1392,7 +1424,7 @@ export function TaskDetail({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="inline-flex min-w-0 items-center gap-1.5 font-medium">
               <AlertTriangle className="size-4 shrink-0" />
-              <span>{t("此任务已暂停自动返工，需要你人工介入确认")}</span>
+              <span>{escalatedTitleText}</span>
             </span>
             {renderTroubleshootMenu(escalatedReasonText)}
           </div>
@@ -1504,38 +1536,99 @@ export function TaskDetail({
         (() => {
           const prevReason = task.previous_attempt.reason.trim();
           const prevSummary = (task.previous_attempt.progress_summary ?? "").trim();
+          const prevNextStep = (task.previous_attempt.next_step ?? "").trim();
+          const prevUnverified = task.previous_attempt.unverified ?? [];
+          const changedCount = task.previous_attempt.changed_files.length;
           const showDistinctSummary = Boolean(prevSummary && prevSummary !== prevReason);
+          const releasedByWorker = task.previous_attempt.released_by.startsWith("worker:");
+          const managedCliHandled =
+            cliRun?.state === "starting" ||
+            cliRun?.state === "running" ||
+            cliRun?.state === "stopped";
           const showExternalStopHint =
-            task.status === "queued" &&
-            cliRun?.state !== "starting" &&
-            cliRun?.state !== "running";
+            task.status === "queued" && !releasedByWorker && !managedCliHandled;
+          const externalAgentLabel = getExternalAgentLabel(task);
           return (
-            <div className="flex flex-col gap-1.5 rounded-[10px] border border-status-warning/35 bg-muted/30 p-3 text-xs">
+            <div className="flex flex-col gap-2.5 rounded-[10px] border border-border bg-card/60 p-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-medium text-foreground">{t("上次执行进度")}</span>
-                {task.previous_attempt.worktree_preserved ? (
-                  <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
-                    {t("已保留原独立副本")}
-                  </Badge>
-                ) : null}
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className="font-medium text-foreground">{t("上次执行进度")}</span>
+                  {changedCount > 0 ? (
+                    <span className="text-[11px] text-muted-foreground tabular-nums">
+                      · {t("{0} 个改动文件", changedCount)}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {task.previous_attempt.auto_drafted ? (
+                    <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                      {t("系统自动草拟")}
+                    </Badge>
+                  ) : null}
+                  {task.previous_attempt.worktree_preserved ? (
+                    <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                      {t("已保留原独立副本")}
+                    </Badge>
+                  ) : null}
+                </div>
               </div>
-              {prevReason ? (
-                <span className="text-muted-foreground">
-                  {t("交接说明：{0}", prevReason)}
-                </span>
+
+              {(prevReason || showDistinctSummary) ? (
+                <div className="flex flex-col gap-1.5">
+                  {prevReason ? (
+                    <p className="leading-[18px] text-muted-foreground">{prevReason}</p>
+                  ) : null}
+                  {showDistinctSummary ? (
+                    <MarkdownView
+                      content={prevSummary}
+                      className="text-xs leading-[18px] text-foreground/95"
+                    />
+                  ) : null}
+                </div>
               ) : null}
-              {showDistinctSummary ? (
-                <MarkdownView content={prevSummary} className="text-xs" />
+
+              {prevNextStep ? (
+                <div className="flex flex-col gap-1 border-t border-border/60 pt-2">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    {t("下一步")}
+                  </span>
+                  <MarkdownView
+                    content={prevNextStep}
+                    className="text-xs leading-[18px] text-foreground/95"
+                  />
+                </div>
               ) : null}
-              {task.previous_attempt.changed_files.length > 0 ? (
-                <span className="text-caption text-muted-foreground">
-                  {t("已保留 {0} 个改动文件", task.previous_attempt.changed_files.length)}
-                </span>
+
+              {prevUnverified.length > 0 ? (
+                <div className="flex flex-col gap-1 border-t border-border/60 pt-2">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    {t("待验证项")}
+                  </span>
+                  <ul className="space-y-1">
+                    {prevUnverified.map((item, idx) => (
+                      <li
+                        key={idx}
+                        className="flex items-start gap-1.5 leading-[18px] text-foreground/85"
+                      >
+                        <span className="mt-[7px] size-1.5 shrink-0 rounded-full bg-status-warning" />
+                        <span className="min-w-0 flex-1">{item}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
               ) : null}
+
               {showExternalStopHint ? (
-                <span className="text-[11px] leading-snug text-status-warning/90">
-                  {t("若上一任 Agent 在外部窗口运行，请先确认已在原窗口停止，避免同时写入同一副本。")}
-                </span>
+                <div className="border-t border-border/60 pt-2 text-[11px] leading-[17px] text-muted-foreground">
+                  {externalAgentLabel
+                    ? t(
+                        "如果你是在独立窗口手动启动的 {0}，MuseLink 不能远程终止任务。切换前请先到对应的窗口停止任务，避免多个 Agent 同时操作同一份目录，引发冲突。",
+                        externalAgentLabel,
+                      )
+                    : t(
+                        "如果你是在独立窗口手动启动的 Agent，MuseLink 不能远程终止任务。切换前请先到对应的窗口停止任务，避免多个 Agent 同时操作同一份目录，引发冲突。",
+                      )}
+                </div>
               ) : null}
             </div>
           );
@@ -1594,6 +1687,96 @@ export function TaskDetail({
           ) : null}
         </div>
       )}
+
+      {/* 3.5 交接备忘（放在任务目标之后，默认折叠不挤占首屏；不可逆操作在标题行徽标警示） */}
+      {(() => {
+        const failedList = task.failed_attempts ?? [];
+        const effectsList = task.side_effects ?? [];
+        const totalNotes = failedList.length + effectsList.length;
+        if (totalNotes === 0) return null;
+        const hasIrreversible = effectsList.some((item) => item.reversible === false);
+        return (
+          <details
+            key={`notes-${task.task_id}`}
+            className="group min-w-0 rounded-[10px] border border-border/80 bg-card/40 px-3 py-2 text-xs"
+          >
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 font-medium text-muted-foreground select-none hover:text-foreground">
+              <span className="inline-flex items-center gap-1.5">
+                <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
+                <span>{t("交接备忘")}</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                {hasIrreversible ? (
+                  <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                    {t("含不可逆操作")}
+                  </Badge>
+                ) : null}
+                <span className="text-[11px] tabular-nums opacity-75">{totalNotes}</span>
+              </span>
+            </summary>
+            <div className="mt-2 flex flex-col gap-2.5 border-t border-border/60 pt-2">
+              {failedList.length > 0 ? (
+                <div className="flex flex-col gap-1">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    {t("已验证的无效方案")}
+                  </span>
+                  <div className="flex flex-col gap-1">
+                    {failedList.map((item, idx) => (
+                      <div
+                        key={idx}
+                        className="flex flex-col gap-0.5 rounded-md bg-muted/40 px-2.5 py-1.5"
+                      >
+                        <span className="font-medium text-foreground/90">{item.approach}</span>
+                        {item.outcome || item.reason_ruled_out ? (
+                          <span className="text-muted-foreground">
+                            {[item.outcome, item.reason_ruled_out].filter(Boolean).join(" · ")}
+                          </span>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+              {effectsList.length > 0 ? (
+                <div className="flex flex-col gap-1">
+                  <span className="text-[11px] font-medium text-muted-foreground">
+                    {t("代码库外的操作记录")}
+                    <span className="ml-1 font-normal opacity-75">· {t("由 Agent 自报")}</span>
+                  </span>
+                  <div className="flex flex-col gap-1">
+                    {effectsList.map((item, idx) => (
+                      <div
+                        key={idx}
+                        className="flex flex-col gap-1 rounded-md bg-muted/40 px-2.5 py-1.5"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="min-w-0 flex-1 font-medium leading-[17px] text-foreground/90">
+                            {item.action}
+                          </span>
+                          {item.reversible === false ? (
+                            <Badge
+                              variant="warning"
+                              title={t("由 Agent 自报，MuseLink 无法自动回滚或验证仓库外操作")}
+                              className="shrink-0 px-1.5 py-0 text-[10px]"
+                            >
+                              {t("不可逆")}
+                            </Badge>
+                          ) : null}
+                        </div>
+                        {item.target ? (
+                          <code className="w-fit break-all font-mono text-[11px] leading-[15px] text-muted-foreground">
+                            {item.target}
+                          </code>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          </details>
+        );
+      })()}
 
       {/* 4. 非焦点态下的代码结果与历史方案（自动折叠收纳） */}
       {!isResultFocus ? resultSection : null}
@@ -1839,6 +2022,25 @@ export function TaskDetail({
                 <Badge variant={meta.variant} className="w-fit px-2 py-0.5 text-[10px] leading-4">
                   {meta.label}
                 </Badge>
+                {shortCodeLabel ? (
+                  <Badge
+                    variant="outline"
+                    title={t("任务编号 {0}", shortCodeLabel)}
+                    className="px-1.5 py-0.5 font-mono text-[11px] leading-4 tabular-nums"
+                  >
+                    {shortCodeLabel}
+                  </Badge>
+                ) : null}
+                {(task.handoff_count ?? 0) > 0 ? (
+                  <Badge
+                    variant={
+                      (task.handoff_count ?? 0) >= (task.max_handoffs ?? 4) ? "warning" : "outline"
+                    }
+                    className="px-1.5 py-0.5 text-[10px] leading-4 tabular-nums"
+                  >
+                    {t("交接 {0}/{1}", task.handoff_count ?? 0, task.max_handoffs ?? 4)}
+                  </Badge>
+                ) : null}
                 {task.worktree_branch && !task.worktree_cleaned ? (
                   <Badge variant="outline" className="gap-1 px-2 py-0.5 text-[10px] leading-4">
                     <GitBranch className="size-2.5" />
@@ -1947,6 +2149,25 @@ export function TaskDetail({
               <Badge variant={meta.variant} className="px-2 py-0.5 text-[10px] leading-4">
                 {meta.label}
               </Badge>
+              {shortCodeLabel ? (
+                <Badge
+                  variant="outline"
+                  title={t("任务编号 {0}", shortCodeLabel)}
+                  className="px-1.5 py-0.5 font-mono text-[11px] leading-4 tabular-nums"
+                >
+                  {shortCodeLabel}
+                </Badge>
+              ) : null}
+              {(task.handoff_count ?? 0) > 0 ? (
+                <Badge
+                  variant={
+                    (task.handoff_count ?? 0) >= (task.max_handoffs ?? 4) ? "warning" : "outline"
+                  }
+                  className="px-1.5 py-0.5 text-[10px] leading-4 tabular-nums"
+                >
+                  {t("交接 {0}/{1}", task.handoff_count ?? 0, task.max_handoffs ?? 4)}
+                </Badge>
+              ) : null}
               {task.worktree_branch && !task.worktree_cleaned ? (
                 <Badge variant="outline" className="gap-1 px-2 py-0.5 text-[10px] leading-4">
                   <GitBranch className="size-2.5" />

@@ -27,6 +27,11 @@ pub const MIN_TIMEOUT_SEC: u64 = 60;
 pub const MAX_TIMEOUT_SEC: u64 = 7200;
 pub const DEFAULT_MAX_REVISIONS: u32 = 3;
 pub const MAX_ALLOWED_REVISIONS: u32 = 5;
+pub const DEFAULT_MAX_HANDOFFS: u32 = 4;
+pub const MAX_FAILED_ATTEMPTS: usize = 10;
+pub const MAX_SIDE_EFFECTS: usize = 12;
+pub const MAX_UNVERIFIED_ITEMS: usize = 8;
+pub const MAX_CONTEXT_POINTERS: usize = 8;
 pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 600;
 pub const DEFAULT_MAX_ACTIVE_TASKS: usize = 8;
 pub const DEFAULT_MAX_INBOX_HANDOFFS: usize = 32;
@@ -159,6 +164,14 @@ pub struct TaskSpec {
     #[serde(default = "default_max_revisions")]
     pub max_revisions: u32,
     pub idempotency_key: String,
+}
+
+pub fn default_max_handoffs() -> u32 {
+    DEFAULT_MAX_HANDOFFS
+}
+
+pub fn parse_short_code_seq(code: &str) -> Option<u64> {
+    code.strip_prefix("T-")?.parse::<u64>().ok()
 }
 
 fn default_require_plan_review() -> bool {
@@ -521,6 +534,39 @@ pub struct PurgeArchivedOutcome {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FailedAttempt {
+    pub approach: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason_ruled_out: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SideEffectRecord {
+    pub action: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reversible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextPointer {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskResult {
     pub task_id: String,
     pub status: AgentTaskStatus,
@@ -534,6 +580,12 @@ pub struct TaskResult {
     pub verification_runs: Vec<VerificationRun>,
     #[serde(default)]
     pub checklist: Vec<ChecklistItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_attempts: Vec<FailedAttempt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub side_effects: Vec<SideEffectRecord>,
     pub summary: String,
     #[serde(default)]
     pub summary_truncated: bool,
@@ -689,6 +741,16 @@ pub struct PreviousAttempt {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unverified: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pointers: Vec<ContextPointer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_commit: Option<String>,
+    #[serde(default)]
+    pub auto_drafted: bool,
     pub released_by: String,
     pub released_at: String,
     #[serde(default)]
@@ -773,6 +835,18 @@ impl TaskRecord {
 pub struct TaskRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_attempt: Option<PreviousAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_code: Option<String>,
+    /// 任务级累积账本：跨多次交接保留已排除死路，不被单次 previous_attempt 覆盖。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_attempts: Vec<FailedAttempt>,
+    /// 任务级累积账本：跨多次交接保留已执行的外部/系统副作用，防止重复触发。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub side_effects: Vec<SideEffectRecord>,
+    #[serde(default)]
+    pub handoff_count: u32,
+    #[serde(default = "default_max_handoffs")]
+    pub max_handoffs: u32,
     #[serde(default)]
     pub host_restarted_stale: bool,
     #[serde(skip)]
@@ -871,6 +945,8 @@ pub struct TaskApprovalView {
     pub from: TaskEndpoint,
     pub to: TaskEndpoint,
     pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_code: Option<String>,
     pub space_id: String,
     pub title: String,
     pub goal: String,
@@ -891,6 +967,16 @@ pub struct TaskApprovalView {
 pub struct AgentTaskStatusView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_attempt: Option<PreviousAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_attempts: Vec<FailedAttempt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub side_effects: Vec<SideEffectRecord>,
+    #[serde(default)]
+    pub handoff_count: u32,
+    #[serde(default = "default_max_handoffs")]
+    pub max_handoffs: u32,
     #[serde(default)]
     pub host_restarted_stale: bool,
     pub direction: TaskDirection,
@@ -944,6 +1030,16 @@ pub struct AgentTaskStatusView {
 pub struct TaskDetailView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_attempt: Option<PreviousAttempt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_code: Option<String>,
+    #[serde(default)]
+    pub failed_attempts: Vec<FailedAttempt>,
+    #[serde(default)]
+    pub side_effects: Vec<SideEffectRecord>,
+    #[serde(default)]
+    pub handoff_count: u32,
+    #[serde(default = "default_max_handoffs")]
+    pub max_handoffs: u32,
     #[serde(default)]
     pub host_restarted_stale: bool,
     pub direction: TaskDirection,
@@ -1138,4 +1234,149 @@ pub(super) fn clean_relative_paths(
         out.push(trimmed.to_owned());
     }
     Ok(out)
+}
+
+pub(crate) fn clean_failed_attempts(
+    items: Vec<FailedAttempt>,
+    actor: &str,
+    recorded_at: &str,
+) -> Vec<FailedAttempt> {
+    let mut out = Vec::new();
+    for item in items {
+        let approach = sanitize_single_line(&item.approach, 200);
+        if approach.is_empty() {
+            continue;
+        }
+        out.push(FailedAttempt {
+            approach,
+            outcome: sanitize_single_line(&item.outcome, 240),
+            reason_ruled_out: sanitize_single_line(&item.reason_ruled_out, 240),
+            recorded_by: Some(actor.to_owned()),
+            recorded_at: Some(recorded_at.to_owned()),
+        });
+        if out.len() >= MAX_FAILED_ATTEMPTS {
+            break;
+        }
+    }
+    out
+}
+
+pub(crate) fn merge_failed_attempts(
+    existing: &mut Vec<FailedAttempt>,
+    incoming: Vec<FailedAttempt>,
+) {
+    for item in incoming {
+        let key = item.approach.to_ascii_lowercase();
+        if let Some(slot) = existing
+            .iter_mut()
+            .find(|e| e.approach.to_ascii_lowercase() == key)
+        {
+            *slot = item;
+        } else {
+            existing.push(item);
+        }
+    }
+    if existing.len() > MAX_FAILED_ATTEMPTS {
+        let excess = existing.len() - MAX_FAILED_ATTEMPTS;
+        existing.drain(..excess);
+    }
+}
+
+pub(crate) fn clean_side_effects(
+    items: Vec<SideEffectRecord>,
+    actor: &str,
+    recorded_at: &str,
+) -> Vec<SideEffectRecord> {
+    let mut out = Vec::new();
+    for item in items {
+        let action = sanitize_single_line(&item.action, 200);
+        if action.is_empty() {
+            continue;
+        }
+        out.push(SideEffectRecord {
+            action,
+            target: sanitize_single_line(&item.target, 200),
+            reversible: item.reversible,
+            recorded_by: Some(actor.to_owned()),
+            recorded_at: Some(recorded_at.to_owned()),
+        });
+        if out.len() >= MAX_SIDE_EFFECTS {
+            break;
+        }
+    }
+    out
+}
+
+/// 合并外部副作用账本：去重且超出上限时优先保留不可逆条目，避免重复触发高危副作用。
+pub(crate) fn merge_side_effects(
+    existing: &mut Vec<SideEffectRecord>,
+    incoming: Vec<SideEffectRecord>,
+) {
+    for item in incoming {
+        let key = (
+            item.action.to_ascii_lowercase(),
+            item.target.to_ascii_lowercase(),
+        );
+        if let Some(slot) = existing.iter_mut().find(|e| {
+            e.action.to_ascii_lowercase() == key.0 && e.target.to_ascii_lowercase() == key.1
+        }) {
+            // 若曾标为不可逆，不轻易覆盖为可逆。
+            let reversible = if slot.reversible == Some(false) {
+                Some(false)
+            } else {
+                item.reversible.or(slot.reversible)
+            };
+            *slot = SideEffectRecord { reversible, ..item };
+        } else {
+            existing.push(item);
+        }
+    }
+    while existing.len() > MAX_SIDE_EFFECTS {
+        if let Some(idx) = existing.iter().position(|e| e.reversible != Some(false)) {
+            existing.remove(idx);
+        } else {
+            existing.remove(0);
+        }
+    }
+}
+
+pub(crate) fn clean_unverified(items: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in items {
+        let item = sanitize_single_line(&raw, 240);
+        if item.is_empty() {
+            continue;
+        }
+        let key = item.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(item);
+            if out.len() >= MAX_UNVERIFIED_ITEMS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn clean_context_pointers(items: Vec<ContextPointer>) -> Vec<ContextPointer> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for item in items {
+        let path = sanitize_single_line(&item.path, MAX_PATH_ITEM_CHARS).replace('\\', "/");
+        if path.is_empty() {
+            continue;
+        }
+        let key = path.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(ContextPointer {
+                path,
+                note: sanitize_single_line(&item.note, 200),
+            });
+            if out.len() >= MAX_CONTEXT_POINTERS {
+                break;
+            }
+        }
+    }
+    out
 }

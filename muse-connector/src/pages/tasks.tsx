@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent,
+} from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ArrowRight, CheckCircle2, Copy, Info, KeyRound, Settings2, Trash2 } from "lucide-react";
@@ -11,8 +19,10 @@ import { TaskDetail } from "@/components/tasks/task-detail";
 import { TaskTopToolbar } from "@/components/tasks/space-switcher-bar";
 import {
   buildMergeConflictPrompt,
+  getExternalAgentLabel,
   isReverseHandoff,
   isTerminal,
+  mayHaveActiveExternalAgent,
   trashCopy,
 } from "@/components/tasks/task-meta";
 import { TaskSidebar } from "@/components/tasks/task-sidebar";
@@ -69,6 +79,49 @@ export default function TasksPage({
   const [selectedSpaceId, setSelectedSpaceId] = useState<string>("default");
   const [viewMode, setViewMode] = useState<"list" | "canvas">("list");
   const [taskSidebarOpen, setTaskSidebarOpen] = useState(true);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      const raw = Number(window.localStorage.getItem("muselink:task-sidebar-width"));
+      if (Number.isFinite(raw)) {
+        return Math.max(180, Math.min(380, Math.round(raw)));
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 252;
+  });
+  const [resizingSidebar, setResizingSidebar] = useState(false);
+  const sidebarResizeRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const updateSidebarWidth = useCallback((nextW: number) => {
+    const clamped = Math.max(180, Math.min(380, Math.round(nextW)));
+    setSidebarWidth(clamped);
+    try {
+      window.localStorage.setItem("muselink:task-sidebar-width", String(clamped));
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+  const handleListSidebarResizeDown = (e: PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    sidebarResizeRef.current = { startX: e.clientX, startWidth: sidebarWidth };
+    setResizingSidebar(true);
+  };
+  const handleListSidebarResizeMove = (e: PointerEvent<HTMLDivElement>) => {
+    const drag = sidebarResizeRef.current;
+    if (!drag) return;
+    updateSidebarWidth(drag.startWidth + (e.clientX - drag.startX));
+  };
+  const handleListSidebarResizeUp = (e: PointerEvent<HTMLDivElement>) => {
+    const drag = sidebarResizeRef.current;
+    if (!drag) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    sidebarResizeRef.current = null;
+    setResizingSidebar(false);
+  };
   const [canvasFocusRequest, setCanvasFocusRequest] = useState<{
     taskId: string;
     nonce: number;
@@ -116,7 +169,17 @@ export default function TasksPage({
     setBriefNoticeDismissed(isCollabBriefSynced(profileKey));
   }, [profileKey, snap?.revision]);
 
-  const visibleSpaces = useMemo(() => spaces.filter((s) => !s.archived), [spaces]);
+  const visibleSpaces = useMemo(() => {
+    const list = spaces.filter((s) => !s.archived);
+    if (list.length <= 1) return list;
+    const defaultSpace = list.find((s) => s.space_id === "default");
+    if (!defaultSpace) return list;
+    const defaultHasTasks =
+      allTasks.some((item) => !item.archived && item.space_id === "default") ||
+      (defaultSpace.active_tasks ?? 0) > 0;
+    if (defaultHasTasks) return list;
+    return [...list.filter((s) => s.space_id !== "default"), defaultSpace];
+  }, [spaces, allTasks]);
   const visibleSpaceIdSet = useMemo(
     () => new Set(visibleSpaces.map((s) => s.space_id)),
     [visibleSpaces],
@@ -988,30 +1051,55 @@ export default function TasksPage({
           topBar={topToolbarNode}
           sidebar={canvasSidebarNode}
           sidebarOpen={taskSidebarOpen}
+          sidebarWidth={sidebarWidth}
+          onSidebarWidthChange={updateSidebarWidth}
           onCloseSidebar={() => setTaskSidebarOpen(false)}
           inspector={canvasInspectorNode}
         />
       ) : (
         <div className="flex min-h-0 flex-1 overflow-hidden">
           {taskSidebarOpen ? (
-            <TaskSidebar
-              spaces={visibleSpaces}
-              allTasks={visibleActiveTasks}
-              activeSpaceIds={activeSpaceIdSet}
-              selectedSpaceId={selectedSpaceId}
-              selectedTaskId={selectedTask?.task_id ?? null}
-              onSelectSpace={handleSelectSpace}
-              onSelectTask={handleSelectTaskFromTree}
-              onCreateSpace={openCreateSpace}
-              onEditSpaceContext={openEditSpaceContext}
-              onArchiveSpace={handleArchiveSpace}
-              onDeleteSpace={(spaceId) => handleDeleteSpace(spaceId)}
+            <aside
+              style={{ "--sidebar-w": `${sidebarWidth}px` } as CSSProperties}
               className={
                 mobileShowDetail && selectedTask
-                  ? "hidden shrink-0 sm:flex sm:w-[232px] lg:w-[260px]"
-                  : "w-full shrink-0 sm:w-[232px] lg:w-[260px]"
+                  ? "relative hidden h-full min-h-0 shrink-0 sm:flex sm:w-[var(--sidebar-w)]"
+                  : "relative flex h-full min-h-0 w-full shrink-0 sm:w-[var(--sidebar-w)]"
               }
-            />
+            >
+              <TaskSidebar
+                spaces={visibleSpaces}
+                allTasks={visibleActiveTasks}
+                activeSpaceIds={activeSpaceIdSet}
+                selectedSpaceId={selectedSpaceId}
+                selectedTaskId={selectedTask?.task_id ?? null}
+                onSelectSpace={handleSelectSpace}
+                onSelectTask={handleSelectTaskFromTree}
+                onCreateSpace={openCreateSpace}
+                onEditSpaceContext={openEditSpaceContext}
+                onArchiveSpace={handleArchiveSpace}
+                onDeleteSpace={(spaceId) => handleDeleteSpace(spaceId)}
+                className="w-full"
+              />
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label={t("拖动调整任务空间栏宽度")}
+                onPointerDown={handleListSidebarResizeDown}
+                onPointerMove={handleListSidebarResizeMove}
+                onPointerUp={handleListSidebarResizeUp}
+                onPointerCancel={handleListSidebarResizeUp}
+                className="group absolute inset-y-0 right-0 z-20 hidden w-2 cursor-col-resize select-none sm:block"
+              >
+                <span
+                  className={
+                    resizingSidebar
+                      ? "pointer-events-none absolute inset-y-0 right-0 w-px bg-resize-border transition-colors"
+                      : "pointer-events-none absolute inset-y-0 right-0 w-px bg-transparent transition-colors group-hover:bg-resize-border"
+                  }
+                />
+              </div>
+            </aside>
           ) : null}
           <TaskDetail
             task={selectedTask}
@@ -1148,13 +1236,45 @@ export default function TasksPage({
           </DialogHeader>
           {requeueDialog ? (
             <div className="flex flex-col gap-3">
-              {selectedCliRun?.state !== "starting" && selectedCliRun?.state !== "running" ? (
-                <div className="rounded-md border border-status-warning/35 bg-banner-sandbox-bg/20 px-3 py-2 text-xs leading-relaxed text-status-warning">
-                  {t(
-                    "若当前 Agent 是在外部窗口手动运行的，MuseLink 无法远程中止它；确认更换后请先在原窗口点击停止，避免两个 Agent 同时写入同一副本目录。",
-                  )}
+              {(requeueDialog.task.handoff_count ?? 0) > 0 ? (
+                <div className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+                  {(requeueDialog.task.handoff_count ?? 0) >=
+                  (requeueDialog.task.max_handoffs ?? 4)
+                    ? t(
+                        "当前已交接 {0}/{1} 次（已达上限）；确认更换后将手动放行并重新开放接取。",
+                        requeueDialog.task.handoff_count ?? 0,
+                        requeueDialog.task.max_handoffs ?? 4,
+                      )
+                    : t(
+                        "当前已交接 {0}/{1} 次。",
+                        requeueDialog.task.handoff_count ?? 0,
+                        requeueDialog.task.max_handoffs ?? 4,
+                      )}
                 </div>
               ) : null}
+              {(() => {
+                const requeueCliRun =
+                  (cliRunner?.runs ?? []).find((r) => r.task_id === requeueDialog.task.task_id) ??
+                  null;
+                const managedCliActive =
+                  requeueCliRun?.state === "starting" || requeueCliRun?.state === "running";
+                if (!mayHaveActiveExternalAgent(requeueDialog.task, managedCliActive)) {
+                  return null;
+                }
+                const externalAgentLabel = getExternalAgentLabel(requeueDialog.task);
+                return (
+                  <div className="rounded-md border border-status-warning/35 bg-banner-sandbox-bg/20 px-3 py-2 text-xs leading-relaxed text-status-warning">
+                    {externalAgentLabel
+                      ? t(
+                          "如果你是在独立窗口手动启动的 {0}，MuseLink 不能远程终止任务。切换前请先到对应的窗口停止任务，避免多个 Agent 同时操作同一份目录，引发冲突。",
+                          externalAgentLabel,
+                        )
+                      : t(
+                          "如果你是在独立窗口手动启动的 Agent，MuseLink 不能远程终止任务。切换前请先到对应的窗口停止任务，避免多个 Agent 同时操作同一份目录，引发冲突。",
+                        )}
+                  </div>
+                );
+              })()}
               <Field className="gap-1.5">
                 <FieldLabel htmlFor="requeue-handoff-note">{t("交接备注（选填）")}</FieldLabel>
                 <textarea
