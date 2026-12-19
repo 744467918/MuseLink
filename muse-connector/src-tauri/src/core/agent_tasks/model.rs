@@ -476,6 +476,10 @@ pub struct GitEvidence {
     pub diff_stat: String,
     #[serde(default)]
     pub drift_warnings: Vec<String>,
+    /// 仅内存态标记：区分「Git 仓库可用且本次所需 status/diff 子命令全部成功（包括合法空差异）」
+    /// 与「能定位仓库但索引/差异命令失败」，避免采集失败时误将已封存的历史改动清空。
+    #[serde(skip)]
+    pub collection_complete: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

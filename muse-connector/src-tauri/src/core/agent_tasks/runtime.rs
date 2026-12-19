@@ -6410,6 +6410,83 @@ mod tests {
         );
         assert!(matches!(sat_err, Err(TaskError::Conflict(_))));
 
+        // --- Scenario D (3.3 index unreadable): when .git/index is temporarily unreadable on Windows,
+        //     desktop resume MUST preserve historical head_commit, changed_files, and diff_stat across reload ---
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let mut req_d = sample_req("r2-index-locked", Some(WorkspaceMode::Inplace));
+            req_d.require_plan_review = false;
+            let (_, task_d) = reloaded
+                .submit_task(&principal, req_d, "127.0.0.1")
+                .unwrap();
+            for hop in 1..=4 {
+                let mut w = worker();
+                w.worker_id = format!("r2-d-{hop}");
+                reloaded.claim_task(&task_d.task_id, w, None).unwrap();
+                if hop == 4 {
+                    std::fs::write(
+                        project_dir.join("src/app.rs"),
+                        "fn main() { /* locked */ }\n",
+                    )
+                    .unwrap();
+                }
+                reloaded
+                    .release_claim_with_details(
+                        &task_d.task_id,
+                        &format!("r2-d-{hop}"),
+                        "hop",
+                        ReleaseDetails::default(),
+                    )
+                    .unwrap();
+            }
+            let esc_d = reloaded.get_task_detail(&task_d.task_id).unwrap();
+            assert_eq!(esc_d.status, AgentTaskStatus::EscalatedToUser);
+            let prev_d_before = esc_d.previous_attempt.as_ref().unwrap();
+            assert!(
+                prev_d_before
+                    .changed_files
+                    .iter()
+                    .any(|f| f == "src/app.rs")
+            );
+            assert!(!prev_d_before.diff_stat.is_empty());
+
+            // Hold an exclusive handle on .git/index so rev-parse succeeds while git status/diff fail.
+            let index_guard = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(project_dir.join(".git").join("index"))
+                .unwrap();
+            reloaded
+                .requeue_task_with_progress_checked(
+                    &task_d.task_id,
+                    "desktop:local",
+                    "resume while index locked",
+                    None,
+                    Some(esc_d.last_change_seq),
+                )
+                .unwrap();
+            drop(index_guard);
+
+            // Reload from disk and claim as worker 5: historical changed_files & diff_stat must remain intact.
+            let (reloaded_access2, _) = AccessRuntime::open(&profile);
+            let reloaded2 = AgentTaskRuntime::new(
+                &home,
+                true,
+                WorkspaceMode::Inplace,
+                AgentTaskInboxMode::NotifyDirect,
+                reloaded_access2,
+            );
+            let mut wd5 = worker();
+            wd5.worker_id = "r2-d-5".into();
+            let claim_d5 = reloaded2.claim_task(&task_d.task_id, wd5, None).unwrap();
+            let prev_d5 = claim_d5.previous_attempt.as_ref().unwrap();
+            assert_eq!(prev_d5.head_commit, prev_d_before.head_commit);
+            assert!(prev_d5.changed_files.iter().any(|f| f == "src/app.rs"));
+            assert_eq!(prev_d5.diff_stat, prev_d_before.diff_stat);
+        }
+
         let _ = std::fs::remove_dir_all(base);
     }
 }

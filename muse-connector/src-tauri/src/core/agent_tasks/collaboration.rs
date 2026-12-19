@@ -478,7 +478,7 @@ impl AgentTaskRuntime {
                     prev.pointers = pointers;
                 }
                 prev.worktree_preserved = worktree_preserved;
-                if evidence.git_available {
+                if evidence.git_available && evidence.collection_complete {
                     prev.head_commit = evidence.head_commit;
                     prev.changed_files = evidence.task_changed_files;
                     prev.diff_stat = evidence.diff_stat;

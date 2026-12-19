@@ -242,9 +242,11 @@ pub fn collect_git_evidence(
 
     let branch = git_stdout_trimmed(effective_cwd, &["rev-parse", "--abbrev-ref", "HEAD"]);
     let head_commit = git_stdout_trimmed(effective_cwd, &["rev-parse", "--short=12", "HEAD"]);
-    let current_dirty = git_cmd(effective_cwd, &["status", "--porcelain=v1", "-uall"])
+    let status_out = git_cmd(effective_cwd, &["status", "--porcelain=v1", "-uall"])
         .ok()
-        .filter(|o| o.status.success())
+        .filter(|o| o.status.success());
+    let mut collection_complete = status_out.is_some();
+    let current_dirty = status_out
         .map(|o| parse_porcelain_paths(&o.stdout))
         .unwrap_or_default();
 
@@ -280,14 +282,30 @@ pub fn collect_git_evidence(
                     committed_files.insert(p);
                 }
             }
+        } else {
+            collection_complete = false;
         }
-        if let Some(stat) = git_stdout_trimmed(effective_cwd, &["diff", "--stat", &range]) {
-            diff_stat_parts.push(stat);
+        if let Ok(stat_out) = git_cmd(effective_cwd, &["diff", "--stat", &range])
+            && stat_out.status.success()
+        {
+            let stat = String::from_utf8_lossy(&stat_out.stdout).trim().to_owned();
+            if !stat.is_empty() {
+                diff_stat_parts.push(stat);
+            }
+        } else {
+            collection_complete = false;
         }
     }
 
-    if let Some(wt_stat) = git_stdout_trimmed(effective_cwd, &["diff", "--stat"]) {
-        diff_stat_parts.push(format!("(uncommitted)\n{wt_stat}"));
+    if let Ok(wt_out) = git_cmd(effective_cwd, &["diff", "--stat"])
+        && wt_out.status.success()
+    {
+        let wt_stat = String::from_utf8_lossy(&wt_out.stdout).trim().to_owned();
+        if !wt_stat.is_empty() {
+            diff_stat_parts.push(format!("(uncommitted)\n{wt_stat}"));
+        }
+    } else {
+        collection_complete = false;
     }
 
     // Separate task changes from preexisting dirty files.
@@ -340,6 +358,7 @@ pub fn collect_git_evidence(
         out_of_scope_paths_touched,
         diff_stat: diff_stat_parts.join("\n"),
         drift_warnings,
+        collection_complete,
     }
 }
 
