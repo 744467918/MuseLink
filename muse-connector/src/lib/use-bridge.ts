@@ -150,6 +150,8 @@ export interface PreviousAttempt {
   diff_stat: string;
   worktree_preserved: boolean;
 }
+export type AgentTaskRole = "assistant_only" | "dispatch_only" | "full_collab";
+
 export interface AgentTokenScopes {
   search: boolean;
   read: boolean;
@@ -168,6 +170,8 @@ export interface AgentTokenView {
   enabled: boolean;
   scopes: AgentTokenScopes;
   agent_task_inbox_mode?: AgentTaskInboxMode;
+  agent_task_role?: AgentTaskRole;
+  require_task_approval?: boolean;
   roots: string[] | null;
   created_at: string;
   last_used_at: string | null;

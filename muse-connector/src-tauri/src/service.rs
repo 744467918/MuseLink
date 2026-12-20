@@ -1101,6 +1101,7 @@ impl ServiceController {
                     scopes: crate::core::agent_tokens::AgentTokenScopes::default(),
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 })
                 .await?;
             Ok(())
@@ -5659,6 +5660,7 @@ mod tests {
                     },
                     agent_task_inbox_mode: Default::default(),
                     roots: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -7349,6 +7351,7 @@ mod tests {
                 scopes: AgentTokenScopes::default(),
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -7358,6 +7361,7 @@ mod tests {
                 scopes: AgentTokenScopes::default(),
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -7373,6 +7377,7 @@ mod tests {
                 },
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -7675,6 +7680,7 @@ mod tests {
                 },
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -8060,6 +8066,7 @@ mod tests {
                 },
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -8261,6 +8268,7 @@ mod tests {
             },
             roots: None,
             agent_task_inbox_mode: Default::default(),
+            ..Default::default()
         };
         let tok_a = controller
             .create_agent_token(make_token("muse-a"))
@@ -8689,6 +8697,7 @@ mod tests {
                 },
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -8704,6 +8713,7 @@ mod tests {
                 },
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -9024,6 +9034,7 @@ mod tests {
                 scopes: crate::core::agent_tokens::AgentTokenScopes::default(),
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -9185,6 +9196,7 @@ mod tests {
                 scopes: crate::core::agent_tokens::AgentTokenScopes::default(),
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -9194,6 +9206,7 @@ mod tests {
                 scopes: crate::core::agent_tokens::AgentTokenScopes::default(),
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -9666,6 +9679,7 @@ mod tests {
                 scopes: crate::core::agent_tokens::AgentTokenScopes::default(),
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -9908,6 +9922,7 @@ mod tests {
                 },
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -10063,6 +10078,7 @@ mod tests {
                 },
                 roots: None,
                 agent_task_inbox_mode: Default::default(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -10403,6 +10419,7 @@ mod tests {
                     },
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
             )
             .await

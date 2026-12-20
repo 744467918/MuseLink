@@ -3564,6 +3564,7 @@ mod tests {
                     },
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 true,
                 |_| {},
@@ -3645,6 +3646,7 @@ mod tests {
                     },
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 true,
                 |_| {},
@@ -3768,6 +3770,7 @@ mod tests {
                 exec: true,
                 agent_tasks: false,
             },
+            ..Default::default()
         };
         let shell_mode = if cfg!(windows) {
             ExecMode::Cmd

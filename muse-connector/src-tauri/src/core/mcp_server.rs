@@ -1253,6 +1253,7 @@ mod tests {
             },
             agent_task_inbox_mode: AgentTaskInboxMode::NotifyDirect,
             roots: None,
+            ..Default::default()
         };
         let (_, submitted) = rt
             .submit_task(
@@ -1590,6 +1591,7 @@ mod tests {
             },
             agent_task_inbox_mode: AgentTaskInboxMode::NotifyDirect,
             roots: None,
+            ..Default::default()
         };
         let (_, submitted) = rt
             .submit_task(
@@ -2043,6 +2045,7 @@ mod tests {
             },
             agent_task_inbox_mode: AgentTaskInboxMode::NotifyDirect,
             roots: None,
+            ..Default::default()
         };
         let (_, task) = rt
             .submit_task(

@@ -17,9 +17,10 @@ use super::access::{
     protected_path, reject_reparse_ancestors,
 };
 use super::agent_tokens::{
-    self, AGENT_TOKENS_FILE, AgentPrincipal, AgentTokenDraft, AgentTokenRecord, AgentTokenUpdate,
-    AgentTokenView, ClientIdentityResult, IdentityRateLimiter, IdentityUpdateError,
-    IssuedAgentToken, LEGACY_AGENT_TOKEN_FILE, LoadedAgentToken, MAX_AGENT_TOKENS,
+    self, AGENT_TOKENS_FILE, AgentPrincipal, AgentTaskRole, AgentTokenDraft, AgentTokenRecord,
+    AgentTokenUpdate, AgentTokenView, ClientIdentityResult, IdentityRateLimiter,
+    IdentityUpdateError, IssuedAgentToken, LEGACY_AGENT_TOKEN_FILE, LoadedAgentToken,
+    MAX_AGENT_TOKENS,
 };
 use super::audit::now_iso;
 use super::config::BridgeConfig;
@@ -730,10 +731,16 @@ impl AccessRuntime {
             });
         let effective_agent_tasks = record.enabled
             && principal.allows_agent_tasks()
-            && write_roots.iter().any(|(alias, path)| {
-                !policy.is_some_and(|p| p.is_network_root_entry(alias, path))
-                    && read_roots.get(alias) == Some(path)
-            });
+            && if record.agent_task_role == AgentTaskRole::AssistantOnly {
+                read_roots.iter().any(|(alias, path)| {
+                    !policy.is_some_and(|p| p.is_network_root_entry(alias, path))
+                })
+            } else {
+                write_roots.iter().any(|(alias, path)| {
+                    !policy.is_some_and(|p| p.is_network_root_entry(alias, path))
+                        && read_roots.get(alias) == Some(path)
+                })
+            };
         let mut union = BTreeSet::new();
         for alias in search_roots
             .keys()
@@ -782,6 +789,8 @@ impl AccessRuntime {
             enabled: record.enabled,
             scopes: record.scopes,
             agent_task_inbox_mode: record.agent_task_inbox_mode,
+            agent_task_role: record.agent_task_role,
+            require_task_approval: record.require_task_approval,
             roots: record
                 .roots
                 .as_ref()
@@ -958,6 +967,8 @@ impl AccessRuntime {
             enabled: true,
             scopes: draft.scopes,
             agent_task_inbox_mode: draft.agent_task_inbox_mode,
+            agent_task_role: draft.agent_task_role,
+            require_task_approval: draft.require_task_approval,
             roots,
             created_at: now_iso(),
             last_used_at: None,
@@ -1026,6 +1037,8 @@ impl AccessRuntime {
             entry.record.enabled = update.enabled;
             entry.record.scopes = update.scopes;
             entry.record.agent_task_inbox_mode = update.agent_task_inbox_mode;
+            entry.record.agent_task_role = update.agent_task_role;
+            entry.record.require_task_approval = update.require_task_approval;
             entry.record.roots = roots;
             let updated_record = entry.record.clone();
             agent_tokens::save_store(&self.agent_tokens_path, &next)
@@ -3934,6 +3947,7 @@ mod tests {
                     scopes: AgentTokenScopes::default(),
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 false,
                 |secret| redaction = secret.into(),
@@ -4567,6 +4581,7 @@ mod tests {
                     },
                     roots: Some(BTreeSet::from(["workspace/frontend".into()])),
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 false,
                 |_| {},
@@ -4720,6 +4735,7 @@ mod tests {
                     },
                     roots: Some(BTreeSet::from(["orders".into()])),
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 true,
                 |_| {},
@@ -4769,6 +4785,7 @@ mod tests {
                     },
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 true,
                 |_| {},
@@ -4846,6 +4863,7 @@ mod tests {
                     },
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 true,
                 |_| {},
@@ -5031,6 +5049,7 @@ mod tests {
                     },
                     roots: Some(BTreeSet::from(["work/allowed".into()])),
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 false,
                 |_| {},
@@ -5049,6 +5068,7 @@ mod tests {
                     },
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 false,
                 |_| {},
@@ -5132,6 +5152,7 @@ mod tests {
                     },
                     roots: Some(std::collections::BTreeSet::from(["work/sub".into()])),
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 false,
                 |_| {},
@@ -5214,6 +5235,7 @@ mod tests {
                     },
                     roots: Some(std::collections::BTreeSet::from(["work/sub_a".into()])),
                     agent_task_inbox_mode: super::agent_tokens::AgentTaskInboxMode::StrictApproval,
+                    ..Default::default()
                 },
                 false,
                 |_| {},
@@ -5897,6 +5919,7 @@ mod tests {
                     },
                     roots: Some(BTreeSet::from(["nas".into()])),
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 true,
                 |_| {},

@@ -1423,6 +1423,7 @@ async fn agent_roots(State(state): State<ApiState>, request: Request) -> Respons
         Some(json!({
             "exec": exec.as_ref().is_some_and(|e| e.available_for(principal)),
             "agent_tasks": tasks_available,
+            "agent_task_role": tasks_available.then_some(principal.agent_task_role),
             "agent_task_modes": if tasks_available { json!(["mcp_desktop"]) } else { json!([]) },
             "agent_worktree_supported": tasks_available,
             "logs": true,
@@ -2827,6 +2828,38 @@ async fn agent_task_reply(
         let Some(tasks) = state.agent_tasks_for(&principal) else {
             return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
         };
+        use super::agent_tasks::model::AgentTaskReplyAction;
+        match req.action {
+            AgentTaskReplyAction::Advise | AgentTaskReplyAction::Comment => {}
+            AgentTaskReplyAction::Answer | AgentTaskReplyAction::Requeue => {
+                if !principal.agent_task_role.allows_requeue_or_answer() {
+                    return task_error_response(
+                        &state,
+                        &parts,
+                        Some(&task_id),
+                        TaskError::Forbidden(
+                            "token role is assistant_only; cannot modify task workflow".to_owned(),
+                        ),
+                    );
+                }
+            }
+            AgentTaskReplyAction::ApprovePlan
+            | AgentTaskReplyAction::RejectPlan
+            | AgentTaskReplyAction::Accept
+            | AgentTaskReplyAction::RequestRevision => {
+                if !principal.agent_task_role.allows_decisions() {
+                    return task_error_response(
+                        &state,
+                        &parts,
+                        Some(&task_id),
+                        TaskError::Forbidden(
+                            "token role does not permit plan or review decisions; confirm on desktop"
+                                .to_owned(),
+                        ),
+                    );
+                }
+            }
+        }
         let actor = format!("muse:{}", principal.display_label());
         match tasks.reply_task(Some(&principal.token_id), &actor, &task_id, req) {
             Ok(view) => exec_no_store_response(200, &view),
@@ -2858,6 +2891,16 @@ async fn agent_task_cancel(
         let Some(tasks) = state.agent_tasks_for(&principal) else {
             return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
         };
+        if !principal.agent_task_role.allows_cancel() {
+            return task_error_response(
+                &state,
+                &parts,
+                Some(&task_id),
+                TaskError::Forbidden(
+                    "token role is assistant_only and cannot cancel tasks".to_owned(),
+                ),
+            );
+        }
         let actor = format!("muse:{}", principal.display_label());
         match tasks.cancel_task(
             Some(&principal.token_id),
@@ -5678,6 +5721,7 @@ mod tests {
                     },
                     roots: Some(["work".into()].into()),
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 false,
                 |s| e.state.audit().protect_secret(s),
@@ -5691,6 +5735,7 @@ mod tests {
                     scopes: AgentTokenScopes::default(),
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 false,
                 |s| e.state.audit().protect_secret(s),
@@ -6096,6 +6141,7 @@ mod tests {
                     scopes: AgentTokenScopes::default(),
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 false,
                 |s| {
@@ -6119,6 +6165,7 @@ mod tests {
                     },
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 false,
                 |s| {
@@ -7567,6 +7614,7 @@ mod tests {
                     },
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 false,
                 || {},
@@ -7677,6 +7725,7 @@ mod tests {
                     },
                     roots: None,
                     agent_task_inbox_mode: Default::default(),
+                    ..Default::default()
                 },
                 false,
                 move || {
@@ -7697,5 +7746,266 @@ mod tests {
 
         // Subsequent fresh request from the still-valid token without `agent_tasks` scope returns 403.
         e.http(&a, &format!("/{task_id}"), None, 403).await;
+    }
+
+    #[tokio::test]
+    async fn tier3_m7_agent_task_roles_and_per_token_approval_lock() {
+        use crate::core::agent_tasks::{
+            PlanSubmitInput, ResultSubmitInput, model::AgentTaskReplyAction,
+        };
+        use crate::core::agent_tokens::{
+            AgentTaskRole, AgentTokenDraft, AgentTokenRecord, AgentTokenScopes, AgentTokenUpdate,
+        };
+        let e = CollaborationEnv::new();
+        let access = e.env.state.access().unwrap().clone();
+
+        // 1. AssistantOnly token with ZERO file write permission (read-only) can observe & advise,
+        //    but is hard-blocked (403) from dispatch, answer, approve_plan, accept, requeue, and cancel.
+        let assistant_issued = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "Project Assistant".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: false,
+                        exec: false,
+                        agent_tasks: true,
+                    },
+                    agent_task_role: AgentTaskRole::AssistantOnly,
+                    ..Default::default()
+                },
+                false,
+                |_| {},
+            )
+            .unwrap();
+        assert!(assistant_issued.token.effective_agent_tasks);
+        assert!(!assistant_issued.token.effective_write);
+        let assistant_secret = assistant_issued.secret;
+
+        // /agent/v1/roots exposes agent_task_role = "assistant_only"
+        let roots_resp = e
+            .env
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/agent/v1/roots")
+                    .header(header::AUTHORIZATION, format!("Bearer {assistant_secret}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(roots_resp.status(), StatusCode::OK);
+        let roots_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(roots_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(roots_json["agent_tasks"], true);
+        assert_eq!(roots_json["agent_task_role"], "assistant_only");
+
+        // AssistantOnly can read list/spaces/feed, but CANNOT dispatch (403).
+        e.http(&assistant_secret, "/spaces", None, 200).await;
+        e.http(&assistant_secret, "/feed?decisions_only=1", None, 200)
+            .await;
+        e.http(
+            &assistant_secret,
+            "",
+            Some(json!({
+                "title": "Blocked assistant dispatch",
+                "goal": "Should fail with 403",
+                "root": "work",
+                "cwd": "repo",
+                "acceptance_criteria": ["nope"],
+                "out_of_scope": ["none"],
+                "idempotency_key": "m7-assistant-blocked"
+            })),
+            403,
+        )
+        .await;
+
+        // 2. DispatchOnly token with require_task_approval=true:
+        //    - Forces AwaitingApproval even under global NotifyDirect!
+        //    - After desktop approves & worker submits plan, DispatchOnly can advise/comment/answer/cancel,
+        //      but approve_plan / reject_plan / accept / request_revision are 403 Forbidden!
+        let dispatch_issued = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "Controlled Dispatcher".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: true,
+                        exec: false,
+                        agent_tasks: true,
+                    },
+                    agent_task_role: AgentTaskRole::DispatchOnly,
+                    require_task_approval: true,
+                    ..Default::default()
+                },
+                false,
+                |_| {},
+            )
+            .unwrap();
+        let dispatch_secret = dispatch_issued.secret;
+        let created = e
+            .http(
+                &dispatch_secret,
+                "",
+                Some(json!({
+                    "title": "DispatchOnly strict task",
+                    "goal": "Verify decision lock",
+                    "root": "work",
+                    "cwd": "repo",
+                    "acceptance_criteria": ["works"],
+                    "out_of_scope": ["unrelated"],
+                    "require_plan_review": true,
+                    "workspace_mode": "inplace",
+                    "idempotency_key": "m7-dispatch-strict"
+                })),
+                202,
+            )
+            .await;
+        assert_eq!(created["status"], "awaiting_approval");
+        let task_id = created["task_id"].as_str().unwrap().to_owned();
+
+        // Desktop approves -> Queued -> Worker claims & submits plan -> AwaitingPlanReview.
+        let rt = e.env.state.agent_tasks().unwrap();
+        rt.decide_approval(&task_id, true, "desktop:local", None)
+            .unwrap();
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id": &task_id, "worker_id": "w-m7-1", "worker_kind": "codex"}),
+            true,
+        )
+        .await;
+        rt.submit_plan(
+            &task_id,
+            "w-m7-1",
+            PlanSubmitInput {
+                summary: "Small safe plan".into(),
+                files_to_touch: vec!["src/main.rs".into()],
+                risks: vec![],
+            },
+        )
+        .unwrap();
+
+        // DispatchOnly CAN post advise (200), but CANNOT approve_plan or reject_plan (403).
+        e.http(
+            &dispatch_secret,
+            &format!("/{task_id}/reply"),
+            Some(json!({
+                "action": "advise",
+                "stance": "support",
+                "message": "Looks aligned with guardrails"
+            })),
+            200,
+        )
+        .await;
+        e.http(
+            &dispatch_secret,
+            &format!("/{task_id}/reply"),
+            Some(json!({"action": "approve_plan"})),
+            403,
+        )
+        .await;
+        e.http(
+            &dispatch_secret,
+            &format!("/{task_id}/reply"),
+            Some(json!({"action": "reject_plan", "message": "nope"})),
+            403,
+        )
+        .await;
+
+        // Desktop approves plan -> worker submits result -> DispatchOnly CANNOT accept or request_revision (403).
+        rt.reply_task(
+            None,
+            "desktop:local",
+            &task_id,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::ApprovePlan,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        rt.submit_result(
+            &task_id,
+            "w-m7-1",
+            ResultSubmitInput {
+                summary: "Implemented".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        e.http(
+            &dispatch_secret,
+            &format!("/{task_id}/reply"),
+            Some(json!({"action": "accept"})),
+            403,
+        )
+        .await;
+        e.http(
+            &dispatch_secret,
+            &format!("/{task_id}/reply"),
+            Some(json!({"action": "request_revision", "message": "fix"})),
+            403,
+        )
+        .await;
+
+        // 3. Downgrade existing token to AssistantOnly -> verify reply(advise) still succeeds (200)
+        //    while reply(answer/requeue) and cancel return 403!
+        access
+            .update_agent_token_and_reconcile(
+                &dispatch_issued.token.id,
+                AgentTokenUpdate {
+                    note: "Downgraded Assistant".into(),
+                    enabled: true,
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: false,
+                        exec: false,
+                        agent_tasks: true,
+                    },
+                    agent_task_role: AgentTaskRole::AssistantOnly,
+                    require_task_approval: false,
+                    ..Default::default()
+                },
+                false,
+                || {},
+            )
+            .unwrap();
+        e.http(
+            &dispatch_secret,
+            &format!("/{task_id}/reply"),
+            Some(json!({"action": "advise", "stance": "caution", "message": "Check diff"})),
+            200,
+        )
+        .await;
+        e.http(
+            &dispatch_secret,
+            &format!("/{task_id}/reply"),
+            Some(json!({"action": "requeue", "message": "switch"})),
+            403,
+        )
+        .await;
+        e.http(
+            &dispatch_secret,
+            &format!("/{task_id}/cancel"),
+            Some(json!({"reason": "abort"})),
+            403,
+        )
+        .await;
+
+        // 4. Legacy AgentTokenRecord JSON without agent_task_role / require_task_approval deserializes to FullCollab + false.
+        let legacy: AgentTokenRecord = serde_json::from_str(
+            r#"{"id":"tok_leg","token_hash":"0000000000000000000000000000000000000000000000000000000000000000","token_hint":"mfa_***","enabled":true,"scopes":{"search":true,"read":true,"write":true,"exec":false,"agent_tasks":true},"created_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.agent_task_role, AgentTaskRole::FullCollab);
+        assert!(!legacy.require_task_approval);
     }
 }

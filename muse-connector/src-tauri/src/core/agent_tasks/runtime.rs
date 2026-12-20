@@ -27,7 +27,7 @@ use tokio::sync::watch;
 
 use super::super::access::{ERR_NOT_AUTHORIZED, ERR_PROTECTED, Operation};
 use super::super::access_runtime::AccessRuntime;
-use super::super::agent_tokens::{AgentPrincipal, AgentTaskInboxMode};
+use super::super::agent_tokens::{AgentPrincipal, AgentTaskInboxMode, AgentTaskRole};
 use super::super::audit::{AuditEntry, now_iso};
 use super::super::token;
 use super::git_ops;
@@ -667,6 +667,12 @@ impl AgentTaskRuntime {
             .access
             .agent_roots_for(principal, Operation::Read)
             .unwrap_or_default();
+        if principal.agent_task_role == AgentTaskRole::AssistantOnly {
+            return read_roots.iter().any(|(alias, path)| {
+                !self.access.is_network_root_alias(alias)
+                    && !super::super::access::is_network_path(path)
+            });
+        }
         let write_roots = self
             .access
             .agent_roots_for(principal, Operation::Write)
@@ -1443,6 +1449,11 @@ impl AgentTaskRuntime {
         if !self.available_for(principal) {
             return Err(TaskError::Disabled);
         }
+        if !principal.agent_task_role.allows_dispatch() {
+            return Err(TaskError::Forbidden(
+                "token role is assistant_only and cannot dispatch tasks".to_owned(),
+            ));
+        }
         let timeout_omitted = req.timeout_sec.is_none();
         let revisions_omitted = req.max_revisions.is_none();
         let mut spec = req.validate().map_err(TaskError::Invalid)?;
@@ -1665,7 +1676,8 @@ impl AgentTaskRuntime {
         let now = now_iso();
         let now_ms = chrono::Utc::now().timestamp_millis();
 
-        let direct_inbox = st.inbox_mode == AgentTaskInboxMode::NotifyDirect;
+        let direct_inbox =
+            st.inbox_mode == AgentTaskInboxMode::NotifyDirect && !principal.require_task_approval;
         let (initial_status, terminal_reason) = if direct_inbox {
             st.gate(
                 &spec.depends_on,
@@ -5120,6 +5132,7 @@ mod tests {
             },
             agent_task_inbox_mode: inbox_mode,
             roots: None,
+            ..Default::default()
         };
         (base, project_dir, rt, principal)
     }
@@ -6670,6 +6683,7 @@ mod tests {
                     },
                     agent_task_inbox_mode: AgentTaskInboxMode::NotifyDirect,
                     roots: None,
+                    ..Default::default()
                 },
                 false,
                 |_| {},
@@ -7119,6 +7133,7 @@ mod tests {
                     },
                     agent_task_inbox_mode: AgentTaskInboxMode::NotifyDirect,
                     roots: None,
+                    ..Default::default()
                 },
                 false,
                 |_| {},
