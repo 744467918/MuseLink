@@ -937,6 +937,7 @@ pub(crate) enum AutoStartError {
 
 type PostExitCheckFn =
     Arc<dyn Fn(&str, LocalCliTool, Option<&str>) -> Option<String> + Send + Sync>;
+type AbnormalExitFn = Arc<dyn Fn(&str, LocalCliTool, Option<i32>, Option<&str>) + Send + Sync>;
 
 struct ActiveRun {
     cancel_tx: Option<oneshot::Sender<()>>,
@@ -957,6 +958,7 @@ pub(crate) struct CliRunner {
     on_change: Arc<dyn Fn() + Send + Sync>,
     on_finished: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     post_exit_check: Arc<Mutex<Option<PostExitCheckFn>>>,
+    on_abnormal_exit: Arc<Mutex<Option<AbnormalExitFn>>>,
 }
 
 impl CliRunner {
@@ -976,6 +978,7 @@ impl CliRunner {
             on_change,
             on_finished: Arc::new(Mutex::new(None)),
             post_exit_check: Arc::new(Mutex::new(None)),
+            on_abnormal_exit: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -985,6 +988,10 @@ impl CliRunner {
 
     pub(crate) fn set_post_exit_check(&self, cb: PostExitCheckFn) {
         *self.post_exit_check.lock().unwrap() = Some(cb);
+    }
+
+    pub(crate) fn set_on_abnormal_exit(&self, cb: AbnormalExitFn) {
+        *self.on_abnormal_exit.lock().unwrap() = Some(cb);
     }
 
     pub(crate) fn active_count(&self) -> usize {
@@ -1253,6 +1260,7 @@ impl CliRunner {
         let on_change = self.on_change.clone();
         let on_finished = self.on_finished.clone();
         let post_exit_check = self.post_exit_check.clone();
+        let on_abnormal_exit = self.on_abnormal_exit.clone();
         let invocation = build_cli_invocation(tool, &executable, permission_mode);
 
         tauri::async_runtime::spawn(async move {
@@ -1261,6 +1269,7 @@ impl CliRunner {
                 on_change,
                 on_finished,
                 post_exit_check,
+                on_abnormal_exit,
                 task_id,
                 tool,
                 invocation,
@@ -1354,6 +1363,7 @@ async fn run_managed_cli(
     on_change: Arc<dyn Fn() + Send + Sync>,
     on_finished: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     post_exit_check: Arc<Mutex<Option<PostExitCheckFn>>>,
+    on_abnormal_exit: Arc<Mutex<Option<AbnormalExitFn>>>,
     task_id: String,
     tool: LocalCliTool,
     invocation: CliInvocation,
@@ -1566,6 +1576,15 @@ async fn run_managed_cli(
                 started_instant.elapsed(),
                 output_tail.as_deref(),
             );
+            let abnormal_cb = on_abnormal_exit.lock().unwrap().clone();
+            if let Some(cb) = abnormal_cb {
+                let tid = task_id.clone();
+                let err_copy = err_msg.clone();
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    cb(&tid, tool, code, Some(&err_copy));
+                })
+                .await;
+            }
             finish_run(
                 &inner,
                 &on_change,
@@ -1578,6 +1597,16 @@ async fn run_managed_cli(
             );
         }
         None => {
+            let err_msg = "failed to wait for CLI process".to_owned();
+            let abnormal_cb = on_abnormal_exit.lock().unwrap().clone();
+            if let Some(cb) = abnormal_cb {
+                let tid = task_id.clone();
+                let err_copy = err_msg.clone();
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    cb(&tid, tool, None, Some(&err_copy));
+                })
+                .await;
+            }
             finish_run(
                 &inner,
                 &on_change,
@@ -1586,7 +1615,7 @@ async fn run_managed_cli(
                 "failed",
                 None,
                 output_tail,
-                Some("failed to wait for CLI process".to_owned()),
+                Some(err_msg),
             );
         }
     }

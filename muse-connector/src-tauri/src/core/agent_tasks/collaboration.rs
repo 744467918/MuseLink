@@ -334,6 +334,33 @@ impl AgentTaskRuntime {
         )
     }
 
+    pub fn release_on_cli_abnormal_exit(
+        &self,
+        id: &str,
+        reason: &str,
+    ) -> Result<Option<AgentTaskStatusView>, TaskError> {
+        let st = self.current_state();
+        let Some(t) = st.tasks.get(id) else {
+            return Ok(None);
+        };
+        if st.is_effectively_archived(t)
+            || t.direction == TaskDirection::AgentToMuse
+            || !matches!(t.status, Planning | Running)
+        {
+            return Ok(None);
+        }
+        let view = self.release_to_queue(
+            id,
+            st,
+            None,
+            "system:cli_exit",
+            reason,
+            ReleaseDetails::default(),
+            None,
+        )?;
+        Ok(Some(view))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn release_to_queue(
         &self,
@@ -533,16 +560,27 @@ impl AgentTaskRuntime {
             } else {
                 inherited_result_unverified
             };
+            let (final_progress_summary, auto_drafted) = match progress_summary {
+                Some(summary) => (Some(summary), false),
+                None => (
+                    Some(build_auto_draft_summary(
+                        &evidence,
+                        &t.messages,
+                        t.plan.as_ref().map(|p| p.summary.as_str()),
+                    )),
+                    true,
+                ),
+            };
             t.previous_attempt = Some(PreviousAttempt {
                 worker: t.worker.take(),
                 reason: reason.clone(),
-                progress_summary,
+                progress_summary: final_progress_summary,
                 user_note: None,
                 next_step,
                 unverified: final_unverified,
                 pointers,
                 head_commit: evidence.head_commit,
-                auto_drafted: false,
+                auto_drafted,
                 released_by: actor.into(),
                 released_at: now.clone(),
                 changed_files: evidence.task_changed_files,
@@ -769,4 +807,95 @@ impl AgentTaskRuntime {
         );
         self.finish_view(st, id)
     }
+}
+
+/// 当交接未提供 progress_summary（如超时/异常/重启恢复或托管 CLI 异常退出）时，
+/// 依据已采集的 Git 证据、最近 3 条消息与方案摘要生成结构化草稿。
+fn build_auto_draft_summary(
+    evidence: &super::super::model::GitEvidence,
+    messages: &[TaskMessage],
+    plan_summary: Option<&str>,
+) -> String {
+    let mut sections = vec!["[Auto-drafted by MuseLink — unconfirmed by prior agent]".to_owned()];
+
+    if evidence.git_available {
+        if let Some(head) = evidence.head_commit.as_deref() {
+            sections.push(format!("HEAD: {head}"));
+        }
+        if !evidence.task_changed_files.is_empty() {
+            const MAX_LISTED: usize = 16;
+            let shown: Vec<&str> = evidence
+                .task_changed_files
+                .iter()
+                .take(MAX_LISTED)
+                .map(String::as_str)
+                .collect();
+            let extra = evidence.task_changed_files.len().saturating_sub(MAX_LISTED);
+            let suffix = if extra > 0 {
+                format!(" (+{extra} more)")
+            } else {
+                String::new()
+            };
+            sections.push(format!(
+                "Changed files ({}): {}{suffix}",
+                evidence.task_changed_files.len(),
+                shown.join(", ")
+            ));
+        }
+        if !evidence.new_commits.is_empty() {
+            let commits: Vec<String> = evidence
+                .new_commits
+                .iter()
+                .take(5)
+                .map(|c| format!("- {} {}", c.hash, sanitize_single_line(&c.subject, 120)))
+                .collect();
+            sections.push(format!(
+                "New commits ({}):\n{}",
+                evidence.new_commits.len(),
+                commits.join("\n")
+            ));
+        }
+        let stat = evidence.diff_stat.trim();
+        if !stat.is_empty() {
+            let (trimmed_stat, cut) = truncate_utf8_bytes(stat, 600);
+            sections.push(if cut {
+                format!("Diff stat:\n{trimmed_stat}\n…")
+            } else {
+                format!("Diff stat:\n{trimmed_stat}")
+            });
+        }
+    }
+
+    if let Some(plan) = plan_summary
+        .map(|s| sanitize_multiline(s, 400))
+        .filter(|s| !s.is_empty())
+    {
+        sections.push(format!("Plan summary:\n{plan}"));
+    }
+
+    let recent_start = messages.len().saturating_sub(3);
+    let recent = &messages[recent_start..];
+    if !recent.is_empty() {
+        let lines: Vec<String> = recent
+            .iter()
+            .map(|m| {
+                format!(
+                    "- [{}] {}",
+                    sanitize_single_line(&m.sender_label, 48),
+                    sanitize_single_line(&m.body, 240)
+                )
+            })
+            .collect();
+        sections.push(format!(
+            "Recent messages ({}):\n{}",
+            recent.len(),
+            lines.join("\n")
+        ));
+    }
+
+    if sections.len() == 1 {
+        sections.push("No Git changes, plan summary, or recent messages were recorded.".to_owned());
+    }
+
+    sanitize_multiline(&sections.join("\n\n"), 4000)
 }

@@ -338,6 +338,7 @@ impl AgentTaskRuntime {
             irreversible_side_effects_dropped: 0,
             handoff_count: 0,
             max_handoffs: DEFAULT_MAX_HANDOFFS,
+            context_ref_hashes: std::collections::BTreeMap::new(),
             host_restarted_stale: false,
             task_id: id.clone(),
             space_id,

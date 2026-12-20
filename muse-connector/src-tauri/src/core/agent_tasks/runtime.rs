@@ -1,7 +1,8 @@
 //! Agent 任务总线运行时：状态机、CAS 认领锁、Plan-First 门控、澄清挂起、3 轮返工熔断、
 //! Git Worktree 生命周期、空间管理与令牌紧急停用原子联动。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 #[path = "collaboration.rs"]
@@ -21,6 +22,7 @@ pub use inspection::TaskQuery;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use super::super::access::{ERR_NOT_AUTHORIZED, ERR_PROTECTED, Operation};
@@ -33,11 +35,11 @@ use super::model::{
     AgentTaskReplyAction, AgentTaskReplyRequest, AgentTaskStatus, AgentTaskStatusView,
     AgentTaskSubmitRequest, AgentTasksSnapshot, ChecklistItem, ClarificationQuestion,
     ConnectedMcpClient, DEFAULT_APPROVAL_TTL_SECS, DEFAULT_MAX_ACTIVE_TASKS, DEFAULT_SPACE_ID,
-    GitBaseline, HandoffFilePreview, MAX_PLAN_FILES, MAX_QUESTION_OPTIONS, MAX_SUMMARY_BYTES,
-    PurgeArchivedOutcome, RevisionFeedback, TaskApprovalHint, TaskApprovalView, TaskDeleteOutcome,
-    TaskDetailView, TaskEvent, TaskFileDiff, TaskPlan, TaskRecord, TaskResult, TaskSpace,
-    TaskSpaceSummary, VerificationRun, WorkerIdentity, WorkspaceMode, sanitize_multiline,
-    sanitize_single_line, truncate_utf8_bytes,
+    GitBaseline, HandoffFilePreview, MAX_CONTEXT_REF_HASH_BYTES, MAX_PLAN_FILES,
+    MAX_QUESTION_OPTIONS, MAX_SUMMARY_BYTES, PurgeArchivedOutcome, RevisionFeedback,
+    TaskApprovalHint, TaskApprovalView, TaskDeleteOutcome, TaskDetailView, TaskEvent, TaskFileDiff,
+    TaskPlan, TaskRecord, TaskResult, TaskSpace, TaskSpaceSummary, VerificationRun, WorkerIdentity,
+    WorkspaceMode, sanitize_multiline, sanitize_single_line, truncate_utf8_bytes,
 };
 use super::store::{EventsUndo, IdempotencyEntry, TaskStore};
 use super::trash;
@@ -168,6 +170,10 @@ pub struct McpClaimPayload {
     pub clarifications: Vec<super::model::ClarificationQuestion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub existing_handoff_files: Vec<super::model::HandoffFileEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_context_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drift_notices: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_result_summary: Option<String>,
 }
@@ -1178,6 +1184,8 @@ impl AgentTaskRuntime {
 
         // Verify directory authorization & reject drive roots / network shares / protected dirs.
         let source_cwd = self.resolve_task_cwd(principal, &spec.root, &spec.cwd)?;
+        // Compute context_refs SHA-256 baseline outside the state mutex via core/handle/.
+        let context_ref_hashes = self.hash_context_refs_for_submit(principal, &spec);
 
         let mut st = self.current_state();
         if !st.enabled {
@@ -1238,6 +1246,7 @@ impl AgentTaskRuntime {
             irreversible_side_effects_dropped: 0,
             handoff_count: 0,
             max_handoffs: DEFAULT_MAX_HANDOFFS,
+            context_ref_hashes,
             host_restarted_stale: false,
             dependency_override: false,
             pending_events: Vec::new(),
@@ -1881,6 +1890,9 @@ impl AgentTaskRuntime {
             upstreams,
             existing_wt,
             original_baseline,
+            prev_head_commit,
+            context_refs,
+            recorded_context_ref_hashes,
         ) = {
             let mut st = self.current_state();
             if st.preparing.contains(task_id) {
@@ -1942,6 +1954,12 @@ impl AgentTaskRuntime {
                 Some(AgentTaskStatus::Claimed),
                 None,
             );
+            let prev_head_commit = record
+                .previous_attempt
+                .as_ref()
+                .and_then(|p| p.head_commit.clone());
+            let context_refs = record.spec.context_refs.clone();
+            let recorded_context_ref_hashes = record.context_ref_hashes.clone();
             let snapshot = (
                 record.source_cwd.clone(),
                 record.effective_cwd.clone(),
@@ -1955,6 +1973,9 @@ impl AgentTaskRuntime {
                     .filter(|wt| !wt.cleaned)
                     .cloned(),
                 st.baselines.get(task_id).cloned(),
+                prev_head_commit,
+                context_refs,
+                recorded_context_ref_hashes,
             );
             st.preparing.insert(task_id.to_owned());
             if let Err(error) = self.finish(st) {
@@ -2115,6 +2136,55 @@ impl AgentTaskRuntime {
             }
         };
 
+        // Check HEAD drift and context_refs SHA-256 staleness outside the state mutex.
+        let current_head = git_ops::current_head_commit(&effective_cwd);
+        let mut drift_notices = Vec::new();
+        if let (Some(cur), Some(prev_head)) = (current_head.as_deref(), prev_head_commit.as_deref())
+            && !git_ops::head_hash_matches(cur, prev_head)
+        {
+            drift_notices.push(format!(
+                "Workspace HEAD drifted since previous attempt (previous={prev_head}, current={cur}); verify existing changes before editing."
+            ));
+        }
+        for (up_record, up_ctx) in upstreams.iter().zip(upstream_contexts.iter()) {
+            let (Some(cur), Some(up_head)) =
+                (current_head.as_deref(), up_ctx.head_commit.as_deref())
+            else {
+                continue;
+            };
+            let up_dir = up_record
+                .managed_worktree
+                .as_ref()
+                .map(|wt| {
+                    if !wt.cleaned && wt.worktree_dir.is_dir() {
+                        wt.worktree_dir.as_path()
+                    } else {
+                        wt.repo_root.as_path()
+                    }
+                })
+                .unwrap_or_else(|| {
+                    if !up_record.effective_cwd.as_os_str().is_empty() {
+                        up_record.effective_cwd.as_path()
+                    } else {
+                        up_record.source_cwd.as_path()
+                    }
+                });
+            let inherited_match = inheritance.as_deref() == Some(up_ctx.task_id.as_str());
+            if (inherited_match || git_ops::same_git_repo(&effective_cwd, up_dir))
+                && !git_ops::head_hash_matches(cur, up_head)
+            {
+                drift_notices.push(format!(
+                    "Workspace HEAD ({cur}) differs from upstream {} head_commit ({up_head}); verify upstream state before editing.",
+                    up_ctx.task_id
+                ));
+            }
+        }
+        let (stale_context_refs, newly_recorded_ref_hashes) = self.verify_context_refs_in_cwd(
+            &effective_cwd,
+            &context_refs,
+            &recorded_context_ref_hashes,
+        );
+
         // Phase 3: Commit claim state & baseline under lock.
         let mut st = self.current_state();
         st.preparing.remove(task_id);
@@ -2159,6 +2229,9 @@ impl AgentTaskRuntime {
         record.managed_worktree = managed_wt;
         if !reused {
             record.inherited_from_task_id = inheritance.clone();
+        }
+        for (rel, digest) in newly_recorded_ref_hashes {
+            record.context_ref_hashes.entry(rel).or_insert(digest);
         }
         let previous_attempt = record.previous_attempt.clone();
         record.updated_at = now_iso();
@@ -2226,6 +2299,11 @@ impl AgentTaskRuntime {
             notice.push_str(&format!("\nUsing source HEAD: {reason}."));
         }
         if let Some(prev) = &previous_attempt {
+            if prev.auto_drafted {
+                notice.push_str(
+                    "\nAUTO-DRAFTED HANDOFF: This progress summary was auto-drafted by MuseLink from Git and recent logs, NOT confirmed by the previous agent. Verify workspace state before editing.",
+                );
+            }
             notice.push_str(&format!(
                 "\nPrevious attempt: {}. {}",
                 prev.reason,
@@ -2269,6 +2347,16 @@ impl AgentTaskRuntime {
         if reused {
             notice.push_str("\nReusing the previous worker's managed worktree. Inspect existing changes before continuing.");
         }
+        for drift in &drift_notices {
+            notice.push_str(&format!("\nHEAD DRIFT WARNING: {drift}"));
+        }
+        if !stale_context_refs.is_empty() {
+            notice.push_str(&format!(
+                "\nSTALE CONTEXT REFS ({}): {} — file content changed or became unavailable since task creation; re-read before relying on prior assumptions.",
+                stale_context_refs.len(),
+                stale_context_refs.join(", ")
+            ));
+        }
         if !record_messages.is_empty() || record_plan.is_some() || !record_clarifications.is_empty()
         {
             notice.push_str("\nReview bundled messages, prior plan, and answered clarifications in this claim payload before making changes.");
@@ -2301,6 +2389,8 @@ impl AgentTaskRuntime {
             plan: record_plan,
             clarifications: record_clarifications,
             existing_handoff_files,
+            stale_context_refs,
+            drift_notices,
             previous_result_summary: record_prev_result_summary,
         };
 
@@ -3213,6 +3303,90 @@ impl AgentTaskRuntime {
         Ok(resolved.path)
     }
 
+    fn hash_context_refs_for_submit(
+        &self,
+        principal: &AgentPrincipal,
+        spec: &super::model::TaskSpec,
+    ) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        if spec.context_refs.is_empty() {
+            return out;
+        }
+        let cwd_prefix = spec.cwd.trim_matches('/');
+        for rel in &spec.context_refs {
+            if git_ops::is_sensitive_repo_path(rel) {
+                continue;
+            }
+            let combined = if cwd_prefix.is_empty() || cwd_prefix == "." {
+                rel.clone()
+            } else {
+                format!("{cwd_prefix}/{rel}")
+            };
+            let Ok(mut resolved) = self.access.resolve_agent_file_for(
+                principal,
+                Operation::Read,
+                &spec.root,
+                &combined,
+            ) else {
+                continue;
+            };
+            resolved.reject_reparse = true;
+            if self.access.is_protected_path(&resolved.path) {
+                continue;
+            }
+            if let Ok(Some(digest)) = hash_file_via_handle(&resolved) {
+                out.insert(rel.clone(), digest);
+            }
+        }
+        out
+    }
+
+    fn verify_context_refs_in_cwd(
+        &self,
+        effective_cwd: &Path,
+        context_refs: &[String],
+        recorded: &BTreeMap<String, String>,
+    ) -> (Vec<String>, BTreeMap<String, String>) {
+        let mut stale = Vec::new();
+        let mut newly_recorded = BTreeMap::new();
+        if context_refs.is_empty() || !effective_cwd.is_dir() {
+            return (stale, newly_recorded);
+        }
+        let roots = BTreeMap::from([("cwd".to_owned(), effective_cwd.to_path_buf())]);
+        for rel in context_refs {
+            if git_ops::is_sensitive_repo_path(rel) {
+                continue;
+            }
+            let Ok(mut resolved) = super::super::path_guard::resolve(&roots, "cwd", rel) else {
+                if recorded.contains_key(rel) {
+                    stale.push(rel.clone());
+                }
+                continue;
+            };
+            resolved.reject_reparse = true;
+            if self.access.is_protected_path(&resolved.path) {
+                continue;
+            }
+            match hash_file_via_handle(&resolved) {
+                Ok(Some(digest)) => {
+                    if let Some(prev) = recorded.get(rel) {
+                        if prev != &digest {
+                            stale.push(rel.clone());
+                        }
+                    } else {
+                        newly_recorded.insert(rel.clone(), digest);
+                    }
+                }
+                Ok(None) | Err(()) => {
+                    if recorded.contains_key(rel) {
+                        stale.push(rel.clone());
+                    }
+                }
+            }
+        }
+        (stale, newly_recorded)
+    }
+
     fn resolve_or_create_space_locked(
         &self,
         st: &mut RuntimeState,
@@ -3944,6 +4118,32 @@ fn clean_display_path(path: &Path) -> String {
         return stripped.to_owned();
     }
     raw.into_owned()
+}
+
+fn hash_file_via_handle(
+    resolved: &super::super::path_guard::Resolved,
+) -> Result<Option<String>, ()> {
+    let file = super::super::handle::read(resolved).map_err(|_| ())?;
+    let meta = file.metadata().map_err(|_| ())?;
+    if !meta.is_file() || meta.len() > MAX_CONTEXT_REF_HASH_BYTES {
+        return Ok(None);
+    }
+    let mut reader = file.take(MAX_CONTEXT_REF_HASH_BYTES.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf).map_err(|_| ())?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > MAX_CONTEXT_REF_HASH_BYTES {
+            return Ok(None);
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(Some(format!("sha256-{:x}", hasher.finalize())))
 }
 
 fn short_id() -> String {
@@ -7628,6 +7828,251 @@ mod tests {
                     .any(|e| e.kind == "claim_released")
             );
         }
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn stage2_m1_auto_draft_handoff_and_cli_abnormal_exit() {
+        let (base, project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+
+        let mut req = sample_req("m1-auto-draft", Some(WorkspaceMode::Inplace));
+        req.require_plan_review = true;
+        let (_, view) = rt.submit_task(&principal, req, "127.0.0.1").unwrap();
+
+        let mut w1 = worker();
+        w1.worker_id = "w-draft-1".into();
+        rt.claim_task(&view.task_id, w1, None).unwrap();
+
+        // Submit plan, approve it, post 5 updates, make a commit and uncommitted change.
+        rt.submit_plan(
+            &view.task_id,
+            "w-draft-1",
+            PlanSubmitInput {
+                summary: "Refactor parser and add unit tests".into(),
+                files_to_touch: vec!["src/app.rs".into()],
+                risks: vec![],
+            },
+        )
+        .unwrap();
+        rt.reply_task(
+            Some(&principal.token_id),
+            "muse:test",
+            &view.task_id,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::ApprovePlan,
+                message: Some("approved".into()),
+                failed_criteria: vec![],
+            },
+        )
+        .unwrap();
+        for idx in 1..=5 {
+            rt.post_worker_update(
+                &view.task_id,
+                "w-draft-1",
+                &format!("progress-step-{idx}"),
+                TaskMessageKind::Progress,
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            project_dir.join("src/app.rs"),
+            "fn main() { println!(\"v2\"); }\n",
+        )
+        .unwrap();
+        run_git(&project_dir, &["add", "src/app.rs"]);
+        run_git(&project_dir, &["commit", "-m", "feat: update app"]);
+        std::fs::write(project_dir.join("src/wip.rs"), "pub fn wip() {}\n").unwrap();
+
+        // Requeue without progress_summary -> auto_drafted = true with Git + plan + last 3 messages.
+        rt.requeue_task_with_progress(&view.task_id, "desktop:local", "session dropped", None)
+            .unwrap();
+        let detail = rt.get_task_detail(&view.task_id).unwrap();
+        let prev = detail.previous_attempt.as_ref().unwrap();
+        assert!(prev.auto_drafted);
+        let summary = prev.progress_summary.as_deref().unwrap();
+        assert!(summary.contains("Auto-drafted"));
+        assert!(summary.contains("feat: update app"));
+        assert!(summary.contains("src/wip.rs"));
+        assert!(summary.contains("Refactor parser and add unit tests"));
+        assert!(summary.contains("progress-step-3"));
+        assert!(summary.contains("progress-step-5"));
+        assert!(!summary.contains("progress-step-1"));
+        assert!(!summary.contains("progress-step-2"));
+
+        // Next worker claims -> boundary_notice explicitly flags AUTO-DRAFTED HANDOFF.
+        let mut w2 = worker();
+        w2.worker_id = "w-draft-2".into();
+        let claim2 = rt.claim_task(&view.task_id, w2, None).unwrap();
+        assert!(claim2.boundary_notice.contains("AUTO-DRAFTED HANDOFF"));
+        assert!(claim2.previous_attempt.as_ref().unwrap().auto_drafted);
+
+        // Explicit manual progress_summary keeps auto_drafted = false.
+        rt.requeue_task_with_progress(
+            &view.task_id,
+            "desktop:local",
+            "manual handoff",
+            Some("Explicitly written handoff summary"),
+        )
+        .unwrap();
+        let prev_manual = rt
+            .get_task_detail(&view.task_id)
+            .unwrap()
+            .previous_attempt
+            .unwrap();
+        assert!(!prev_manual.auto_drafted);
+        assert_eq!(
+            prev_manual.progress_summary.as_deref(),
+            Some("Explicitly written handoff summary")
+        );
+
+        // CLI abnormal exit on Queued task must be a no-op.
+        assert!(
+            rt.release_on_cli_abnormal_exit(&view.task_id, "cli crashed")
+                .unwrap()
+                .is_none()
+        );
+
+        // Claim (plan already approved -> Running), then simulate CLI abnormal exit.
+        let mut w3 = worker();
+        w3.worker_id = "w-draft-3".into();
+        rt.claim_task(&view.task_id, w3, None).unwrap();
+        let cli_rel = rt
+            .release_on_cli_abnormal_exit(&view.task_id, "Codex exited abnormally (code 1)")
+            .unwrap();
+        assert!(cli_rel.is_some());
+        let after_cli = rt.get_task_detail(&view.task_id).unwrap();
+        assert_eq!(after_cli.status, AgentTaskStatus::Queued);
+        assert!(after_cli.previous_attempt.as_ref().unwrap().auto_drafted);
+        assert_eq!(
+            after_cli.previous_attempt.as_ref().unwrap().released_by,
+            "system:cli_exit"
+        );
+
+        // Claim again, move to NeedsInput -> CLI abnormal exit must NOT release NeedsInput!
+        let mut w4 = worker();
+        w4.worker_id = "w-draft-4".into();
+        rt.claim_task(&view.task_id, w4, None).unwrap();
+        rt.ask_clarification(&view.task_id, "w-draft-4", "Need choice?", vec![], None)
+            .unwrap();
+        assert!(
+            rt.release_on_cli_abnormal_exit(&view.task_id, "cli exited")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            rt.get_task_detail(&view.task_id).unwrap().status,
+            AgentTaskStatus::NeedsInput
+        );
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn stage2_m1_head_drift_and_stale_context_refs() {
+        let (base, project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+
+        // Create context_ref files: normal, to-be-deleted, sensitive (.env), oversized (>2 MiB).
+        std::fs::write(project_dir.join("src/spec.md"), "v1 spec\n").unwrap();
+        std::fs::write(project_dir.join("src/notes.md"), "original notes\n").unwrap();
+        std::fs::write(project_dir.join(".env"), "SECRET=123\n").unwrap();
+        std::fs::write(
+            project_dir.join("src/big.bin"),
+            vec![b'x'; (MAX_CONTEXT_REF_HASH_BYTES as usize) + 64],
+        )
+        .unwrap();
+
+        let mut req = sample_req("m1-drift-refs", Some(WorkspaceMode::Inplace));
+        req.require_plan_review = false;
+        req.context_refs = vec![
+            "src/spec.md".into(),
+            "src/notes.md".into(),
+            ".env".into(),
+            "src/big.bin".into(),
+            "src/nonexistent.md".into(),
+        ];
+        let expected_hash = req.clone().validate().unwrap().compute_hash();
+        let (_, view) = rt.submit_task(&principal, req, "127.0.0.1").unwrap();
+        assert_eq!(view.spec_hash, expected_hash);
+
+        // Verify only safe <=2 MiB regular files were hashed.
+        {
+            let st = rt.state.lock().unwrap();
+            let rec = &st.tasks[&view.task_id];
+            assert!(rec.context_ref_hashes.contains_key("src/spec.md"));
+            assert!(rec.context_ref_hashes.contains_key("src/notes.md"));
+            assert!(!rec.context_ref_hashes.contains_key(".env"));
+            assert!(!rec.context_ref_hashes.contains_key("src/big.bin"));
+            assert!(!rec.context_ref_hashes.contains_key("src/nonexistent.md"));
+        }
+
+        // First claim: no stale refs, no HEAD drift.
+        let mut w1 = worker();
+        w1.worker_id = "w-drift-1".into();
+        let claim1 = rt.claim_task(&view.task_id, w1, None).unwrap();
+        assert!(claim1.stale_context_refs.is_empty());
+        assert!(claim1.drift_notices.is_empty());
+
+        // Release task (records head_commit in previous_attempt).
+        rt.release_claim(&view.task_id, "w-drift-1", "handoff", Some("part 1"))
+            .unwrap();
+
+        // Advance HEAD externally, modify src/spec.md, delete src/notes.md, and modify .env (ignored).
+        std::fs::write(project_dir.join("src/spec.md"), "v2 spec modified\n").unwrap();
+        std::fs::remove_file(project_dir.join("src/notes.md")).unwrap();
+        std::fs::write(project_dir.join(".env"), "SECRET=456\n").unwrap();
+        run_git(&project_dir, &["add", "src/spec.md"]);
+        run_git(&project_dir, &["commit", "-m", "external head advance"]);
+
+        // Second claim: detects HEAD drift + stale_context_refs (excluding .env / big.bin / nonexistent).
+        let mut w2 = worker();
+        w2.worker_id = "w-drift-2".into();
+        let claim2 = rt.claim_task(&view.task_id, w2, None).unwrap();
+        assert!(!claim2.drift_notices.is_empty());
+        assert!(claim2.boundary_notice.contains("HEAD DRIFT WARNING"));
+        assert_eq!(
+            claim2.stale_context_refs,
+            vec!["src/spec.md".to_owned(), "src/notes.md".to_owned()]
+        );
+        assert!(claim2.boundary_notice.contains("STALE CONTEXT REFS (2)"));
+        assert!(!claim2.boundary_notice.contains(".env"));
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn stage2_m1_idempotency_index_self_heal_on_load_all() {
+        let (base, _project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let home = base.join("home");
+
+        let req = sample_req("m1-self-heal-key", Some(WorkspaceMode::Inplace));
+        let (_, created) = rt.submit_task(&principal, req, "127.0.0.1").unwrap();
+
+        // Delete idempotency-index.json to simulate sudden power loss / corruption.
+        let idx_path = home.join("agent-tasks").join("idempotency-index.json");
+        assert!(idx_path.exists());
+        std::fs::remove_file(&idx_path).unwrap();
+
+        // Reload runtime -> load_all() must self-heal idempotency-index.json from meta.json.
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Production,
+            onboarding_qa: false,
+            home: home.clone(),
+        };
+        let (access2, _) = AccessRuntime::open(&profile);
+        let rt2 = AgentTaskRuntime::new(
+            &home,
+            true,
+            WorkspaceMode::Inplace,
+            AgentTaskInboxMode::NotifyDirect,
+            access2,
+        );
+        assert!(idx_path.exists());
+
+        // Re-submitting with the same idempotency_key must deduplicate to the existing task.
+        let dup_req = sample_req("m1-self-heal-key", Some(WorkspaceMode::Inplace));
+        let (_, dup_view) = rt2.submit_task(&principal, dup_req, "127.0.0.1").unwrap();
+        assert_eq!(dup_view.task_id, created.task_id);
 
         let _ = std::fs::remove_dir_all(base);
     }

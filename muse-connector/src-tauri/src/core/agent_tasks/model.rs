@@ -1,6 +1,6 @@
 //! Agent 任务总线核心数据模型：多任务空间、任务节点、抗带偏契约与外部 Worker 预留结构。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,7 @@ pub const MAX_CRITERION_CHARS: usize = 300;
 pub const MAX_OUT_OF_SCOPE_ITEMS: usize = 8;
 pub const MAX_SCOPE_PATHS: usize = 32;
 pub const MAX_CONTEXT_REFS: usize = 24;
+pub const MAX_CONTEXT_REF_HASH_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_PATH_ITEM_CHARS: usize = 260;
 pub const MAX_IDEMPOTENCY_KEY_CHARS: usize = 128;
 pub const MAX_SUMMARY_BYTES: usize = 16 * 1024;
@@ -760,7 +761,7 @@ pub struct PreviousAttempt {
     pub pointers: Vec<ContextPointer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_commit: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_drafted: bool,
     pub released_by: String,
     pub released_at: String,
@@ -879,6 +880,8 @@ pub struct TaskRecord {
         deserialize_with = "deserialize_max_handoffs"
     )]
     pub max_handoffs: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub context_ref_hashes: BTreeMap<String, String>,
     #[serde(default)]
     pub host_restarted_stale: bool,
     #[serde(skip)]

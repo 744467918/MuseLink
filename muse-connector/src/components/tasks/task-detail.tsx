@@ -1562,7 +1562,11 @@ export function TaskDetail({
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
                   {task.previous_attempt.auto_drafted ? (
-                    <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                    <Badge
+                      variant="warning"
+                      title={t("系统自动草拟，未经前序 Agent 确认")}
+                      className="px-1.5 py-0 text-[10px]"
+                    >
                       {t("系统自动草拟")}
                     </Badge>
                   ) : null}
@@ -1573,6 +1577,12 @@ export function TaskDetail({
                   ) : null}
                 </div>
               </div>
+
+              {task.previous_attempt.auto_drafted ? (
+                <p className="rounded-md border border-status-warning/35 bg-status-warning/10 px-2.5 py-1.5 text-[11px] leading-[16px] text-status-warning">
+                  {t("系统自动草拟，未经前序 Agent 确认，请先核实当前工作区改动。")}
+                </p>
+              ) : null}
 
               {(prevReason || showDistinctSummary) ? (
                 <div className="flex flex-col gap-1.5">

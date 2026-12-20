@@ -529,6 +529,32 @@ impl ServiceController {
             ));
         }
         {
+            let weak_abnormal = Arc::downgrade(&controller);
+            controller.cli_runner.set_on_abnormal_exit(Arc::new(
+                move |task_id, tool, exit_code, err_msg| {
+                    let Some(ctrl) = weak_abnormal.upgrade() else {
+                        return;
+                    };
+                    let detail = match (exit_code, err_msg) {
+                        (Some(code), Some(err)) => {
+                            format!("{} exited abnormally (code {code}): {err}", tool.label())
+                        }
+                        (Some(code), None) => {
+                            format!("{} exited abnormally (code {code})", tool.label())
+                        }
+                        (None, Some(err)) => format!("{} exited abnormally: {err}", tool.label()),
+                        (None, None) => format!("{} exited abnormally", tool.label()),
+                    };
+                    if let Ok(Some(_)) = ctrl
+                        .agent_tasks
+                        .release_on_cli_abnormal_exit(task_id, &detail)
+                    {
+                        ctrl.status.send_modify(|_| {});
+                    }
+                },
+            ));
+        }
+        {
             let weak = Arc::downgrade(&controller);
             controller
                 .remote_approval

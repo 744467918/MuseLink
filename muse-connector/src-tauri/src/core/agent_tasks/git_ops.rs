@@ -774,7 +774,38 @@ pub fn worktree_has_unmerged_changes_checked(
     false
 }
 
-fn is_sensitive_repo_path(path: &str) -> bool {
+pub(super) fn current_head_commit(cwd: &Path) -> Option<String> {
+    git_stdout_trimmed(cwd, &["rev-parse", "--short=12", "HEAD"])
+}
+
+pub(super) fn same_git_repo(a: &Path, b: &Path) -> bool {
+    let common = |path: &Path| {
+        git_stdout_trimmed(
+            path,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .and_then(|p| std::fs::canonicalize(p).ok())
+    };
+    match (common(a), common(b)) {
+        (Some(ca), Some(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+pub(super) fn head_hash_matches(a: &str, b: &str) -> bool {
+    let a = a.trim().to_ascii_lowercase();
+    let b = b.trim().to_ascii_lowercase();
+    if a.len() < 7
+        || b.len() < 7
+        || !a.bytes().all(|c| c.is_ascii_hexdigit())
+        || !b.bytes().all(|c| c.is_ascii_hexdigit())
+    {
+        return a == b;
+    }
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
+pub(super) fn is_sensitive_repo_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     if SENSITIVE_PATH_PREFIXES
         .iter()

@@ -12,8 +12,8 @@ use super::super::access::reject_reparse_ancestors;
 use super::super::audit::now_iso;
 use super::super::{handle, path_guard, token};
 use super::model::{
-    DEFAULT_SPACE_ID, GitBaseline, HandoffFileEntry, TaskDiskUsage, TaskEvent, TaskPlan,
-    TaskRecord, TaskResult, TaskSpace,
+    DEFAULT_SPACE_ID, GitBaseline, HandoffFileEntry, TaskDirection, TaskDiskUsage, TaskEvent,
+    TaskPlan, TaskRecord, TaskResult, TaskSpace,
 };
 
 const SPACES_FILE: &str = "spaces.json";
@@ -336,7 +336,35 @@ impl TaskStore {
             }
         }
 
-        let idempotency = self.load_idempotency();
+        let mut idempotency = self.load_idempotency();
+        let mut repaired = false;
+        for record in tasks.values() {
+            let raw_key = record.spec.idempotency_key.trim();
+            if raw_key.is_empty() {
+                continue;
+            }
+            let index_key = if record.direction == TaskDirection::AgentToMuse {
+                if !raw_key.starts_with("handoff:") {
+                    continue;
+                }
+                raw_key.to_owned()
+            } else {
+                format!("{}:{raw_key}", record.token_id)
+            };
+            if !idempotency.contains_key(&index_key) {
+                idempotency.insert(
+                    index_key,
+                    IdempotencyEntry {
+                        task_id: record.task_id.clone(),
+                        created_at: record.created_at.clone(),
+                    },
+                );
+                repaired = true;
+            }
+        }
+        if repaired {
+            let _ = self.save_idempotency(&idempotency);
+        }
         (spaces, tasks, baselines, idempotency)
     }
 
