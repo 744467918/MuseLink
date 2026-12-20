@@ -3011,7 +3011,7 @@ impl ServiceController {
         ];
         if is_resume {
             lines.push(
-                "- This task was handed off from a previous attempt with its isolated worktree preserved. Call `muselink_claim_task` with this `task_id`, inspect `previous_attempt`, `existing_handoff_files`, `plan`, and existing git changes before continuing."
+                "- This task is resuming with its workspace and prior context preserved (after handoff or user approval/clarification/revision feedback). Call `muselink_claim_task` with this `task_id`, inspect `previous_attempt`, `plan`, `clarifications`, `latest_revision_feedback`, `existing_handoff_files`, and existing git changes before continuing."
                     .into(),
             );
         } else {
@@ -3063,6 +3063,7 @@ impl ServiceController {
         let view =
             self.cli_runner
                 .start_run(task.task_id.clone(), tool, cwd, prompt, permission_mode)?;
+        self.agent_tasks.mark_managed_cli_session(&task.task_id);
         self.logs.runtime_event(
             RuntimeLogCategory::Service,
             "info",
@@ -3138,7 +3139,7 @@ impl ServiceController {
             &candidate.task_id,
             &candidate.title,
             &cwd_display,
-            false,
+            candidate.is_resume,
         );
         let view = self.cli_runner.start_auto_run(
             candidate.task_id.clone(),
@@ -3149,6 +3150,8 @@ impl ServiceController {
             prompt,
             permission_mode,
         )?;
+        self.agent_tasks
+            .mark_managed_cli_session(&candidate.task_id);
         self.logs.runtime_event(
             RuntimeLogCategory::Service,
             "info",
@@ -3179,11 +3182,25 @@ impl ServiceController {
         if self.cli_runner.active_count() >= MAX_CONCURRENT_AUTO_RUNS {
             return;
         }
+        for resume_id in self.agent_tasks.list_managed_auto_continue_candidates() {
+            if self.cli_runner.clean_exited_tool(&resume_id).is_some() {
+                let _ = self
+                    .agent_tasks
+                    .prepare_auto_continue_if_eligible(&resume_id);
+            }
+        }
         let candidates = self.agent_tasks.list_queued_auto_dispatch_candidates();
         for candidate in candidates {
+            let chosen_tool = if candidate.is_resume {
+                self.cli_runner
+                    .clean_exited_tool(&candidate.task_id)
+                    .unwrap_or(tool)
+            } else {
+                tool
+            };
             match self.launch_auto_cli_for_candidate(
                 &candidate,
-                tool,
+                chosen_tool,
                 desktop.agent_task_cli_permission_mode,
             ) {
                 Ok(_) => {}

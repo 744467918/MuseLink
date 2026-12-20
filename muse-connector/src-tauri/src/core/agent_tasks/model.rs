@@ -37,6 +37,7 @@ pub const MAX_ACTIVE_SUBTASKS_PER_PARENT: usize = 4;
 pub const MAX_ASSISTANT_ADVICES: usize = 8;
 pub const MAX_ADVICE_SUMMARY_CHARS: usize = 2000;
 pub const MAX_ADVICE_OPTIONS: usize = 4;
+pub const MAX_AUTO_CONTINUES: u32 = 3;
 pub const MAX_FAILED_ATTEMPTS: usize = 10;
 pub const MAX_SIDE_EFFECTS: usize = 12;
 pub const MAX_UNVERIFIED_ITEMS: usize = 8;
@@ -1120,6 +1121,18 @@ pub struct TaskRecord {
     pub clarifications: Vec<ClarificationQuestion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assistant_advices: Vec<AssistantAdvice>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub auto_continue_count: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed_cli_session: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_continue_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_status_event_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_claim_drift_notices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_claim_stale_context_refs: Vec<String>,
     #[serde(default)]
     pub revisions: Vec<RevisionFeedback>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1329,6 +1342,12 @@ pub struct TaskDetailView {
     pub assistant_advices: Vec<AssistantAdvice>,
     pub revisions: Vec<RevisionFeedback>,
     pub latest_result: Option<TaskResult>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub auto_continue_count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_claim_drift_notices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_claim_stale_context_refs: Vec<String>,
     pub terminal_reason: Option<String>,
     pub events: Vec<TaskEvent>,
     pub created_at: String,

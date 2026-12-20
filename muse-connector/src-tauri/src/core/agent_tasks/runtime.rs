@@ -39,12 +39,12 @@ use super::model::{
     ConnectedMcpClient, DEFAULT_APPROVAL_TTL_SECS, DEFAULT_MAX_ACTIVE_TASKS, DEFAULT_SPACE_ID,
     GitBaseline, HandoffFilePreview, MAX_ACTIVE_SUBTASKS_PER_PARENT, MAX_ADVICE_OPTIONS,
     MAX_ADVICE_SUMMARY_CHARS, MAX_ALLOWED_HANDOFFS, MAX_ALLOWED_REVISIONS, MAX_ASSISTANT_ADVICES,
-    MAX_CONTEXT_REF_HASH_BYTES, MAX_PLAN_FILES, MAX_QUESTION_OPTIONS, MAX_SPACE_GUARDRAIL_CHARS,
-    MAX_SPACE_GUARDRAILS, MAX_SUBTASK_DEPTH, MAX_SUMMARY_BYTES, MAX_TIMEOUT_SEC,
-    MCP_SECTION_EVENTS_CAP, MIN_TIMEOUT_SEC, PurgeArchivedOutcome, RevisionFeedback,
-    SpaceGovernanceInput, TaskApprovalHint, TaskApprovalView, TaskDeleteOutcome, TaskDetailView,
-    TaskEvent, TaskFileDiff, TaskPlan, TaskRecord, TaskResult, TaskSpace, TaskSpaceSummary,
-    VerificationRun, WorkerIdentity, WorkspaceMode, is_decision_event,
+    MAX_AUTO_CONTINUES, MAX_CONTEXT_REF_HASH_BYTES, MAX_PLAN_FILES, MAX_QUESTION_OPTIONS,
+    MAX_SPACE_GUARDRAIL_CHARS, MAX_SPACE_GUARDRAILS, MAX_SUBTASK_DEPTH, MAX_SUMMARY_BYTES,
+    MAX_TIMEOUT_SEC, MCP_SECTION_EVENTS_CAP, MIN_TIMEOUT_SEC, PurgeArchivedOutcome,
+    RevisionFeedback, SpaceGovernanceInput, TaskApprovalHint, TaskApprovalView, TaskDeleteOutcome,
+    TaskDetailView, TaskEvent, TaskFileDiff, TaskPlan, TaskRecord, TaskResult, TaskSpace,
+    TaskSpaceSummary, VerificationRun, WorkerIdentity, WorkspaceMode, is_decision_event,
     merge_effective_out_of_scope, sanitize_multiline, sanitize_single_line, truncate_utf8_bytes,
 };
 use super::store::{EventsUndo, IdempotencyEntry, TaskStore};
@@ -353,6 +353,7 @@ pub struct QueuedAutoDispatchCandidate {
     pub last_change_seq: u64,
     pub title: String,
     pub cwd: PathBuf,
+    pub is_resume: bool,
 }
 
 impl AgentTaskRuntime {
@@ -911,7 +912,7 @@ impl AgentTaskRuntime {
                 st.mcp_visible(t)
                     && t.direction != TaskDirection::AgentToMuse
                     && t.status == AgentTaskStatus::Queued
-                    && t.previous_attempt.is_none()
+                    && (t.previous_attempt.is_none() || t.auto_continue_pending)
             })
             .map(|t| {
                 let cwd = if !t.effective_cwd.as_os_str().is_empty() {
@@ -926,12 +927,95 @@ impl AgentTaskRuntime {
                         last_change_seq: t.last_change_seq,
                         title: t.spec.title.clone(),
                         cwd,
+                        is_resume: t.auto_continue_pending,
                     },
                 )
             })
             .collect();
         items.sort_by(|a, b| b.0.cmp(&a.0));
         items.into_iter().map(|(_, item)| item).collect()
+    }
+
+    fn is_auto_continue_eligible(st: &RuntimeState, t: &TaskRecord) -> bool {
+        st.mcp_visible(t)
+            && t.direction != TaskDirection::AgentToMuse
+            && t.managed_cli_session
+            && !t.host_restarted_stale
+            && matches!(
+                t.status,
+                AgentTaskStatus::Running | AgentTaskStatus::Planning
+            )
+            && t.auto_continue_count < MAX_AUTO_CONTINUES
+            && matches!(
+                t.last_status_event_kind.as_deref(),
+                Some(
+                    "plan_approved"
+                        | "plan_rejected"
+                        | "clarification_answered"
+                        | "revision_requested"
+                )
+            )
+    }
+
+    /// 标记该任务当前会话由本机受托管 CLI（Claude Code / Codex）发起，不触发变更回调。
+    pub fn mark_managed_cli_session(&self, task_id: &str) {
+        let mut st = self.state.lock().unwrap();
+        let Some(record) = st.tasks.get_mut(task_id) else {
+            return;
+        };
+        if record.managed_cli_session {
+            return;
+        }
+        record.managed_cli_session = true;
+        let updated = record.clone();
+        if self.store.save_task_meta(&updated).is_ok() {
+            st.committed_tasks.insert(task_id.to_owned(), updated);
+        } else if let Some(rec) = st.tasks.get_mut(task_id) {
+            rec.managed_cli_session = false;
+        }
+    }
+
+    /// 轻量只读筛选具备有界自动续跑资格的托管 CLI 任务 ID（不执行任何磁盘或 Git 探针）。
+    pub fn list_managed_auto_continue_candidates(&self) -> Vec<String> {
+        let st = self.current_state();
+        st.tasks
+            .values()
+            .filter(|t| Self::is_auto_continue_eligible(&st, t))
+            .map(|t| t.task_id.clone())
+            .collect()
+    }
+
+    /// 当托管一次性 CLI 在暂停节点干净退出、且用户已通过方案审批/澄清答复/返工反馈放行后，
+    /// 在单任务 3 轮硬上限内将其无损转为待续跑排队态（不计入异常换人次数，不干扰外部 IDE MCP 会话）。
+    pub fn prepare_auto_continue_if_eligible(&self, task_id: &str) -> Result<bool, TaskError> {
+        let mut st = self.current_state();
+        let eligible = st
+            .tasks
+            .get(task_id)
+            .is_some_and(|t| Self::is_auto_continue_eligible(&st, t));
+        if !eligible {
+            return Ok(false);
+        }
+        let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
+        record.status = AgentTaskStatus::Queued;
+        record.worker = None;
+        record.to = Some(TaskEndpoint::agent(None));
+        record.auto_continue_count = record.auto_continue_count.saturating_add(1);
+        record.auto_continue_pending = true;
+        record.updated_at = now_iso();
+        let detail = format!(
+            "round={}/{}",
+            record.auto_continue_count, MAX_AUTO_CONTINUES
+        );
+        self.push_event(
+            record,
+            "auto_continue_queued",
+            "system:auto_continue",
+            Some(AgentTaskStatus::Queued),
+            Some(detail),
+        );
+        self.finish(st)?;
+        Ok(true)
     }
 
     pub fn list_space_tasks(&self, space_id: Option<&str>) -> Vec<TaskDetailView> {
@@ -1505,6 +1589,12 @@ impl AgentTaskRuntime {
             plan: None,
             clarifications: Vec::new(),
             assistant_advices: Vec::new(),
+            auto_continue_count: 0,
+            managed_cli_session: false,
+            auto_continue_pending: false,
+            last_status_event_kind: None,
+            last_claim_drift_notices: Vec::new(),
+            last_claim_stale_context_refs: Vec::new(),
             revisions: Vec::new(),
             latest_result: None,
             terminal_reason,
@@ -2556,6 +2646,9 @@ impl AgentTaskRuntime {
         for (rel, digest) in newly_recorded_ref_hashes {
             record.context_ref_hashes.entry(rel).or_insert(digest);
         }
+        record.auto_continue_pending = false;
+        record.last_claim_drift_notices = drift_notices.clone();
+        record.last_claim_stale_context_refs = stale_context_refs.clone();
         let previous_attempt = record.previous_attempt.clone();
         record.updated_at = now_iso();
         let actor = format!(
@@ -3946,6 +4039,9 @@ impl AgentTaskRuntime {
             status,
             detail,
         };
+        if status.is_some() {
+            record.last_status_event_kind = Some(kind.to_owned());
+        }
         record.pending_events.push(event);
     }
 
@@ -3960,6 +4056,7 @@ impl AgentTaskRuntime {
         {
             if task.status.is_terminal() {
                 task.host_restarted_stale = false;
+                task.auto_continue_pending = false;
             }
             if task.direction == TaskDirection::AgentToMuse
                 && let Some(result) = task.latest_result.as_mut()
@@ -4274,6 +4371,9 @@ impl AgentTaskRuntime {
             assistant_advices: record.assistant_advices.clone(),
             revisions: record.revisions.clone(),
             latest_result: record.latest_result.clone(),
+            auto_continue_count: record.auto_continue_count,
+            last_claim_drift_notices: record.last_claim_drift_notices.clone(),
+            last_claim_stale_context_refs: record.last_claim_stale_context_refs.clone(),
             terminal_reason: record.terminal_reason.clone(),
             events: self.store.read_events(&record.task_id),
             created_at: record.created_at.clone(),
@@ -9524,5 +9624,176 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(base);
         let _ = std::fs::remove_dir_all(base2);
+    }
+
+    #[test]
+    fn stage3_m6_bounded_auto_continue_and_review_visibility() {
+        let (base, project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+
+        // Create a context ref file to test claim drift/stale visibility in TaskDetailView.
+        let ref_file = project_dir.join("notes.md");
+        std::fs::write(&ref_file, "v1 spec\n").unwrap();
+
+        let mut req = sample_req("idem-m6-1", Some(WorkspaceMode::Inplace));
+        req.require_plan_review = true;
+        req.context_refs = vec!["notes.md".into()];
+        let (_, submitted) = rt.submit_task(&principal, req, "127.0.0.1").unwrap();
+
+        let mut w = worker();
+        w.worker_id = "w-m6-1".into();
+        rt.claim_task(&submitted.task_id, w.clone(), None).unwrap();
+        rt.submit_plan(
+            &submitted.task_id,
+            "w-m6-1",
+            PlanSubmitInput {
+                summary: "Plan M6".into(),
+                files_to_touch: vec!["notes.md".into()],
+                risks: vec![],
+            },
+        )
+        .unwrap();
+        rt.reply_task(
+            None,
+            "desktop:local",
+            &submitted.task_id,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::ApprovePlan,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Without managed_cli_session, external IDE MCP tasks are NEVER auto-continued.
+        assert!(rt.list_managed_auto_continue_candidates().is_empty());
+        assert!(
+            !rt.prepare_auto_continue_if_eligible(&submitted.task_id)
+                .unwrap()
+        );
+
+        // 2. Mark as managed CLI session -> Round 1 auto-continue (plan_approved) succeeds.
+        rt.mark_managed_cli_session(&submitted.task_id);
+        assert_eq!(
+            rt.list_managed_auto_continue_candidates(),
+            vec![submitted.task_id.clone()]
+        );
+        assert!(
+            rt.prepare_auto_continue_if_eligible(&submitted.task_id)
+                .unwrap()
+        );
+        let queued = rt.list_queued_auto_dispatch_candidates();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].task_id, submitted.task_id);
+        assert!(queued[0].is_resume);
+
+        // Modify context_ref before second claim so stale_context_refs gets recorded on TaskDetailView.
+        std::fs::write(&ref_file, "v2 spec changed externally\n").unwrap();
+
+        w.worker_id = "w-m6-2".into();
+        let claim2 = rt.claim_task(&submitted.task_id, w.clone(), None).unwrap();
+        assert_eq!(claim2.status, AgentTaskStatus::Running);
+        assert_eq!(claim2.stale_context_refs, vec!["notes.md".to_owned()]);
+        let detail_after_r1 = rt.get_task_detail(&submitted.task_id).unwrap();
+        assert_eq!(detail_after_r1.auto_continue_count, 1);
+        assert_eq!(detail_after_r1.handoff_count, 0);
+        assert_eq!(
+            detail_after_r1.last_claim_stale_context_refs,
+            vec!["notes.md".to_owned()]
+        );
+
+        // Immediately after claim (last status event is "claimed"), auto-continue MUST NOT re-fire.
+        assert!(rt.list_managed_auto_continue_candidates().is_empty());
+        assert!(
+            !rt.prepare_auto_continue_if_eligible(&submitted.task_id)
+                .unwrap()
+        );
+
+        // 3. Round 2 auto-continue (clarification_answered).
+        rt.ask_clarification(
+            &submitted.task_id,
+            "w-m6-2",
+            "Proceed?",
+            vec!["Yes".into()],
+            Some(0),
+        )
+        .unwrap();
+        rt.reply_task(
+            None,
+            "desktop:local",
+            &submitted.task_id,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::Answer,
+                selected_option_index: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            rt.prepare_auto_continue_if_eligible(&submitted.task_id)
+                .unwrap()
+        );
+        w.worker_id = "w-m6-3".into();
+        rt.claim_task(&submitted.task_id, w.clone(), None).unwrap();
+
+        // 4. Round 3 auto-continue (revision_requested).
+        rt.submit_result(
+            &submitted.task_id,
+            "w-m6-3",
+            ResultSubmitInput {
+                summary: "First pass".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        rt.reply_task(
+            None,
+            "desktop:local",
+            &submitted.task_id,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::RequestRevision,
+                message: Some("Please add edge-case check".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            rt.prepare_auto_continue_if_eligible(&submitted.task_id)
+                .unwrap()
+        );
+        w.worker_id = "w-m6-4".into();
+        rt.claim_task(&submitted.task_id, w.clone(), None).unwrap();
+        assert_eq!(
+            rt.get_task_detail(&submitted.task_id)
+                .unwrap()
+                .auto_continue_count,
+            MAX_AUTO_CONTINUES
+        );
+
+        // 5. Round 4 blocked by MAX_AUTO_CONTINUES = 3 cap.
+        rt.ask_clarification(
+            &submitted.task_id,
+            "w-m6-4",
+            "One more?",
+            vec!["No".into()],
+            Some(0),
+        )
+        .unwrap();
+        rt.reply_task(
+            None,
+            "desktop:local",
+            &submitted.task_id,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::Answer,
+                selected_option_index: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(rt.list_managed_auto_continue_candidates().is_empty());
+        assert!(
+            !rt.prepare_auto_continue_if_eligible(&submitted.task_id)
+                .unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(base);
     }
 }

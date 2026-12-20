@@ -77,6 +77,7 @@ export function TaskDetail({
   topBar,
   spaceLabel,
   spaceDescription,
+  spaceGuardrails = [],
   platform,
   busy = false,
   refreshing = false,
@@ -117,6 +118,7 @@ export function TaskDetail({
   topBar?: React.ReactNode;
   spaceLabel?: string;
   spaceDescription?: string | null;
+  spaceGuardrails?: string[];
   platform?: string | null;
   busy?: boolean;
   refreshing?: boolean;
@@ -574,11 +576,16 @@ export function TaskDetail({
   const reportedRuns = (task.latest_result?.verification_runs ?? []).filter(
     (run) => run.source !== "system_verified",
   );
+  const claimDriftNotices = task.last_claim_drift_notices ?? [];
+  const claimStaleRefs = task.last_claim_stale_context_refs ?? [];
+  const hasClaimIntegrityWarnings =
+    claimDriftNotices.length > 0 || claimStaleRefs.length > 0;
   const hasSystemVerifiedBlock = Boolean(
     task.latest_result &&
       (task.latest_result.git_evidence.git_available ||
         !reverse ||
         task.latest_result.git_evidence.drift_warnings.length > 0 ||
+        hasClaimIntegrityWarnings ||
         systemChecklist.length > 0 ||
         systemRuns.length > 0),
   );
@@ -660,6 +667,22 @@ export function TaskDetail({
               {task.latest_result.git_evidence.drift_warnings.map((w, i) => (
                 <span key={i}>{w}</span>
               ))}
+            </div>
+          ) : null}
+
+          {hasClaimIntegrityWarnings ? (
+            <div className="flex flex-col gap-1 rounded-md border border-status-warning/40 bg-status-warning/10 p-2.5 text-xs text-status-warning">
+              <span className="font-medium">{t("最近接手时的仓库或引用变更提醒")}</span>
+              {claimDriftNotices.map((notice, i) => (
+                <span key={`drift-${i}`} className="break-words text-foreground/90">
+                  {notice}
+                </span>
+              ))}
+              {claimStaleRefs.length > 0 ? (
+                <span className="break-words text-foreground/90">
+                  {t("引用文件已变化或不可读：{0}", claimStaleRefs.join(", "))}
+                </span>
+              ) : null}
             </div>
           ) : null}
 
@@ -2279,6 +2302,49 @@ export function TaskDetail({
               );
             })}
           </div>
+        </details>
+      ) : null}
+
+      {/* 7.6 接手时仓库/引用变更提醒（尚无交付结果时的独立提示） */}
+      {!task.latest_result && hasClaimIntegrityWarnings ? (
+        <div className="flex flex-col gap-1 rounded-[10px] border border-status-warning/40 bg-status-warning/10 px-3 py-2.5 text-xs text-status-warning">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium">{t("最近接手时的仓库或引用变更提醒")}</span>
+            <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+              {t("系统核验")}
+            </Badge>
+          </div>
+          {claimDriftNotices.map((notice, i) => (
+            <span key={`pre-drift-${i}`} className="break-words text-foreground/90">
+              {notice}
+            </span>
+          ))}
+          {claimStaleRefs.length > 0 ? (
+            <span className="break-words text-foreground/90">
+              {t("引用文件已变化或不可读：{0}", claimStaleRefs.join(", "))}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* 7.8 空间对齐条款（有条款时默认折叠收纳，核验时一键展开对照） */}
+      {spaceGuardrails.length > 0 ? (
+        <details className="group rounded-[10px] border border-border/80 bg-card/40 px-3 py-2">
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground">
+            <span className="inline-flex items-center gap-1.5">
+              <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
+              {t("空间对齐条款")}
+            </span>
+            <span className="text-[11px] tabular-nums opacity-75">{spaceGuardrails.length}</span>
+          </summary>
+          <ul className="mt-2 flex flex-col gap-1 border-t border-border/60 pt-2 text-xs text-foreground/90">
+            {spaceGuardrails.map((rule, idx) => (
+              <li key={idx} className="flex items-start gap-1.5 leading-[18px]">
+                <span className="mt-1.5 size-1 shrink-0 rounded-full bg-muted-foreground/70" />
+                <span className="break-words">{rule}</span>
+              </li>
+            ))}
+          </ul>
         </details>
       ) : null}
 

@@ -208,6 +208,8 @@ export function formatEventKind(t: Translate, kind: string): string {
       return t("已答复澄清");
     case "assistant_advised":
       return t("助理提出建议");
+    case "auto_continue_queued":
+      return t("自动续跑已排队");
     case "result_submitted":
       return t("提交执行结果");
     case "accepted":

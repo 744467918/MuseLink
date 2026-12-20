@@ -1002,6 +1002,18 @@ impl CliRunner {
         self.inner.lock().unwrap().active.keys().cloned().collect()
     }
 
+    pub(crate) fn clean_exited_tool(&self, task_id: &str) -> Option<LocalCliTool> {
+        let guard = self.inner.lock().unwrap();
+        if guard.active.contains_key(task_id) {
+            return None;
+        }
+        guard
+            .runs
+            .get(task_id)
+            .filter(|run| run.state == "exited" && run.exit_code == Some(0))
+            .map(|run| run.tool)
+    }
+
     pub(crate) fn detected_tools(&self) -> Vec<DetectedCliTool> {
         let custom_paths = {
             let guard = self.inner.lock().unwrap();

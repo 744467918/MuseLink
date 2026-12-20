@@ -513,6 +513,9 @@ export interface TaskDetailView {
   assistant_advices?: AssistantAdvice[];
   revisions: RevisionFeedback[];
   latest_result?: TaskResult | null;
+  auto_continue_count?: number;
+  last_claim_drift_notices?: string[];
+  last_claim_stale_context_refs?: string[];
   terminal_reason?: string | null;
   events: TaskEvent[];
   created_at: string;

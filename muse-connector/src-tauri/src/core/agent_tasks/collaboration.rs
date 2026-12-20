@@ -591,6 +591,8 @@ impl AgentTaskRuntime {
         }
         t.to = Some(TaskEndpoint::agent(None));
         t.host_restarted_stale = false;
+        t.auto_continue_pending = false;
+        t.managed_cli_session = false;
         if t.max_handoffs == 0 {
             t.max_handoffs = DEFAULT_MAX_HANDOFFS;
         }

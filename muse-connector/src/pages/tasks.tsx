@@ -1008,6 +1008,10 @@ export default function TasksPage({
       allTasks={allTasks}
       mode="canvas"
       spaceLabel={currentSpaceLabel}
+      spaceGuardrails={
+        spaces.find((s) => s.space_id === selectedTask?.space_id)?.guardrails ??
+        currentSpace?.guardrails
+      }
       platform={snap.platform}
       busy={busy}
       replyText={replyText}
@@ -1219,6 +1223,10 @@ export default function TasksPage({
             topBar={topToolbarNode}
             spaceLabel={currentSpaceLabel}
             spaceDescription={currentSpace?.description}
+            spaceGuardrails={
+              spaces.find((s) => s.space_id === selectedTask?.space_id)?.guardrails ??
+              currentSpace?.guardrails
+            }
             platform={snap.platform}
             busy={busy}
             refreshing={loading}
