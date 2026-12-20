@@ -1649,7 +1649,7 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(claim1["short_code"], "T-1");
+        assert_eq!(claim1["short_code"], "#1");
 
         let rel = call(
             2,

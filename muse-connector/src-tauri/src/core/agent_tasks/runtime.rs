@@ -132,6 +132,8 @@ pub struct McpClaimPayload {
     pub short_code: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_attempts: Vec<FailedAttempt>,
+    #[serde(default, skip_serializing_if = "super::model::is_zero_u32")]
+    pub failed_attempts_dropped: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub side_effects: Vec<SideEffectRecord>,
     #[serde(default, skip_serializing_if = "super::model::is_zero_u32")]
@@ -213,7 +215,7 @@ impl RuntimeState {
         let next = self.short_code_seq.checked_add(1)?;
         self.short_code_seq = next;
         self.pending.short_code_seq = true;
-        Some(format!("T-{next}"))
+        Some(format!("#{next}"))
     }
 
     pub(super) fn is_space_archived(&self, space_id: &str) -> bool {
@@ -1230,6 +1232,7 @@ impl AgentTaskRuntime {
             previous_attempt: None,
             short_code,
             failed_attempts: Vec::new(),
+            failed_attempts_dropped: 0,
             side_effects: Vec::new(),
             side_effects_dropped: 0,
             irreversible_side_effects_dropped: 0,
@@ -2175,6 +2178,7 @@ impl AgentTaskRuntime {
         let record_task_id = record.task_id.clone();
         let record_short_code = record.short_code.clone();
         let record_failed_attempts = record.failed_attempts.clone();
+        let record_failed_attempts_dropped = record.failed_attempts_dropped;
         let record_side_effects = record.side_effects.clone();
         let record_side_effects_dropped = record.side_effects_dropped;
         let record_irrev_dropped = record.irreversible_side_effects_dropped;
@@ -2248,6 +2252,13 @@ impl AgentTaskRuntime {
                 record_side_effects.len()
             ));
         }
+        if record_failed_attempts_dropped > 0 {
+            notice.push_str(&format!(
+                "\nNOTE: {} earlier failed_attempts were omitted due to the {}-item cap; review task messages or history if needed.",
+                record_failed_attempts_dropped,
+                super::model::MAX_FAILED_ATTEMPTS
+            ));
+        }
         if record_side_effects_dropped > 0 {
             notice.push_str(&format!(
                 "\nWARNING: {} side_effects were evicted due to the 12-item cap ({} marked irreversible); verify full external actions with the prior agent or workspace before repeating.",
@@ -2266,6 +2277,7 @@ impl AgentTaskRuntime {
             previous_attempt,
             short_code: record_short_code,
             failed_attempts: record_failed_attempts,
+            failed_attempts_dropped: record_failed_attempts_dropped,
             side_effects: record_side_effects,
             side_effects_dropped: record_side_effects_dropped,
             irreversible_side_effects_dropped: record_irrev_dropped,
@@ -2507,7 +2519,11 @@ impl AgentTaskRuntime {
         let failed_attempts = clean_failed_attempts(input.failed_attempts, &actor_label, &now);
         let side_effects = clean_side_effects(input.side_effects, &actor_label, &now);
         let unverified = clean_unverified(input.unverified);
-        merge_failed_attempts(&mut record.failed_attempts, failed_attempts.clone());
+        let dropped_failed =
+            merge_failed_attempts(&mut record.failed_attempts, failed_attempts.clone());
+        record.failed_attempts_dropped = record
+            .failed_attempts_dropped
+            .saturating_add(dropped_failed);
         let (dropped_effects, dropped_irrev) =
             merge_side_effects(&mut record.side_effects, side_effects.clone());
         record.side_effects_dropped = record.side_effects_dropped.saturating_add(dropped_effects);
@@ -3648,6 +3664,7 @@ impl AgentTaskRuntime {
             previous_attempt: record.previous_attempt.clone(),
             short_code: record.short_code.clone(),
             failed_attempts: record.failed_attempts.clone(),
+            failed_attempts_dropped: record.failed_attempts_dropped,
             side_effects: record.side_effects.clone(),
             side_effects_dropped: record.side_effects_dropped,
             irreversible_side_effects_dropped: record.irreversible_side_effects_dropped,
@@ -3816,6 +3833,7 @@ fn status_view_of(
         previous_attempt: record.previous_attempt.clone(),
         short_code: record.short_code.clone(),
         failed_attempts: record.failed_attempts.clone(),
+        failed_attempts_dropped: record.failed_attempts_dropped,
         side_effects: record.side_effects.clone(),
         side_effects_dropped: record.side_effects_dropped,
         irreversible_side_effects_dropped: record.irreversible_side_effects_dropped,
@@ -6010,7 +6028,7 @@ mod tests {
         let mut req1 = sample_req("ledger-t1", Some(WorkspaceMode::Inplace));
         req1.require_plan_review = false;
         let (_, t1) = rt.submit_task(&principal, req1, "127.0.0.1").unwrap();
-        assert_eq!(t1.short_code.as_deref(), Some("T-1"));
+        assert_eq!(t1.short_code.as_deref(), Some("#1"));
 
         let rev = rt
             .handoff_to_muse(
@@ -6023,13 +6041,13 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        assert_eq!(rev["short_code"].as_str(), Some("T-2"));
+        assert_eq!(rev["short_code"].as_str(), Some("#2"));
 
         // Hop 1: Worker A records a ruled-out approach + an irreversible side effect.
         let mut w1 = worker();
         w1.worker_id = "w-hop-1".into();
         let c1 = rt.claim_task(&t1.task_id, w1, None).unwrap();
-        assert_eq!(c1.short_code.as_deref(), Some("T-1"));
+        assert_eq!(c1.short_code.as_deref(), Some("#1"));
         assert!(c1.boundary_notice.contains("VERIFY BEFORE REPORTING"));
         let r1 = rt
             .release_claim_with_details(
@@ -6229,11 +6247,39 @@ mod tests {
         let mut req3 = sample_req("ledger-t3", Some(WorkspaceMode::Inplace));
         req3.require_plan_review = false;
         let (_, t3) = reloaded.submit_task(&principal, req3, "127.0.0.1").unwrap();
-        assert_eq!(t3.short_code.as_deref(), Some("T-3"));
+        assert_eq!(t3.short_code.as_deref(), Some("#3"));
         let reloaded_t1 = reloaded.get_task_detail(&t1.task_id).unwrap();
-        assert_eq!(reloaded_t1.short_code.as_deref(), Some("T-1"));
+        assert_eq!(reloaded_t1.short_code.as_deref(), Some("#1"));
+        assert_eq!(parse_short_code_seq("#12"), Some(12));
+        assert_eq!(parse_short_code_seq("T-12"), Some(12));
+        assert_eq!(parse_short_code_seq("t-9"), Some(9));
         assert_eq!(reloaded_t1.failed_attempts.len(), 2);
+        assert_eq!(reloaded_t1.failed_attempts_dropped, 0);
         assert_eq!(reloaded_t1.side_effects.len(), 1);
+
+        // Verify failed_attempts_dropped counts evictions beyond MAX_FAILED_ATTEMPTS (10).
+        let mut attempts = Vec::new();
+        let batch1: Vec<FailedAttempt> = (1..=8)
+            .map(|i| FailedAttempt {
+                approach: format!("approach-{i}"),
+                outcome: "failed".into(),
+                reason_ruled_out: "n/a".into(),
+                recorded_by: None,
+                recorded_at: None,
+            })
+            .collect();
+        assert_eq!(merge_failed_attempts(&mut attempts, batch1), 0);
+        let batch2: Vec<FailedAttempt> = (9..=13)
+            .map(|i| FailedAttempt {
+                approach: format!("approach-{i}"),
+                outcome: "failed".into(),
+                reason_ruled_out: "n/a".into(),
+                recorded_by: None,
+                recorded_at: None,
+            })
+            .collect();
+        assert_eq!(merge_failed_attempts(&mut attempts, batch2), 3);
+        assert_eq!(attempts.len(), super::super::model::MAX_FAILED_ATTEMPTS);
 
         // Backward compatibility: legacy PreviousAttempt JSON without new fields deserializes cleanly.
         let legacy_prev: PreviousAttempt = serde_json::from_value(serde_json::json!({

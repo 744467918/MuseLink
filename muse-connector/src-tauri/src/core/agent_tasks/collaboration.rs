@@ -472,7 +472,8 @@ impl AgentTaskRuntime {
         }
         let incoming_failed = clean_failed_attempts(details.failed_attempts, actor, &now);
         let incoming_effects = clean_side_effects(details.side_effects, actor, &now);
-        merge_failed_attempts(&mut t.failed_attempts, incoming_failed);
+        let dropped_failed = merge_failed_attempts(&mut t.failed_attempts, incoming_failed);
+        t.failed_attempts_dropped = t.failed_attempts_dropped.saturating_add(dropped_failed);
         let (dropped_effects, dropped_irrev) =
             merge_side_effects(&mut t.side_effects, incoming_effects);
         t.side_effects_dropped = t.side_effects_dropped.saturating_add(dropped_effects);

@@ -434,6 +434,7 @@ export interface TaskDetailView {
   previous_attempt?: PreviousAttempt | null;
   short_code?: string | null;
   failed_attempts?: FailedAttempt[];
+  failed_attempts_dropped?: number;
   side_effects?: SideEffectRecord[];
   side_effects_dropped?: number;
   irreversible_side_effects_dropped?: number;

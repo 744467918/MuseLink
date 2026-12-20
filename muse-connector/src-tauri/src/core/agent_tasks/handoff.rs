@@ -332,6 +332,7 @@ impl AgentTaskRuntime {
             previous_attempt: None,
             short_code,
             failed_attempts: vec![],
+            failed_attempts_dropped: 0,
             side_effects: vec![],
             side_effects_dropped: 0,
             irreversible_side_effects_dropped: 0,

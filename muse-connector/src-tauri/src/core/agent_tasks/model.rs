@@ -171,7 +171,11 @@ pub fn default_max_handoffs() -> u32 {
 }
 
 pub fn parse_short_code_seq(code: &str) -> Option<u64> {
-    code.strip_prefix("T-")?.parse::<u64>().ok()
+    let digits = code
+        .strip_prefix('#')
+        .or_else(|| code.strip_prefix("T-"))
+        .or_else(|| code.strip_prefix("t-"))?;
+    digits.parse::<u64>().ok()
 }
 
 fn default_require_plan_review() -> bool {
@@ -859,6 +863,8 @@ pub struct TaskRecord {
     /// 任务级累积账本：跨多次交接保留已排除死路，不被单次 previous_attempt 覆盖。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_attempts: Vec<FailedAttempt>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub failed_attempts_dropped: u32,
     /// 任务级累积账本：跨多次交接保留已执行的外部/系统副作用，防止重复触发。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub side_effects: Vec<SideEffectRecord>,
@@ -997,6 +1003,8 @@ pub struct AgentTaskStatusView {
     pub short_code: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed_attempts: Vec<FailedAttempt>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub failed_attempts_dropped: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub side_effects: Vec<SideEffectRecord>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
@@ -1064,6 +1072,8 @@ pub struct TaskDetailView {
     pub short_code: Option<String>,
     #[serde(default)]
     pub failed_attempts: Vec<FailedAttempt>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub failed_attempts_dropped: u32,
     #[serde(default)]
     pub side_effects: Vec<SideEffectRecord>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
@@ -1298,7 +1308,7 @@ pub(crate) fn clean_failed_attempts(
 pub(crate) fn merge_failed_attempts(
     existing: &mut Vec<FailedAttempt>,
     incoming: Vec<FailedAttempt>,
-) {
+) -> u32 {
     for item in incoming {
         let key = item.approach.to_ascii_lowercase();
         if let Some(slot) = existing
@@ -1313,6 +1323,9 @@ pub(crate) fn merge_failed_attempts(
     if existing.len() > MAX_FAILED_ATTEMPTS {
         let excess = existing.len() - MAX_FAILED_ATTEMPTS;
         existing.drain(..excess);
+        excess.min(u32::MAX as usize) as u32
+    } else {
+        0
     }
 }
 

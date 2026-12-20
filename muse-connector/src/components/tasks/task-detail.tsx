@@ -1750,6 +1750,14 @@ export function TaskDetail({
                       </div>
                     ))}
                   </div>
+                  {(task.failed_attempts_dropped ?? 0) > 0 ? (
+                    <span className="text-[11px] leading-[16px] text-muted-foreground">
+                      {t(
+                        "另有 {0} 条更早的无效方案因超过上限未展示。",
+                        task.failed_attempts_dropped ?? 0,
+                      )}
+                    </span>
+                  ) : null}
                 </div>
               ) : null}
               {effectsList.length > 0 ? (
