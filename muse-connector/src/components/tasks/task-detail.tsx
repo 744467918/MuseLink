@@ -316,6 +316,10 @@ export function TaskDetail({
   const inheritedTask = task.inherited_from_task_id
     ? taskById.get(task.inherited_from_task_id) ?? null
     : null;
+  const parentTask = task.spec.parent_task_id
+    ? taskById.get(task.spec.parent_task_id) ?? null
+    : null;
+  const childTasks = allTasks.filter((item) => item.spec.parent_task_id === task.task_id);
 
   const copyPickupPrompt = async () => {
     try {
@@ -1523,6 +1527,31 @@ export function TaskDetail({
   const bodyContent = (
     <div className="flex min-w-0 flex-col gap-2 text-sm">
       {/* 1. 仅在异常 / 交棒 / 签收态展示状态提示横幅 */}
+      {task.spec.parent_task_id ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs">
+          <span className="text-muted-foreground">
+            {t(
+              "子任务 · 受父任务 {0} 权限与边界约束",
+              parentTask
+                ? [formatTaskShortCode(parentTask.short_code), parentTask.spec.title]
+                    .filter(Boolean)
+                    .join(" ")
+                : task.spec.parent_task_id,
+            )}
+          </span>
+          {parentTask && onSelectDependencyTask ? (
+            <button
+              type="button"
+              onClick={() => onSelectDependencyTask(parentTask.task_id, parentTask.space_id)}
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1 font-medium text-link-accent hover:underline"
+            >
+              <span>{t("查看父任务")}</span>
+              <ArrowRight className="size-3" />
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
       {task.status === "escalated_to_user" ? (
         <div className="flex flex-col gap-1.5 rounded-lg border border-status-error/45 bg-status-error/10 p-3 text-xs text-status-error">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2085,6 +2114,52 @@ export function TaskDetail({
                 </span>
               </div>
             ) : null}
+          </div>
+        </details>
+      ) : null}
+
+      {/* 7.5 子任务列表（当该任务拆分了子任务时展示） */}
+      {childTasks.length > 0 ? (
+        <details className="group rounded-[10px] border border-border/80 bg-card/40 px-3 py-2">
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground">
+            <span className="inline-flex items-center gap-1.5">
+              <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
+              {t("子任务")}
+            </span>
+            <span className="text-[11px] tabular-nums opacity-75">{childTasks.length}</span>
+          </summary>
+          <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2 text-xs">
+            {childTasks.map((child) => {
+              const childMeta = statusMeta(t, child.status);
+              const childCode = formatTaskShortCode(child.short_code);
+              return onSelectDependencyTask ? (
+                <button
+                  key={child.task_id}
+                  type="button"
+                  onClick={() => onSelectDependencyTask(child.task_id, child.space_id)}
+                  className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-border bg-background px-2 py-0.5 text-left transition-colors hover:border-foreground/35 hover:bg-muted/50"
+                >
+                  {childCode ? (
+                    <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+                      {childCode}
+                    </span>
+                  ) : null}
+                  <span className="truncate font-medium text-foreground">{child.spec.title}</span>
+                  <Badge variant={childMeta.variant} className="shrink-0 px-1.5 py-0 text-[10px] leading-4">
+                    {childMeta.label}
+                  </Badge>
+                  <ArrowRight className="size-3 shrink-0 text-muted-foreground" />
+                </button>
+              ) : (
+                <code
+                  key={child.task_id}
+                  className="rounded border border-border bg-background px-2 py-0.5 font-mono text-[11px] text-muted-foreground"
+                >
+                  {childCode ? `${childCode} ` : ""}
+                  {child.spec.title}
+                </code>
+              );
+            })}
           </div>
         </details>
       ) : null}

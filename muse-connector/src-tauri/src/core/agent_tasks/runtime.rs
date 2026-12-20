@@ -37,13 +37,14 @@ use super::model::{
     CLAIM_MESSAGES_CAP, CLAIM_PREVIOUS_RESULT_SUMMARY_MAX_BYTES, CLAIM_UPSTREAM_SUMMARY_MAX_BYTES,
     CLAIM_UPSTREAM_TOTAL_SUMMARY_MAX_BYTES, ChecklistItem, ClarificationQuestion,
     ConnectedMcpClient, DEFAULT_APPROVAL_TTL_SECS, DEFAULT_MAX_ACTIVE_TASKS, DEFAULT_SPACE_ID,
-    GitBaseline, HandoffFilePreview, MAX_ALLOWED_HANDOFFS, MAX_ALLOWED_REVISIONS,
-    MAX_CONTEXT_REF_HASH_BYTES, MAX_PLAN_FILES, MAX_QUESTION_OPTIONS, MAX_SUMMARY_BYTES,
-    MAX_TIMEOUT_SEC, MCP_SECTION_EVENTS_CAP, MIN_TIMEOUT_SEC, PurgeArchivedOutcome,
-    RevisionFeedback, SpaceGovernanceInput, TaskApprovalHint, TaskApprovalView, TaskDeleteOutcome,
-    TaskDetailView, TaskEvent, TaskFileDiff, TaskPlan, TaskRecord, TaskResult, TaskSpace,
-    TaskSpaceSummary, VerificationRun, WorkerIdentity, WorkspaceMode, is_decision_event,
-    merge_effective_out_of_scope, sanitize_multiline, sanitize_single_line, truncate_utf8_bytes,
+    GitBaseline, HandoffFilePreview, MAX_ACTIVE_SUBTASKS_PER_PARENT, MAX_ALLOWED_HANDOFFS,
+    MAX_ALLOWED_REVISIONS, MAX_CONTEXT_REF_HASH_BYTES, MAX_PLAN_FILES, MAX_QUESTION_OPTIONS,
+    MAX_SUBTASK_DEPTH, MAX_SUMMARY_BYTES, MAX_TIMEOUT_SEC, MCP_SECTION_EVENTS_CAP, MIN_TIMEOUT_SEC,
+    PurgeArchivedOutcome, RevisionFeedback, SpaceGovernanceInput, TaskApprovalHint,
+    TaskApprovalView, TaskDeleteOutcome, TaskDetailView, TaskEvent, TaskFileDiff, TaskPlan,
+    TaskRecord, TaskResult, TaskSpace, TaskSpaceSummary, VerificationRun, WorkerIdentity,
+    WorkspaceMode, is_decision_event, merge_effective_out_of_scope, sanitize_multiline,
+    sanitize_single_line, truncate_utf8_bytes,
 };
 use super::store::{EventsUndo, IdempotencyEntry, TaskStore};
 use super::trash;
@@ -250,6 +251,27 @@ impl RuntimeState {
 
     pub(super) fn is_effectively_archived(&self, task: &TaskRecord) -> bool {
         task.archived || self.is_space_archived(&task.space_id)
+    }
+
+    /// 合并任务自身 `out_of_scope`、祖先父任务链路 `out_of_scope` 及所属空间 `default_out_of_scope`（只收不放）。
+    pub(super) fn effective_out_of_scope_for(&self, task: &TaskRecord) -> Vec<String> {
+        let mut inherited = Vec::new();
+        let mut seen_parents = std::collections::HashSet::new();
+        let mut cursor = task.spec.parent_task_id.as_deref();
+        while let Some(pid) = cursor {
+            if !seen_parents.insert(pid.to_owned()) {
+                break;
+            }
+            let Some(parent) = self.tasks.get(pid) else {
+                break;
+            };
+            inherited.extend(parent.spec.out_of_scope.iter().cloned());
+            cursor = parent.spec.parent_task_id.as_deref();
+        }
+        if let Some(space) = self.spaces.iter().find(|s| s.space_id == task.space_id) {
+            inherited.extend(space.default_out_of_scope.iter().cloned());
+        }
+        merge_effective_out_of_scope(&task.spec.out_of_scope, &inherited)
     }
 
     pub(super) fn active_muse_to_agent_count(&self) -> usize {
@@ -1282,8 +1304,115 @@ impl AgentTaskRuntime {
             return Err(TaskError::Invalid("unknown dependency".into()));
         }
         st.validate_dependencies(&task_id, &principal.token_id, &spec.depends_on)?;
+        // Enforce subtask privilege capping when parent_task_id is set (fail-closed, never wider than parent).
+        let parent_caps = if let Some(parent_id) = spec.parent_task_id.clone() {
+            let parent = st
+                .tasks
+                .get(&parent_id)
+                .filter(|t| {
+                    t.token_id == principal.token_id
+                        && t.direction != TaskDirection::AgentToMuse
+                        && !st.is_effectively_archived(t)
+                })
+                .ok_or_else(|| TaskError::Invalid("unknown or unavailable parent task".into()))?
+                .clone();
+
+            // 1) Nesting depth cap (root = 0, direct child = 1, max = MAX_SUBTASK_DEPTH).
+            let mut depth = 1usize;
+            let mut seen_ancestors = std::collections::HashSet::from([parent_id.clone()]);
+            let mut cur = parent.spec.parent_task_id.as_deref();
+            while let Some(anc_id) = cur {
+                if !seen_ancestors.insert(anc_id.to_owned()) {
+                    return Err(TaskError::Invalid(
+                        "parent task hierarchy cycle detected".into(),
+                    ));
+                }
+                depth += 1;
+                if depth > MAX_SUBTASK_DEPTH {
+                    return Err(TaskError::Invalid(format!(
+                        "subtask nesting exceeds maximum depth ({MAX_SUBTASK_DEPTH})"
+                    )));
+                }
+                cur = st
+                    .tasks
+                    .get(anc_id)
+                    .and_then(|t| t.spec.parent_task_id.as_deref());
+            }
+
+            // 2) Active child concurrency cap per parent task.
+            let active_children = st
+                .tasks
+                .values()
+                .filter(|t| {
+                    t.spec.parent_task_id.as_deref() == Some(parent_id.as_str())
+                        && !st.is_effectively_archived(t)
+                        && t.status.is_active()
+                })
+                .count();
+            if active_children >= MAX_ACTIVE_SUBTASKS_PER_PARENT {
+                return Err(TaskError::Busy(format!(
+                    "too many active subtasks for parent task (maximum {MAX_ACTIVE_SUBTASKS_PER_PARENT})"
+                )));
+            }
+
+            // 3) Same space enforcement (prevents bypassing space guardrails).
+            if let Some(ref requested_space) = spec.space {
+                let parent_space_name = st
+                    .spaces
+                    .iter()
+                    .find(|s| s.space_id == parent.space_id)
+                    .map(|s| s.name.as_str())
+                    .unwrap_or_default();
+                if requested_space != &parent.space_id
+                    && !requested_space.eq_ignore_ascii_case(parent_space_name)
+                {
+                    return Err(TaskError::Invalid(
+                        "subtask must remain in the same space as its parent task".into(),
+                    ));
+                }
+            }
+
+            // 4) Root & directory containment cap.
+            if spec.root != parent.spec.root {
+                return Err(TaskError::Forbidden(
+                    "subtask root cannot escape parent task root".into(),
+                ));
+            }
+            let rel_sub = relative_subpath_if_contained(&source_cwd, &parent.source_cwd)
+                .ok_or_else(|| {
+                    TaskError::Forbidden("subtask cwd cannot escape parent task directory".into())
+                })?;
+
+            // 5) Scope paths cap (inherit or strictly narrow within parent scope_paths).
+            if !parent.spec.scope_paths.is_empty() {
+                cap_subtask_scope_paths(&mut spec.scope_paths, &parent.spec.scope_paths, &rel_sub)
+                    .map_err(TaskError::Forbidden)?;
+            }
+
+            // 6) Plan-first gate cannot be weakened.
+            if parent.spec.require_plan_review && !spec.require_plan_review {
+                return Err(TaskError::Forbidden(
+                    "subtask cannot disable require_plan_review when parent requires plan review"
+                        .into(),
+                ));
+            }
+
+            Some((
+                parent.space_id,
+                parent.spec.timeout_sec,
+                parent.spec.max_revisions,
+                parent.max_handoffs,
+            ))
+        } else {
+            None
+        };
+
         // Resolve or auto-create target space (explicitly targeting an archived space is rejected).
-        let space_id = self.resolve_or_create_space_locked(&mut st, &spec)?;
+        let space_id = if let Some((ref parent_space_id, _, _, _)) = parent_caps {
+            parent_space_id.clone()
+        } else {
+            self.resolve_or_create_space_locked(&mut st, &spec)?
+        };
         let (space_max_handoffs, space_timeout, space_revisions) = st
             .spaces
             .iter()
@@ -1302,9 +1431,14 @@ impl AgentTaskRuntime {
         if revisions_omitted && let Some(r) = space_revisions {
             spec.max_revisions = r.clamp(1, MAX_ALLOWED_REVISIONS);
         }
-        let max_handoffs = space_max_handoffs
+        let mut max_handoffs = space_max_handoffs
             .map(|h| h.clamp(1, MAX_ALLOWED_HANDOFFS))
             .unwrap_or(DEFAULT_MAX_HANDOFFS);
+        if let Some((_, parent_timeout, parent_revisions, parent_handoffs)) = parent_caps {
+            spec.timeout_sec = spec.timeout_sec.min(parent_timeout);
+            spec.max_revisions = spec.max_revisions.min(parent_revisions);
+            max_handoffs = max_handoffs.min(parent_handoffs);
+        }
         let spec_hash = spec.compute_hash();
         let workspace_mode = spec.workspace_mode.unwrap_or(st.default_workspace_mode);
         let now = now_iso();
@@ -2388,6 +2522,14 @@ impl AgentTaskRuntime {
             };
         let existing_handoff_files = self.store.scan_handoff_files(&record_task_id);
 
+        let effective_out_of_scope = st.effective_out_of_scope_for(&st.tasks[task_id]);
+        let parent_cap_label = record_spec.parent_task_id.as_deref().map(|pid| {
+            st.tasks
+                .get(pid)
+                .and_then(|p| p.short_code.as_deref())
+                .map(|code| format!("{code} ({pid})"))
+                .unwrap_or_else(|| pid.to_owned())
+        });
         let (space_context, space_guardrails, space_default_out_of_scope) = st
             .spaces
             .iter()
@@ -2405,8 +2547,13 @@ impl AgentTaskRuntime {
             &handoff_dir,
             &record_spec,
             &space_guardrails,
-            &space_default_out_of_scope,
+            &effective_out_of_scope,
         );
+        if let Some(parent_label) = parent_cap_label {
+            notice.push_str(&format!(
+                "\nSUBTASK PRIVILEGE CAP: Bounded by parent task {parent_label} (directory, scope_paths, out_of_scope, plan-review gate, and limits)."
+            ));
+        }
 
         for context in &upstream_contexts {
             notice.push_str(&format!(
@@ -2702,14 +2849,7 @@ impl AgentTaskRuntime {
                 )));
             }
             let baseline = st.baselines.get(task_id).cloned().unwrap_or_default();
-            let space_out_of_scope = st
-                .spaces
-                .iter()
-                .find(|s| s.space_id == record.space_id)
-                .map(|s| s.default_out_of_scope.as_slice())
-                .unwrap_or(&[]);
-            let effective_out_of_scope =
-                merge_effective_out_of_scope(&record.spec.out_of_scope, space_out_of_scope);
+            let effective_out_of_scope = st.effective_out_of_scope_for(record);
             (
                 record.effective_cwd.clone(),
                 record.workspace_mode,
@@ -4341,6 +4481,68 @@ fn cap_claim_clarifications(
         .filter(|(idx, q)| q.answer.is_none() || keep_answered_from.contains(idx))
         .map(|(_, q)| q.clone())
         .collect()
+}
+
+fn relative_subpath_if_contained(child: &Path, parent: &Path) -> Option<String> {
+    let child_can = std::fs::canonicalize(child).unwrap_or_else(|_| child.to_path_buf());
+    let parent_can = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let rel = child_can.strip_prefix(&parent_can).ok()?;
+    let rel_str = rel
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_owned();
+    Some(rel_str)
+}
+
+fn scope_prefix_covered(candidate: &str, allowed_list: &[String]) -> bool {
+    let norm = candidate.trim_matches('/');
+    allowed_list.iter().any(|allowed| {
+        let a = allowed.trim_matches('/');
+        !a.is_empty() && (norm == a || norm.starts_with(&format!("{a}/")))
+    })
+}
+
+fn cap_subtask_scope_paths(
+    child_scopes: &mut Vec<String>,
+    parent_scopes: &[String],
+    rel_sub: &str,
+) -> Result<(), String> {
+    if child_scopes.is_empty() {
+        if rel_sub.is_empty() {
+            *child_scopes = parent_scopes.to_vec();
+            return Ok(());
+        }
+        if scope_prefix_covered(rel_sub, parent_scopes) {
+            return Ok(());
+        }
+        let prefix = format!("{rel_sub}/");
+        let projected: Vec<String> = parent_scopes
+            .iter()
+            .filter_map(|p| {
+                let norm = p.trim_matches('/');
+                norm.strip_prefix(&prefix).map(str::to_owned)
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        if projected.is_empty() {
+            return Err("subtask cwd is outside parent scope_paths".to_owned());
+        }
+        *child_scopes = projected;
+        return Ok(());
+    }
+
+    for scope in child_scopes.iter() {
+        let combined = if rel_sub.is_empty() {
+            scope.trim_matches('/').to_owned()
+        } else {
+            format!("{rel_sub}/{}", scope.trim_matches('/'))
+        };
+        if !scope_prefix_covered(&combined, parent_scopes) {
+            return Err("subtask scope_paths cannot exceed parent scope_paths".to_owned());
+        }
+    }
+    Ok(())
 }
 
 fn short_id() -> String {
@@ -8801,6 +9003,161 @@ mod tests {
             .unwrap();
         assert_eq!(escalated.status, AgentTaskStatus::EscalatedToUser);
         assert_eq!(escalated.handoff_count, 2);
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn stage3_m4_subtask_privilege_capping_and_limits() {
+        let (base, project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let sibling_dir = base.join("workspace").join("other");
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        std::fs::create_dir_all(project_dir.join("src/sub")).unwrap();
+        std::fs::create_dir_all(project_dir.join("docs")).unwrap();
+
+        let sp = rt
+            .create_space_with_governance(
+                "ParentSpace",
+                None,
+                Some(SpaceGovernanceInput {
+                    default_max_handoffs: Some(3),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        let other_sp = rt.create_space("OtherSpace", None).unwrap();
+
+        // Parent task with tight bounds.
+        let mut p_req = sample_req("m4-parent", Some(WorkspaceMode::Inplace));
+        p_req.space = Some(sp.space_id.clone());
+        p_req.scope_paths = vec!["src".into()];
+        p_req.out_of_scope = vec!["src/forbidden/".into()];
+        p_req.require_plan_review = true;
+        p_req.timeout_sec = Some(600);
+        p_req.max_revisions = Some(2);
+        let (_, parent) = rt.submit_task(&principal, p_req, "127.0.0.1").unwrap();
+
+        // 1. Unknown parent rejected.
+        let mut bad_parent = sample_req("m4-bad-p", Some(WorkspaceMode::Inplace));
+        bad_parent.parent_task_id = Some("tsk_missing".into());
+        assert!(matches!(
+            rt.submit_task(&principal, bad_parent, "127.0.0.1"),
+            Err(TaskError::Invalid(_))
+        ));
+
+        // 2. Different space rejected.
+        let mut bad_space = sample_req("m4-bad-sp", Some(WorkspaceMode::Inplace));
+        bad_space.parent_task_id = Some(parent.task_id.clone());
+        bad_space.space = Some(other_sp.space_id.clone());
+        assert!(matches!(
+            rt.submit_task(&principal, bad_space, "127.0.0.1"),
+            Err(TaskError::Invalid(_))
+        ));
+
+        let make_child = |idem: &str, pid: &str| {
+            let mut r = sample_req(idem, Some(WorkspaceMode::Inplace));
+            r.space = None;
+            r.parent_task_id = Some(pid.to_owned());
+            r
+        };
+
+        // 3. Escaping parent directory rejected.
+        let mut bad_cwd = make_child("m4-bad-cwd", &parent.task_id);
+        bad_cwd.cwd = "other".into();
+        assert!(matches!(
+            rt.submit_task(&principal, bad_cwd, "127.0.0.1"),
+            Err(TaskError::Forbidden(_))
+        ));
+
+        // 4. Escaping parent scope_paths rejected.
+        let mut bad_scope = make_child("m4-bad-scope", &parent.task_id);
+        bad_scope.scope_paths = vec!["docs".into()];
+        assert!(matches!(
+            rt.submit_task(&principal, bad_scope, "127.0.0.1"),
+            Err(TaskError::Forbidden(_))
+        ));
+
+        // 5. Disabling require_plan_review when parent requires it is rejected.
+        let mut bad_gate = make_child("m4-bad-gate", &parent.task_id);
+        bad_gate.require_plan_review = false;
+        assert!(matches!(
+            rt.submit_task(&principal, bad_gate, "127.0.0.1"),
+            Err(TaskError::Forbidden(_))
+        ));
+
+        // 6. Valid child inherits space, scope_paths, clamped quotas, and parent out_of_scope drift.
+        let mut c1_req = make_child("m4-child-1", &parent.task_id);
+        c1_req.scope_paths = vec![]; // omitted -> inherits ["src"]
+        c1_req.out_of_scope = vec!["README.md".into()];
+        c1_req.require_plan_review = true;
+        c1_req.timeout_sec = Some(3600); // clamped to parent's 600
+        c1_req.max_revisions = Some(5); // clamped to parent's 2
+        let (_, c1) = rt.submit_task(&principal, c1_req, "127.0.0.1").unwrap();
+        assert_eq!(c1.space_id, sp.space_id);
+        assert_eq!(c1.max_revisions, 2);
+        assert_eq!(c1.max_handoffs, 3);
+        let c1_detail = rt.get_task_detail(&c1.task_id).unwrap();
+        assert_eq!(c1_detail.spec.timeout_sec, 600);
+        assert_eq!(c1_detail.spec.scope_paths, vec!["src".to_owned()]);
+
+        let mut w = worker();
+        w.worker_id = "w-m4-1".into();
+        let claim = rt.claim_task(&c1.task_id, w, None).unwrap();
+        assert!(claim.boundary_notice.contains("SUBTASK PRIVILEGE CAP:"));
+        assert!(claim.boundary_notice.contains("src/forbidden/"));
+
+        // Touching parent's out_of_scope path triggers drift warning in child submit_result.
+        std::fs::create_dir_all(project_dir.join("src/forbidden")).unwrap();
+        std::fs::write(project_dir.join("src/forbidden/leak.rs"), "pub fn x() {}\n").unwrap();
+        let res = rt
+            .submit_result(
+                &c1.task_id,
+                "w-m4-1",
+                ResultSubmitInput {
+                    summary: "done".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            res.git_evidence
+                .out_of_scope_paths_touched
+                .iter()
+                .any(|p| p == "src/forbidden/leak.rs")
+        );
+
+        // 7. Nesting depth cap: depth 1 (c1) -> depth 2 (c2) -> depth 3 (c3) ok, depth 4 rejected!
+        let mut c2_req = make_child("m4-depth-2", &c1.task_id);
+        c2_req.scope_paths = vec!["src/sub".into()];
+        let (_, c2) = rt.submit_task(&principal, c2_req, "127.0.0.1").unwrap();
+
+        let mut c3_req = make_child("m4-depth-3", &c2.task_id);
+        c3_req.scope_paths = vec!["src/sub".into()];
+        let (_, c3) = rt.submit_task(&principal, c3_req, "127.0.0.1").unwrap();
+
+        let mut c4_req = make_child("m4-depth-4", &c3.task_id);
+        c4_req.scope_paths = vec!["src/sub".into()];
+        assert!(matches!(
+            rt.submit_task(&principal, c4_req, "127.0.0.1"),
+            Err(TaskError::Invalid(_))
+        ));
+
+        // 8. Active subtasks cap per parent (max 4): cancel c2/c3 so global max_active_tasks doesn't interfere.
+        rt.cancel_task(None, "desktop:local", &c3.task_id, None)
+            .unwrap();
+        rt.cancel_task(None, "desktop:local", &c2.task_id, None)
+            .unwrap();
+        for idx in 2..=4 {
+            let mut sib = make_child(&format!("m4-sib-{idx}"), &parent.task_id);
+            sib.scope_paths = vec!["src".into()];
+            rt.submit_task(&principal, sib, "127.0.0.1").unwrap();
+        }
+        let mut sib5 = make_child("m4-sib-5", &parent.task_id);
+        sib5.scope_paths = vec!["src".into()];
+        assert!(matches!(
+            rt.submit_task(&principal, sib5, "127.0.0.1"),
+            Err(TaskError::Busy(_))
+        ));
 
         let _ = std::fs::remove_dir_all(base);
     }
