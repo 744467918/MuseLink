@@ -25,8 +25,8 @@ use super::agent_tasks::model::{
     MAX_CONTEXT_POINTERS, MAX_FAILED_ATTEMPTS, MAX_SIDE_EFFECTS, MAX_UNVERIFIED_ITEMS,
 };
 use super::agent_tasks::{
-    AgentTaskRuntime, AgentTaskStatus, ChecklistItem, ContextPointer, FailedAttempt,
-    PlanSubmitInput, ReleaseDetails, ResultSubmitInput, SideEffectRecord, TaskError,
+    AgentTaskRuntime, AgentTaskStatus, ChecklistItem, ContextPointer, EvidenceSource,
+    FailedAttempt, PlanSubmitInput, ReleaseDetails, ResultSubmitInput, SideEffectRecord, TaskError,
     VerificationRun, WorkerIdentity,
 };
 use super::token;
@@ -668,16 +668,23 @@ fn dispatch_tool(tasks: &AgentTaskRuntime, name: &str, args: Value) -> Result<Va
             let task_id = req_str(&args, "task_id")?;
             let worker_id = req_str(&args, "worker_id")?;
             let summary = req_str(&args, "summary")?.to_owned();
-            let checklist: Vec<ChecklistItem> = args
+            let mut checklist: Vec<ChecklistItem> = args
                 .get("checklist")
                 .cloned()
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
-            let verification_runs: Vec<VerificationRun> = args
+            let mut verification_runs: Vec<VerificationRun> = args
                 .get("verification_runs")
                 .cloned()
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default();
+            // 服务端防伪：本机 MCP Worker 提交的检查项与命令结果强制标为 self_reported，绝不采信自报 system_verified / peer_reviewed。
+            for item in &mut checklist {
+                item.source = EvidenceSource::SelfReported;
+            }
+            for run in &mut verification_runs {
+                run.source = EvidenceSource::SelfReported;
+            }
             let failed_attempts: Vec<FailedAttempt> = match args.get("failed_attempts") {
                 None | Some(Value::Null) => Vec::new(),
                 Some(v) => serde_json::from_value(v.clone())
@@ -1954,6 +1961,185 @@ mod tests {
         )
         .await;
         assert_eq!(ok_null["status"], "queued");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn stage2_m3_mcp_submit_result_forces_self_reported_and_sections_work() {
+        let base = std::env::temp_dir().join(format!("muselink-mcp-m3-{}", token::generate()));
+        let home = base.join("home");
+        let root_dir = base.join("workspace");
+        let proj = root_dir.join("demo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: BTreeMap::from([("work".to_owned(), root_dir)]),
+            network_roots: BTreeMap::new(),
+            folder_grants: None,
+            disks: None,
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+        };
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Production,
+            onboarding_qa: false,
+            home: home.clone(),
+        };
+        let (access, _) = AccessRuntime::open(&profile);
+        access.save_and_reconcile(policy, true, || {}).unwrap();
+        let rt = AgentTaskRuntime::new(
+            &home,
+            true,
+            WorkspaceMode::Inplace,
+            AgentTaskInboxMode::NotifyDirect,
+            access,
+        );
+        let mcp_state = LocalMcpState::open(&home, rt.clone());
+        let secret = mcp_state.token_secret();
+        let app = router(mcp_state);
+
+        // Tool count must remain at baseline 11, with sections schema on muselink_get_task.
+        let list_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::HOST, "127.0.0.1:18796")
+            .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}).to_string(),
+            ))
+            .unwrap();
+        let list_resp = app.clone().oneshot(list_req).await.unwrap();
+        let list_val: Value = serde_json::from_slice(
+            &axum::body::to_bytes(list_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let tools = list_val["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 11);
+        let get_tool = tools
+            .iter()
+            .find(|t| t["name"] == "muselink_get_task")
+            .unwrap();
+        assert!(get_tool["inputSchema"]["properties"]["sections"].is_object());
+
+        let principal = AgentPrincipal {
+            token_id: "tok_m3".into(),
+            muse_name: Some("Muse".into()),
+            previous_muse_name: None,
+            note: String::new(),
+            token_hint: "mfa_m3".into(),
+            scopes: AgentTokenScopes {
+                search: true,
+                read: true,
+                write: true,
+                exec: false,
+                agent_tasks: true,
+            },
+            agent_task_inbox_mode: AgentTaskInboxMode::NotifyDirect,
+            roots: None,
+        };
+        let (_, task) = rt
+            .submit_task(
+                &principal,
+                AgentTaskSubmitRequest {
+                    title: "M3 evidence check".into(),
+                    goal: "Test source sanitization".into(),
+                    root: "work".into(),
+                    cwd: "demo".into(),
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["none".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::Inplace),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: None,
+                    max_revisions: None,
+                    idempotency_key: "mcp-m3-1".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+
+        let call = |id: u64, name: &'static str, args: Value| {
+            let app = app.clone();
+            let secret = secret.clone();
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "127.0.0.1:18796")
+                    .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}).to_string(),
+                    ))
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                let val: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                assert!(!val["result"]["isError"].as_bool().unwrap_or(true), "{val}");
+                val["result"]["structuredContent"].clone()
+            }
+        };
+
+        call(
+            2,
+            "muselink_claim_task",
+            json!({"task_id": task.task_id, "worker_kind": "codex", "worker_id": "mcp-m3-w1"}),
+        )
+        .await;
+
+        // Untrusted MCP worker tries to forge system_verified / peer_reviewed -> must be forced to self_reported.
+        let submitted = call(
+            3,
+            "muselink_submit_result",
+            json!({
+                "task_id": task.task_id,
+                "worker_id": "mcp-m3-w1",
+                "summary": "All done",
+                "verification_runs": [{
+                    "command": "cargo test",
+                    "exit_code": 0,
+                    "summary": "ok",
+                    "source": "system_verified"
+                }],
+                "checklist": [{
+                    "criterion": "ok",
+                    "status": "passed",
+                    "evidence": "checked",
+                    "source": "peer_reviewed"
+                }]
+            }),
+        )
+        .await;
+        assert!(submitted["verification_runs"][0].get("source").is_none());
+        assert!(submitted["checklist"][0].get("source").is_none());
+
+        // On-demand sections fetch via MCP returns only requested sections.
+        let sections = call(
+            4,
+            "muselink_get_task",
+            json!({"task_id": task.task_id, "sections": ["result", "ledger"]}),
+        )
+        .await;
+        assert_eq!(sections["latest_result"]["summary"], "All done");
+        assert!(sections.get("failed_attempts").is_some());
+        assert!(sections.get("messages").is_none());
+        assert!(sections.get("plan").is_none());
 
         let _ = std::fs::remove_dir_all(&base);
     }

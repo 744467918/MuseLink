@@ -179,24 +179,47 @@ impl TaskRecord {
 impl AgentTaskRuntime {
     pub fn spaces_for(&self, token: &str) -> Value {
         let st = self.current_state();
-        let spaces:Vec<_>=st.spaces.iter().filter_map(|space|{
-            let mut any=false;
-            let mut own=false;
-            let (mut total,mut active,mut attention,mut ack)=(0,0,0,0);
-            for t in st.tasks.values().filter(|t|t.space_id==space.space_id){
-                any=true;
-                if !t.visible_for(token){continue;}
-                own=true;
-                if t.archived {continue;}
-                total+=1;
-                active+=usize::from(t.status.is_active());
-                attention+=usize::from(t.needs_attention());
-                ack+=usize::from(t.status==AgentTaskStatus::AwaitingMuseAck);
-            }
-            if space.space_id!=DEFAULT_SPACE_ID && !own && (space.archived || any){return None;}
-            Some(json!({"space_id":space.space_id,"name":space.name,"description":space.description,"archived":space.archived,
-                "total_tasks":total,"active_tasks":active,"needs_attention":attention,"awaiting_muse_ack":ack}))
-        }).collect();
+        let spaces: Vec<_> = st
+            .spaces
+            .iter()
+            .filter_map(|space| {
+                let mut any = false;
+                let mut own = false;
+                let (mut total, mut active, mut attention, mut ack) = (0, 0, 0, 0);
+                for t in st.tasks.values().filter(|t| t.space_id == space.space_id) {
+                    any = true;
+                    if !t.visible_for(token) {
+                        continue;
+                    }
+                    own = true;
+                    if t.archived {
+                        continue;
+                    }
+                    total += 1;
+                    active += usize::from(t.status.is_active());
+                    attention += usize::from(t.needs_attention());
+                    ack += usize::from(t.status == AgentTaskStatus::AwaitingMuseAck);
+                }
+                if space.space_id != DEFAULT_SPACE_ID && !own && (space.archived || any) {
+                    return None;
+                }
+                Some(json!({
+                    "space_id": space.space_id,
+                    "name": space.name,
+                    "description": space.description,
+                    "default_out_of_scope": space.default_out_of_scope,
+                    "default_max_handoffs": space.default_max_handoffs,
+                    "default_max_revisions": space.default_max_revisions,
+                    "default_timeout_sec": space.default_timeout_sec,
+                    "guardrails": space.guardrails,
+                    "archived": space.archived,
+                    "total_tasks": total,
+                    "active_tasks": active,
+                    "needs_attention": attention,
+                    "awaiting_muse_ack": ack
+                }))
+            })
+            .collect();
         json!({"spaces":spaces})
     }
 

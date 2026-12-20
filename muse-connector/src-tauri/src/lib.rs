@@ -497,11 +497,12 @@ async fn stop_agent_task_cli_run(
 async fn create_task_space(
     name: String,
     description: Option<String>,
+    governance: Option<core::agent_tasks::SpaceGovernanceInput>,
     state: tauri::State<'_, Services>,
 ) -> Result<core::agent_tasks::TaskSpace, String> {
     let controller = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        controller.create_task_space(&name, description.as_deref())
+        controller.create_task_space(&name, description.as_deref(), governance)
     })
     .await
     .map_err(|_| "failed to create task space".to_owned())?
@@ -525,11 +526,17 @@ async fn update_task_space(
     space_id: String,
     name: Option<String>,
     description: Option<String>,
+    governance: Option<core::agent_tasks::SpaceGovernanceInput>,
     state: tauri::State<'_, Services>,
 ) -> Result<core::agent_tasks::TaskSpace, String> {
     let controller = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        controller.update_task_space(&space_id, name.as_deref(), description.as_deref())
+        controller.update_task_space(
+            &space_id,
+            name.as_deref(),
+            description.as_deref(),
+            governance,
+        )
     })
     .await
     .map_err(|_| "failed to update task space".to_owned())?

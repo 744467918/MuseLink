@@ -557,6 +557,33 @@ export function TaskDetail({
         .join(" · ")
     : resultRevLabel;
 
+  const systemChecklist = (task.latest_result?.checklist ?? []).filter(
+    (item) => item.source === "system_verified",
+  );
+  const reportedChecklist = (task.latest_result?.checklist ?? []).filter(
+    (item) => item.source !== "system_verified",
+  );
+  const systemRuns = (task.latest_result?.verification_runs ?? []).filter(
+    (run) => run.source === "system_verified",
+  );
+  const reportedRuns = (task.latest_result?.verification_runs ?? []).filter(
+    (run) => run.source !== "system_verified",
+  );
+  const hasSystemVerifiedBlock = Boolean(
+    task.latest_result &&
+      (task.latest_result.git_evidence.git_available ||
+        !reverse ||
+        task.latest_result.git_evidence.drift_warnings.length > 0 ||
+        systemChecklist.length > 0 ||
+        systemRuns.length > 0),
+  );
+  const hasAgentReportedBlock = Boolean(
+    task.latest_result &&
+      (reportedChecklist.length > 0 ||
+        reportedRuns.length > 0 ||
+        (task.latest_result.unverified && task.latest_result.unverified.length > 0)),
+  );
+
   const resultSection = task.latest_result ? (
     <div className="flex flex-col gap-3 rounded-[10px] border border-border bg-card/45 p-3.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -569,15 +596,6 @@ export function TaskDetail({
           </span>
         ) : null}
       </div>
-
-      {task.latest_result.git_evidence.drift_warnings.length > 0 ? (
-        <div className="flex flex-col gap-1 rounded-md border border-status-error/45 bg-status-error/10 p-2.5 text-xs text-status-error">
-          <span className="font-medium">{t("检测到超出约定范围或敏感路径改动")}</span>
-          {task.latest_result.git_evidence.drift_warnings.map((w, i) => (
-            <span key={i}>{w}</span>
-          ))}
-        </div>
-      ) : null}
 
       {/* 1. 交付说明置顶（支持完整 Markdown，长文默认限高可一键展开） */}
       {resultSummary.trim() ? (
@@ -619,98 +637,184 @@ export function TaskDetail({
         </div>
       ) : null}
 
-      {/* 2. 验收自检清单（仅当 Agent 提交了结构化自检项时展示） */}
-      {task.latest_result.checklist.length > 0 ? (
-        <div className="flex flex-col gap-1 border-t border-border/60 pt-2.5">
-          <span className="text-[11px] font-medium text-muted-foreground">
-            {t("验收自检")}
-          </span>
-          <div className="flex flex-col gap-1">
-            {task.latest_result.checklist.map((item, idx) => (
-              <div
-                key={idx}
-                className="flex items-start gap-1.5 text-xs leading-[18px]"
-              >
-                {item.status === "passed" ? (
-                  <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-status-success" />
-                ) : item.status === "failed" ? (
-                  <XCircle className="mt-0.5 size-3.5 shrink-0 text-status-error" />
-                ) : (
-                  <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-status-warning" />
-                )}
-                <div className="min-w-0 flex-1">
-                  <span className="text-foreground/90">{item.criterion}</span>
-                  {item.evidence ? (
-                    <span className="ml-1.5 text-muted-foreground">— {item.evidence}</span>
-                  ) : null}
-                </div>
-              </div>
-            ))}
+      {/* 2. MuseLink 独立核验（Git diff / 漂移 / 敏感路径 / 系统级核验条目） */}
+      {hasSystemVerifiedBlock ? (
+        <div className="flex flex-col gap-2 border-t border-border/60 pt-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-medium text-foreground/85">
+              {t("MuseLink 独立核验")}
+            </span>
+            <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+              {t("系统核验")}
+            </Badge>
           </div>
-        </div>
-      ) : null}
 
-      {/* 3. 验证命令结果（紧凑单行状态条） */}
-      {task.latest_result.verification_runs.length > 0 ? (
-        <div className="flex flex-col gap-1.5 border-t border-border/60 pt-2.5">
-          <span className="text-[11px] font-medium text-muted-foreground">
-            {t("验证命令结果")}
-          </span>
-          <div className="flex flex-col gap-1">
-            {task.latest_result.verification_runs.map((run, idx) => (
-              <div
-                key={idx}
-                className="flex items-center justify-between gap-2 rounded-md border border-border/60 bg-background/50 px-2.5 py-1.5 text-xs"
-              >
-                <code className="truncate font-mono text-[11px] text-foreground/90">
-                  {run.command}
-                </code>
-                <Badge
-                  variant={run.exit_code === 0 ? "secondary" : "danger"}
-                  className="shrink-0 px-1.5 py-0 font-mono text-[10px] leading-4"
+          {task.latest_result.git_evidence.drift_warnings.length > 0 ? (
+            <div className="flex flex-col gap-1 rounded-md border border-status-error/45 bg-status-error/10 p-2.5 text-xs text-status-error">
+              <span className="font-medium">{t("检测到超出约定范围或敏感路径改动")}</span>
+              {task.latest_result.git_evidence.drift_warnings.map((w, i) => (
+                <span key={i}>{w}</span>
+              ))}
+            </div>
+          ) : null}
+
+          {systemChecklist.length > 0 ? (
+            <div className="flex flex-col gap-1">
+              {systemChecklist.map((item, idx) => (
+                <div
+                  key={idx}
+                  className="flex items-start gap-1.5 text-xs leading-[18px]"
                 >
-                  exit {run.exit_code}
-                </Badge>
-              </div>
-            ))}
+                  {item.status === "passed" ? (
+                    <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-status-success" />
+                  ) : item.status === "failed" ? (
+                    <XCircle className="mt-0.5 size-3.5 shrink-0 text-status-error" />
+                  ) : (
+                    <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-status-warning" />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <span className="text-foreground/90">{item.criterion}</span>
+                    {item.evidence ? (
+                      <span className="ml-1.5 text-muted-foreground">— {item.evidence}</span>
+                    ) : null}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : null}
+
+          {systemRuns.length > 0 ? (
+            <div className="flex flex-col gap-1">
+              {systemRuns.map((run, idx) => (
+                <div
+                  key={idx}
+                  className="flex items-center justify-between gap-2 rounded-md border border-border/60 bg-background/50 px-2.5 py-1.5 text-xs"
+                >
+                  <code className="truncate font-mono text-[11px] text-foreground/90">
+                    {run.command}
+                  </code>
+                  <Badge
+                    variant={run.exit_code === 0 ? "secondary" : "danger"}
+                    className="shrink-0 px-1.5 py-0 font-mono text-[10px] leading-4"
+                  >
+                    exit {run.exit_code}
+                  </Badge>
+                </div>
+              ))}
+            </div>
+          ) : null}
+
+          {task.latest_result.git_evidence.git_available ? (
+            <DiffViewer
+              taskId={task.task_id}
+              revision={task.latest_result.revision}
+              changedFiles={task.latest_result.git_evidence.task_changed_files}
+              sensitivePaths={task.latest_result.git_evidence.sensitive_paths_touched}
+              outOfScopePaths={task.latest_result.git_evidence.out_of_scope_paths_touched}
+              diffStat={task.latest_result.git_evidence.diff_stat}
+              worktreeCleaned={task.worktree_cleaned}
+              branch={task.latest_result.git_evidence.branch}
+              baseCommit={task.latest_result.git_evidence.base_commit}
+              headCommit={task.latest_result.git_evidence.head_commit}
+            />
+          ) : !reverse ? (
+            <span className="text-caption text-muted-foreground">
+              {t("目标目录非 Git 仓库，跳过 Git 变更比对。")}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* 3. Agent 自报（验收自检 / 验证命令结果 / 待验证项） */}
+      {hasAgentReportedBlock ? (
+        <div className="flex flex-col gap-2.5 border-t border-border/60 pt-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-medium text-muted-foreground">
+              {t("Agent 自报")}
+            </span>
           </div>
-        </div>
-      ) : null}
 
-      {/* 3.5 待验证项（提醒审阅者关注尚未覆盖的检查） */}
-      {task.latest_result.unverified && task.latest_result.unverified.length > 0 ? (
-        <div className="flex flex-col gap-1 border-t border-border/60 pt-2.5">
-          <span className="text-[11px] font-medium text-muted-foreground">
-            {t("待验证项")}
-          </span>
-          <ul className="list-disc space-y-0.5 pl-4 text-xs leading-[18px] text-status-warning">
-            {task.latest_result.unverified.map((item, idx) => (
-              <li key={idx}>{item}</li>
-            ))}
-          </ul>
-        </div>
-      ) : null}
+          {reportedChecklist.length > 0 ? (
+            <div className="flex flex-col gap-1">
+              <span className="text-[11px] font-medium text-muted-foreground">
+                {t("验收自检")}
+              </span>
+              <div className="flex flex-col gap-1">
+                {reportedChecklist.map((item, idx) => (
+                  <div
+                    key={idx}
+                    className="flex items-start gap-1.5 text-xs leading-[18px]"
+                  >
+                    {item.status === "passed" ? (
+                      <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-status-success" />
+                    ) : item.status === "failed" ? (
+                      <XCircle className="mt-0.5 size-3.5 shrink-0 text-status-error" />
+                    ) : (
+                      <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-status-warning" />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <span className="text-foreground/90">{item.criterion}</span>
+                      {item.source === "peer_reviewed" ? (
+                        <Badge variant="outline" className="ml-1.5 px-1.5 py-0 text-[10px]">
+                          {t("他方复核")}
+                        </Badge>
+                      ) : null}
+                      {item.evidence ? (
+                        <span className="ml-1.5 text-muted-foreground">— {item.evidence}</span>
+                      ) : null}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
 
-      {/* 4. 代码变更紧凑卡片（Codex 风格，点击任意文件或「查看变更」弹大窗审阅） */}
-      {task.latest_result.git_evidence.git_available ? (
-        <div className="border-t border-border/60 pt-2.5">
-          <DiffViewer
-            taskId={task.task_id}
-            revision={task.latest_result.revision}
-            changedFiles={task.latest_result.git_evidence.task_changed_files}
-            sensitivePaths={task.latest_result.git_evidence.sensitive_paths_touched}
-            outOfScopePaths={task.latest_result.git_evidence.out_of_scope_paths_touched}
-            diffStat={task.latest_result.git_evidence.diff_stat}
-            worktreeCleaned={task.worktree_cleaned}
-            branch={task.latest_result.git_evidence.branch}
-            baseCommit={task.latest_result.git_evidence.base_commit}
-            headCommit={task.latest_result.git_evidence.head_commit}
-          />
+          {reportedRuns.length > 0 ? (
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[11px] font-medium text-muted-foreground">
+                {t("验证命令结果")}
+              </span>
+              <div className="flex flex-col gap-1">
+                {reportedRuns.map((run, idx) => (
+                  <div
+                    key={idx}
+                    className="flex items-center justify-between gap-2 rounded-md border border-border/60 bg-background/50 px-2.5 py-1.5 text-xs"
+                  >
+                    <code className="truncate font-mono text-[11px] text-foreground/90">
+                      {run.command}
+                    </code>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {run.source === "peer_reviewed" ? (
+                        <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                          {t("他方复核")}
+                        </Badge>
+                      ) : null}
+                      <Badge
+                        variant={run.exit_code === 0 ? "secondary" : "danger"}
+                        className="shrink-0 px-1.5 py-0 font-mono text-[10px] leading-4"
+                      >
+                        exit {run.exit_code}
+                      </Badge>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+
+          {task.latest_result.unverified && task.latest_result.unverified.length > 0 ? (
+            <div className="flex flex-col gap-1">
+              <span className="text-[11px] font-medium text-muted-foreground">
+                {t("待验证项")}
+              </span>
+              <ul className="list-disc space-y-0.5 pl-4 text-xs leading-[18px] text-status-warning">
+                {task.latest_result.unverified.map((item, idx) => (
+                  <li key={idx}>{item}</li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
         </div>
-      ) : !reverse ? (
-        <span className="text-caption text-muted-foreground">
-          {t("目标目录非 Git 仓库，跳过 Git 变更比对。")}
-        </span>
       ) : null}
     </div>
   ) : null;

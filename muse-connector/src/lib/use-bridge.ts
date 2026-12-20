@@ -180,12 +180,25 @@ export interface AgentTokenView {
   has_effective_grant: boolean;
   has_pending_secret: boolean;
 }
+export type EvidenceSource = "self_reported" | "system_verified" | "peer_reviewed";
+export interface SpaceGovernanceInput {
+  default_out_of_scope: string[];
+  default_max_handoffs: number | null;
+  default_max_revisions: number | null;
+  default_timeout_sec: number | null;
+  guardrails: string[];
+}
 export interface TaskSpace {
   space_id: string;
   name: string;
   description?: string | null;
   default_root?: string | null;
   default_cwd_rel?: string | null;
+  default_out_of_scope?: string[];
+  default_max_handoffs?: number | null;
+  default_max_revisions?: number | null;
+  default_timeout_sec?: number | null;
+  guardrails?: string[];
   archived: boolean;
   created_at: string;
   updated_at: string;
@@ -386,8 +399,18 @@ export interface TaskResult {
   worker?: WorkerIdentity | null;
   git_evidence: GitEvidence;
   handoff_files?: HandoffFileEntry[];
-  verification_runs: Array<{ command: string; exit_code: number; summary: string }>;
-  checklist: Array<{ criterion: string; status: "passed" | "failed" | "blocked"; evidence: string }>;
+  verification_runs: Array<{
+    command: string;
+    exit_code: number;
+    summary: string;
+    source?: EvidenceSource;
+  }>;
+  checklist: Array<{
+    criterion: string;
+    status: "passed" | "failed" | "blocked";
+    evidence: string;
+    source?: EvidenceSource;
+  }>;
   failed_attempts?: FailedAttempt[];
   unverified?: string[];
   side_effects?: SideEffectRecord[];

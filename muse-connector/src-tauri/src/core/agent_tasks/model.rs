@@ -29,6 +29,9 @@ pub const MAX_TIMEOUT_SEC: u64 = 7200;
 pub const DEFAULT_MAX_REVISIONS: u32 = 3;
 pub const MAX_ALLOWED_REVISIONS: u32 = 5;
 pub const DEFAULT_MAX_HANDOFFS: u32 = 4;
+pub const MAX_ALLOWED_HANDOFFS: u32 = 10;
+pub const MAX_SPACE_GUARDRAILS: usize = 8;
+pub const MAX_SPACE_GUARDRAIL_CHARS: usize = 120;
 pub const MAX_FAILED_ATTEMPTS: usize = 10;
 pub const MAX_SIDE_EFFECTS: usize = 12;
 pub const MAX_UNVERIFIED_ITEMS: usize = 8;
@@ -53,10 +56,77 @@ pub struct TaskSpace {
     pub default_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_cwd_rel: Option<String>,
+    /// 机器可执行默认边界与 Loop 边界预留：空间内任务共享的默认禁止项与上限配置。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_out_of_scope: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_max_handoffs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_max_revisions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_timeout_sec: Option<u64>,
+    /// 精简对齐条款（硬上限 ≤ 8 条、单条 ≤ 120 字），注入 claim_task 并暴露给 Muse 助理对账。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guardrails: Vec<String>,
     #[serde(default)]
     pub archived: bool,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpaceGovernanceInput {
+    #[serde(default)]
+    pub default_out_of_scope: Vec<String>,
+    #[serde(default)]
+    pub default_max_handoffs: Option<u32>,
+    #[serde(default)]
+    pub default_max_revisions: Option<u32>,
+    #[serde(default)]
+    pub default_timeout_sec: Option<u64>,
+    #[serde(default)]
+    pub guardrails: Vec<String>,
+}
+
+impl SpaceGovernanceInput {
+    pub fn validate(self) -> Result<Self, String> {
+        let default_out_of_scope = clean_space_out_of_scope(self.default_out_of_scope)?;
+        let default_max_handoffs = match self.default_max_handoffs {
+            Some(v) if (1..=MAX_ALLOWED_HANDOFFS).contains(&v) => Some(v),
+            Some(_) => {
+                return Err(format!(
+                    "default_max_handoffs must be between 1 and {MAX_ALLOWED_HANDOFFS}"
+                ));
+            }
+            None => None,
+        };
+        let default_max_revisions = match self.default_max_revisions {
+            Some(v) if (1..=MAX_ALLOWED_REVISIONS).contains(&v) => Some(v),
+            Some(_) => {
+                return Err(format!(
+                    "default_max_revisions must be between 1 and {MAX_ALLOWED_REVISIONS}"
+                ));
+            }
+            None => None,
+        };
+        let default_timeout_sec = match self.default_timeout_sec {
+            Some(v) if (MIN_TIMEOUT_SEC..=MAX_TIMEOUT_SEC).contains(&v) => Some(v),
+            Some(_) => {
+                return Err(format!(
+                    "default_timeout_sec must be between {MIN_TIMEOUT_SEC} and {MAX_TIMEOUT_SEC}"
+                ));
+            }
+            None => None,
+        };
+        let guardrails = clean_space_guardrails(self.guardrails)?;
+        Ok(Self {
+            default_out_of_scope,
+            default_max_handoffs,
+            default_max_revisions,
+            default_timeout_sec,
+            guardrails,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -419,12 +489,29 @@ pub struct ClarificationQuestion {
     pub answered_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceSource {
+    #[default]
+    SelfReported,
+    SystemVerified,
+    PeerReviewed,
+}
+
+impl EvidenceSource {
+    pub fn is_self_reported(&self) -> bool {
+        matches!(self, Self::SelfReported)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VerificationRun {
     pub command: String,
     pub exit_code: i32,
     #[serde(default)]
     pub summary: String,
+    #[serde(default, skip_serializing_if = "EvidenceSource::is_self_reported")]
+    pub source: EvidenceSource,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -441,6 +528,8 @@ pub struct ChecklistItem {
     pub status: ChecklistStatus,
     #[serde(default)]
     pub evidence: String,
+    #[serde(default, skip_serializing_if = "EvidenceSource::is_self_reported")]
+    pub source: EvidenceSource,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1268,6 +1357,83 @@ pub(crate) fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> (String, bool)
         end -= 1;
     }
     (raw[..end].to_owned(), true)
+}
+
+fn clean_space_out_of_scope(items: Vec<String>) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in items {
+        let trimmed: String = raw
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .to_owned();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().count() > MAX_CRITERION_CHARS {
+            return Err(format!(
+                "default_out_of_scope item exceeds {MAX_CRITERION_CHARS} characters"
+            ));
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed);
+            if out.len() > MAX_OUT_OF_SCOPE_ITEMS {
+                return Err(format!(
+                    "default_out_of_scope exceeds maximum of {MAX_OUT_OF_SCOPE_ITEMS} items"
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn clean_space_guardrails(items: Vec<String>) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in items {
+        let trimmed: String = raw
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .to_owned();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().count() > MAX_SPACE_GUARDRAIL_CHARS {
+            return Err(format!(
+                "guardrail item exceeds {MAX_SPACE_GUARDRAIL_CHARS} characters"
+            ));
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed);
+            if out.len() > MAX_SPACE_GUARDRAILS {
+                return Err(format!(
+                    "guardrails exceeds maximum of {MAX_SPACE_GUARDRAILS} items"
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn merge_effective_out_of_scope(
+    spec_items: &[String],
+    space_items: &[String],
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(spec_items.len() + space_items.len());
+    let mut seen = BTreeSet::new();
+    for item in spec_items.iter().chain(space_items.iter()) {
+        let key = item.trim().to_ascii_lowercase();
+        if !key.is_empty() && seen.insert(key) {
+            out.push(item.clone());
+        }
+    }
+    out
 }
 
 fn clean_list(

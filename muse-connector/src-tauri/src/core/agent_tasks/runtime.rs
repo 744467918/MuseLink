@@ -37,12 +37,13 @@ use super::model::{
     CLAIM_MESSAGES_CAP, CLAIM_PREVIOUS_RESULT_SUMMARY_MAX_BYTES, CLAIM_UPSTREAM_SUMMARY_MAX_BYTES,
     CLAIM_UPSTREAM_TOTAL_SUMMARY_MAX_BYTES, ChecklistItem, ClarificationQuestion,
     ConnectedMcpClient, DEFAULT_APPROVAL_TTL_SECS, DEFAULT_MAX_ACTIVE_TASKS, DEFAULT_SPACE_ID,
-    GitBaseline, HandoffFilePreview, MAX_CONTEXT_REF_HASH_BYTES, MAX_PLAN_FILES,
-    MAX_QUESTION_OPTIONS, MAX_SUMMARY_BYTES, MCP_SECTION_EVENTS_CAP, PurgeArchivedOutcome,
-    RevisionFeedback, TaskApprovalHint, TaskApprovalView, TaskDeleteOutcome, TaskDetailView,
-    TaskEvent, TaskFileDiff, TaskPlan, TaskRecord, TaskResult, TaskSpace, TaskSpaceSummary,
-    VerificationRun, WorkerIdentity, WorkspaceMode, is_decision_event, sanitize_multiline,
-    sanitize_single_line, truncate_utf8_bytes,
+    GitBaseline, HandoffFilePreview, MAX_ALLOWED_HANDOFFS, MAX_ALLOWED_REVISIONS,
+    MAX_CONTEXT_REF_HASH_BYTES, MAX_PLAN_FILES, MAX_QUESTION_OPTIONS, MAX_SUMMARY_BYTES,
+    MAX_TIMEOUT_SEC, MCP_SECTION_EVENTS_CAP, MIN_TIMEOUT_SEC, PurgeArchivedOutcome,
+    RevisionFeedback, SpaceGovernanceInput, TaskApprovalHint, TaskApprovalView, TaskDeleteOutcome,
+    TaskDetailView, TaskEvent, TaskFileDiff, TaskPlan, TaskRecord, TaskResult, TaskSpace,
+    TaskSpaceSummary, VerificationRun, WorkerIdentity, WorkspaceMode, is_decision_event,
+    merge_effective_out_of_scope, sanitize_multiline, sanitize_single_line, truncate_utf8_bytes,
 };
 use super::store::{EventsUndo, IdempotencyEntry, TaskStore};
 use super::trash;
@@ -162,6 +163,10 @@ pub struct McpClaimPayload {
     pub worktree_branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub space_context: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub space_guardrails: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub space_default_out_of_scope: Vec<String>,
     pub spec: super::model::TaskSpec,
     pub boundary_notice: String,
     pub latest_revision_feedback: Option<RevisionFeedback>,
@@ -1024,6 +1029,15 @@ impl AgentTaskRuntime {
         name: &str,
         description: Option<&str>,
     ) -> Result<TaskSpace, TaskError> {
+        self.create_space_with_governance(name, description, None)
+    }
+
+    pub fn create_space_with_governance(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        governance: Option<SpaceGovernanceInput>,
+    ) -> Result<TaskSpace, TaskError> {
         let clean_name = sanitize_single_line(name, 64);
         if clean_name.is_empty() {
             return Err(TaskError::Invalid("space name is required".to_owned()));
@@ -1032,6 +1046,10 @@ impl AgentTaskRuntime {
             let s = sanitize_multiline(d, 2000);
             (!s.is_empty()).then_some(s)
         });
+        let gov = match governance {
+            Some(g) => g.validate().map_err(TaskError::Invalid)?,
+            None => SpaceGovernanceInput::default(),
+        };
         let now = now_iso();
         let space = TaskSpace {
             space_id: format!("spc_{}", short_id()),
@@ -1039,6 +1057,11 @@ impl AgentTaskRuntime {
             description: clean_desc,
             default_root: None,
             default_cwd_rel: None,
+            default_out_of_scope: gov.default_out_of_scope,
+            default_max_handoffs: gov.default_max_handoffs,
+            default_max_revisions: gov.default_max_revisions,
+            default_timeout_sec: gov.default_timeout_sec,
+            guardrails: gov.guardrails,
             archived: false,
             created_at: now.clone(),
             updated_at: now,
@@ -1126,6 +1149,20 @@ impl AgentTaskRuntime {
         name: Option<&str>,
         description: Option<&str>,
     ) -> Result<TaskSpace, TaskError> {
+        self.update_space_with_governance(space_id, name, description, None)
+    }
+
+    pub fn update_space_with_governance(
+        &self,
+        space_id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+        governance: Option<SpaceGovernanceInput>,
+    ) -> Result<TaskSpace, TaskError> {
+        let validated_gov = match governance {
+            Some(g) => Some(g.validate().map_err(TaskError::Invalid)?),
+            None => None,
+        };
         let mut st = self.state.lock().unwrap();
         let Some(space) = st.spaces.iter_mut().find(|s| s.space_id == space_id) else {
             return Err(TaskError::NotFound);
@@ -1142,6 +1179,13 @@ impl AgentTaskRuntime {
         if let Some(raw_desc) = description {
             let clean_desc = sanitize_multiline(raw_desc, 2000);
             space.description = (!clean_desc.is_empty()).then_some(clean_desc);
+        }
+        if let Some(gov) = validated_gov {
+            space.default_out_of_scope = gov.default_out_of_scope;
+            space.default_max_handoffs = gov.default_max_handoffs;
+            space.default_max_revisions = gov.default_max_revisions;
+            space.default_timeout_sec = gov.default_timeout_sec;
+            space.guardrails = gov.guardrails;
         }
         space.updated_at = now_iso();
         let updated = space.clone();
@@ -1201,7 +1245,9 @@ impl AgentTaskRuntime {
         if !self.available_for(principal) {
             return Err(TaskError::Disabled);
         }
-        let spec = req.validate().map_err(TaskError::Invalid)?;
+        let timeout_omitted = req.timeout_sec.is_none();
+        let revisions_omitted = req.max_revisions.is_none();
+        let mut spec = req.validate().map_err(TaskError::Invalid)?;
 
         // Verify directory authorization & reject drive roots / network shares / protected dirs.
         let source_cwd = self.resolve_task_cwd(principal, &spec.root, &spec.cwd)?;
@@ -1238,6 +1284,27 @@ impl AgentTaskRuntime {
         st.validate_dependencies(&task_id, &principal.token_id, &spec.depends_on)?;
         // Resolve or auto-create target space (explicitly targeting an archived space is rejected).
         let space_id = self.resolve_or_create_space_locked(&mut st, &spec)?;
+        let (space_max_handoffs, space_timeout, space_revisions) = st
+            .spaces
+            .iter()
+            .find(|s| s.space_id == space_id)
+            .map(|s| {
+                (
+                    s.default_max_handoffs,
+                    s.default_timeout_sec,
+                    s.default_max_revisions,
+                )
+            })
+            .unwrap_or((None, None, None));
+        if timeout_omitted && let Some(t) = space_timeout {
+            spec.timeout_sec = t.clamp(MIN_TIMEOUT_SEC, MAX_TIMEOUT_SEC);
+        }
+        if revisions_omitted && let Some(r) = space_revisions {
+            spec.max_revisions = r.clamp(1, MAX_ALLOWED_REVISIONS);
+        }
+        let max_handoffs = space_max_handoffs
+            .map(|h| h.clamp(1, MAX_ALLOWED_HANDOFFS))
+            .unwrap_or(DEFAULT_MAX_HANDOFFS);
         let spec_hash = spec.compute_hash();
         let workspace_mode = spec.workspace_mode.unwrap_or(st.default_workspace_mode);
         let now = now_iso();
@@ -1266,7 +1333,7 @@ impl AgentTaskRuntime {
             side_effects_dropped: 0,
             irreversible_side_effects_dropped: 0,
             handoff_count: 0,
-            max_handoffs: DEFAULT_MAX_HANDOFFS,
+            max_handoffs,
             context_ref_hashes,
             host_restarted_stale: false,
             dependency_override: false,
@@ -2321,12 +2388,25 @@ impl AgentTaskRuntime {
             };
         let existing_handoff_files = self.store.scan_handoff_files(&record_task_id);
 
-        let space_context = st
+        let (space_context, space_guardrails, space_default_out_of_scope) = st
             .spaces
             .iter()
             .find(|s| s.space_id == record_space_id)
-            .and_then(|s| s.description.clone());
-        let mut notice = build_boundary_notice(&effective_cwd, &handoff_dir, &record_spec);
+            .map(|s| {
+                (
+                    s.description.clone(),
+                    s.guardrails.clone(),
+                    s.default_out_of_scope.clone(),
+                )
+            })
+            .unwrap_or((None, Vec::new(), Vec::new()));
+        let mut notice = build_boundary_notice(
+            &effective_cwd,
+            &handoff_dir,
+            &record_spec,
+            &space_guardrails,
+            &space_default_out_of_scope,
+        );
 
         for context in &upstream_contexts {
             notice.push_str(&format!(
@@ -2443,6 +2523,8 @@ impl AgentTaskRuntime {
             workspace_mode: final_mode,
             worktree_branch: record_wt_branch,
             space_context,
+            space_guardrails,
+            space_default_out_of_scope,
             spec: record_spec,
             boundary_notice: notice,
             latest_revision_feedback: record_latest_feedback,
@@ -2620,12 +2702,20 @@ impl AgentTaskRuntime {
                 )));
             }
             let baseline = st.baselines.get(task_id).cloned().unwrap_or_default();
+            let space_out_of_scope = st
+                .spaces
+                .iter()
+                .find(|s| s.space_id == record.space_id)
+                .map(|s| s.default_out_of_scope.as_slice())
+                .unwrap_or(&[]);
+            let effective_out_of_scope =
+                merge_effective_out_of_scope(&record.spec.out_of_scope, space_out_of_scope);
             (
                 record.effective_cwd.clone(),
                 record.workspace_mode,
                 baseline,
                 record.spec.scope_paths.clone(),
-                record.spec.out_of_scope.clone(),
+                effective_out_of_scope,
                 record.revision,
                 record.last_change_seq,
             )
@@ -3477,6 +3567,11 @@ impl AgentTaskRuntime {
                 description: None,
                 default_root: Some(spec.root.clone()),
                 default_cwd_rel: (!spec.cwd.is_empty()).then(|| spec.cwd.clone()),
+                default_out_of_scope: Vec::new(),
+                default_max_handoffs: None,
+                default_max_revisions: None,
+                default_timeout_sec: None,
+                guardrails: Vec::new(),
                 archived: false,
                 created_at: now.clone(),
                 updated_at: now,
@@ -4147,6 +4242,8 @@ fn build_boundary_notice(
     effective_cwd: &Path,
     handoff_dir: &Path,
     spec: &super::model::TaskSpec,
+    space_guardrails: &[String],
+    space_default_out_of_scope: &[String],
 ) -> String {
     let mut lines = vec![
         format!(
@@ -4166,8 +4263,16 @@ fn build_boundary_notice(
             spec.scope_paths.join(", ")
         ));
     }
-    if !spec.out_of_scope.is_empty() {
-        lines.push(format!("Out of scope: {}", spec.out_of_scope.join("; ")));
+    let effective_out =
+        merge_effective_out_of_scope(&spec.out_of_scope, space_default_out_of_scope);
+    if !effective_out.is_empty() {
+        lines.push(format!("Out of scope: {}", effective_out.join("; ")));
+    }
+    if !space_guardrails.is_empty() {
+        lines.push(format!(
+            "SPACE GUARDRAILS: {}",
+            space_guardrails.join(" | ")
+        ));
     }
     if spec.require_plan_review {
         lines.push(
@@ -4503,11 +4608,13 @@ mod tests {
                         criterion: "src/app.rs contains greet()".to_owned(),
                         status: super::super::model::ChecklistStatus::Passed,
                         evidence: "Added pub fn greet()".to_owned(),
+                        source: super::super::model::EvidenceSource::SelfReported,
                     }],
                     verification_runs: vec![VerificationRun {
                         command: "cargo test".to_owned(),
                         exit_code: 0,
                         summary: "ok".to_owned(),
+                        source: super::super::model::EvidenceSource::SelfReported,
                     }],
                     external_ref: None,
                     self_reported_usage: None,
@@ -8397,9 +8504,13 @@ mod tests {
             .map(String::len)
             .sum();
         assert!(total_up_bytes <= CLAIM_UPSTREAM_TOTAL_SUMMARY_MAX_BYTES);
-        assert!(claim.upstream_contexts.iter().all(|u| {
-            u.summary.as_deref().map_or(0, str::len) <= CLAIM_UPSTREAM_SUMMARY_MAX_BYTES
-        }));
+        assert!(
+            claim
+                .upstream_contexts
+                .iter()
+                .all(|u| u.summary.as_deref().map_or(0, str::len)
+                    <= CLAIM_UPSTREAM_SUMMARY_MAX_BYTES)
+        );
         assert!(claim.upstream_contexts.iter().all(|u| u.summary_truncated));
         assert!(claim.boundary_notice.contains("TOKEN BUDGET:"));
 
@@ -8535,6 +8646,161 @@ mod tests {
         assert_eq!(decision_feed["has_updates"], serde_json::json!(true));
         assert_eq!(decision_feed["items"].as_array().unwrap().len(), 1);
         assert_eq!(decision_feed["items"][0]["status"], "needs_input");
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn stage2_m3_evidence_source_tiers_and_space_guardrails() {
+        use super::super::model::{ChecklistStatus, EvidenceSource};
+
+        // 1. Backwards compatibility: legacy JSON without source / guardrails / default_* deserializes cleanly.
+        let legacy_run: VerificationRun =
+            serde_json::from_str(r#"{"command":"cargo test","exit_code":0,"summary":"ok"}"#)
+                .unwrap();
+        assert_eq!(legacy_run.source, EvidenceSource::SelfReported);
+        let serialized_run = serde_json::to_value(&legacy_run).unwrap();
+        assert!(serialized_run.get("source").is_none());
+
+        let verified_run = VerificationRun {
+            command: "git diff".into(),
+            exit_code: 0,
+            summary: "verified".into(),
+            source: EvidenceSource::SystemVerified,
+        };
+        assert_eq!(
+            serde_json::to_value(&verified_run).unwrap()["source"],
+            serde_json::json!("system_verified")
+        );
+
+        let legacy_item: ChecklistItem = serde_json::from_str(
+            r#"{"criterion":"tests pass","status":"passed","evidence":"all green"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_item.source, EvidenceSource::SelfReported);
+
+        let legacy_space: TaskSpace = serde_json::from_str(
+            r#"{"space_id":"default","name":"Default","archived":false,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(legacy_space.guardrails.is_empty());
+        assert!(legacy_space.default_out_of_scope.is_empty());
+        assert!(legacy_space.default_max_handoffs.is_none());
+
+        // 2. Governance validation bounds.
+        let (base, project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let too_many_guardrails = SpaceGovernanceInput {
+            guardrails: (0..9).map(|i| format!("rule-{i}")).collect(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            rt.create_space_with_governance("BadCount", None, Some(too_many_guardrails)),
+            Err(TaskError::Invalid(_))
+        ));
+        let too_long_guardrail = SpaceGovernanceInput {
+            guardrails: vec!["x".repeat(121)],
+            ..Default::default()
+        };
+        assert!(matches!(
+            rt.create_space_with_governance("BadLen", None, Some(too_long_guardrail)),
+            Err(TaskError::Invalid(_))
+        ));
+        let bad_handoffs = SpaceGovernanceInput {
+            default_max_handoffs: Some(11),
+            ..Default::default()
+        };
+        assert!(matches!(
+            rt.create_space_with_governance("BadHandoffs", None, Some(bad_handoffs)),
+            Err(TaskError::Invalid(_))
+        ));
+
+        // 3. Valid space governance applies defaults, exposes to Muse, injects into claim, and enforces drift & max_handoffs.
+        let gov = SpaceGovernanceInput {
+            default_out_of_scope: vec!["docs/".into()],
+            default_max_handoffs: Some(2),
+            default_max_revisions: Some(2),
+            default_timeout_sec: Some(300),
+            guardrails: vec![
+                "Never modify lockfiles without approval".into(),
+                "Run cargo test before submit".into(),
+            ],
+        };
+        let sp = rt
+            .create_space_with_governance("GovernedSpace", Some("Shared notes"), Some(gov))
+            .unwrap();
+
+        let spaces_json = rt.spaces_for(&principal.token_id);
+        let sp_view = spaces_json["spaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["space_id"] == sp.space_id)
+            .unwrap();
+        assert_eq!(sp_view["default_max_handoffs"], 2);
+        assert_eq!(sp_view["default_max_revisions"], 2);
+        assert_eq!(sp_view["default_timeout_sec"], 300);
+        assert_eq!(sp_view["default_out_of_scope"][0], "docs/");
+        assert_eq!(sp_view["guardrails"].as_array().unwrap().len(), 2);
+
+        let mut req = sample_req("m3-governed-task", Some(WorkspaceMode::Inplace));
+        req.space = Some(sp.space_id.clone());
+        req.require_plan_review = false;
+        req.timeout_sec = None;
+        req.max_revisions = None;
+        let (_, view) = rt.submit_task(&principal, req, "127.0.0.1").unwrap();
+        assert_eq!(view.max_handoffs, 2);
+        assert_eq!(view.max_revisions, 2);
+        let detail = rt.get_task_detail(&view.task_id).unwrap();
+        assert_eq!(detail.spec.timeout_sec, 300);
+        assert!(!detail.spec.out_of_scope.iter().any(|o| o == "docs/"));
+
+        let mut w1 = worker();
+        w1.worker_id = "w-m3-1".into();
+        let claim = rt.claim_task(&view.task_id, w1, None).unwrap();
+        assert_eq!(claim.space_guardrails.len(), 2);
+        assert_eq!(claim.space_default_out_of_scope, vec!["docs/".to_owned()]);
+        assert!(claim.boundary_notice.contains("SPACE GUARDRAILS:"));
+        assert!(claim.boundary_notice.contains("docs/"));
+
+        // Touching space default_out_of_scope path triggers drift warning on submit_result.
+        std::fs::create_dir_all(project_dir.join("docs")).unwrap();
+        std::fs::write(project_dir.join("docs/guide.md"), "unauthorized edit\n").unwrap();
+        let result = rt
+            .submit_result(
+                &view.task_id,
+                "w-m3-1",
+                ResultSubmitInput {
+                    summary: "Done with edits".into(),
+                    checklist: vec![ChecklistItem {
+                        criterion: "feature".into(),
+                        status: ChecklistStatus::Passed,
+                        evidence: "checked".into(),
+                        source: EvidenceSource::PeerReviewed,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            result
+                .git_evidence
+                .out_of_scope_paths_touched
+                .iter()
+                .any(|p| p == "docs/guide.md")
+        );
+        assert_eq!(result.checklist[0].source, EvidenceSource::PeerReviewed);
+
+        // Space default_max_handoffs = 2 triggers escalation on 2nd worker handoff.
+        rt.release_claim(&view.task_id, "w-m3-1", "handoff 1", Some("step 1"))
+            .unwrap();
+        let mut w2 = worker();
+        w2.worker_id = "w-m3-2".into();
+        rt.claim_task(&view.task_id, w2, None).unwrap();
+        let escalated = rt
+            .release_claim(&view.task_id, "w-m3-2", "handoff 2", Some("step 2"))
+            .unwrap();
+        assert_eq!(escalated.status, AgentTaskStatus::EscalatedToUser);
+        assert_eq!(escalated.handoff_count, 2);
 
         let _ = std::fs::remove_dir_all(base);
     }

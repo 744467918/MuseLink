@@ -4,8 +4,8 @@ use crate::core::{
     access_runtime::{AccessRuntime, HealthProbeGuard, IndexStatus},
     agent_tasks::{
         AgentTaskReplyRequest, AgentTaskRuntime, AgentTaskStatusView, AgentTasksSnapshot,
-        PurgeArchivedOutcome, QueuedAutoDispatchCandidate, TaskAuditSink, TaskDeleteOutcome,
-        TaskDetailView, TaskSpace, WorkspaceMode,
+        PurgeArchivedOutcome, QueuedAutoDispatchCandidate, SpaceGovernanceInput, TaskAuditSink,
+        TaskDeleteOutcome, TaskDetailView, TaskSpace, WorkspaceMode,
     },
     agent_tokens::{
         AgentPrincipal, AgentTokenDraft, AgentTokenUpdate, AgentTokenView, IssuedAgentToken,
@@ -3353,10 +3353,11 @@ impl ServiceController {
         &self,
         name: &str,
         description: Option<&str>,
+        governance: Option<SpaceGovernanceInput>,
     ) -> Result<TaskSpace, String> {
         let space = self
             .agent_tasks
-            .create_space(name, description)
+            .create_space_with_governance(name, description, governance)
             .map_err(|e| e.message().to_owned())?;
         self.status.send_modify(|_| {});
         Ok(space)
@@ -3381,10 +3382,11 @@ impl ServiceController {
         space_id: &str,
         name: Option<&str>,
         description: Option<&str>,
+        governance: Option<SpaceGovernanceInput>,
     ) -> Result<TaskSpace, String> {
         let space = self
             .agent_tasks
-            .update_space(space_id, name, description)
+            .update_space_with_governance(space_id, name, description, governance)
             .map_err(|e| e.message().to_owned())?;
         self.status.send_modify(|_| {});
         Ok(space)

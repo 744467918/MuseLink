@@ -147,6 +147,11 @@ export default function TasksPage({
     isDefault: boolean;
     name: string;
     description: string;
+    guardrailsText: string;
+    defaultOutOfScopeText: string;
+    defaultMaxHandoffs: string;
+    defaultMaxRevisions: string;
+    defaultTimeoutSec: string;
   } | null>(null);
 
   const [replyText, setReplyText] = useState("");
@@ -407,6 +412,11 @@ export default function TasksPage({
       isDefault: false,
       name: "",
       description: "",
+      guardrailsText: "",
+      defaultOutOfScopeText: "",
+      defaultMaxHandoffs: "",
+      defaultMaxRevisions: "",
+      defaultTimeoutSec: "",
     });
   };
 
@@ -417,19 +427,90 @@ export default function TasksPage({
       isDefault: space.space_id === "default",
       name: space.space_id === "default" ? t("默认空间") : space.name,
       description: space.description ?? "",
+      guardrailsText: (space.guardrails ?? []).join("\n"),
+      defaultOutOfScopeText: (space.default_out_of_scope ?? []).join("\n"),
+      defaultMaxHandoffs:
+        space.default_max_handoffs != null ? String(space.default_max_handoffs) : "",
+      defaultMaxRevisions:
+        space.default_max_revisions != null ? String(space.default_max_revisions) : "",
+      defaultTimeoutSec:
+        space.default_timeout_sec != null ? String(space.default_timeout_sec) : "",
     });
   };
 
+  const parseSpaceLines = (raw: string) =>
+    raw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+
+  const parseOptionalInt = (raw: string, min: number, max: number): { value: number | null; valid: boolean } => {
+    const trimmed = raw.trim();
+    if (!trimmed) return { value: null, valid: true };
+    if (!/^\d+$/.test(trimmed)) return { value: null, valid: false };
+    const parsed = Number.parseInt(trimmed, 10);
+    if (!Number.isFinite(parsed) || parsed < min || parsed > max) {
+      return { value: null, valid: false };
+    }
+    return { value: parsed, valid: true };
+  };
+
+  const spaceDialogValidation = (() => {
+    if (!spaceDialog) return { valid: false, error: null as string | null, guardrails: [] as string[], outOfScope: [] as string[], maxHandoffs: null as number | null, maxRevisions: null as number | null, timeoutSec: null as number | null };
+    const guardrails = parseSpaceLines(spaceDialog.guardrailsText);
+    const outOfScope = parseSpaceLines(spaceDialog.defaultOutOfScopeText);
+    if (guardrails.length > 8) {
+      return { valid: false, error: t("空间对齐条款最多填写 8 条。"), guardrails, outOfScope, maxHandoffs: null, maxRevisions: null, timeoutSec: null };
+    }
+    if (guardrails.some((line) => line.length > 120)) {
+      return { valid: false, error: t("单条空间对齐条款不能超过 120 字。"), guardrails, outOfScope, maxHandoffs: null, maxRevisions: null, timeoutSec: null };
+    }
+    if (outOfScope.length > 8) {
+      return { valid: false, error: t("默认不做项最多填写 8 条。"), guardrails, outOfScope, maxHandoffs: null, maxRevisions: null, timeoutSec: null };
+    }
+    if (outOfScope.some((line) => line.length > 300)) {
+      return { valid: false, error: t("单条默认不做项不能超过 300 字。"), guardrails, outOfScope, maxHandoffs: null, maxRevisions: null, timeoutSec: null };
+    }
+    const maxHandoffs = parseOptionalInt(spaceDialog.defaultMaxHandoffs, 1, 10);
+    if (!maxHandoffs.valid) {
+      return { valid: false, error: t("默认交接上限需为 1–10 的整数。"), guardrails, outOfScope, maxHandoffs: null, maxRevisions: null, timeoutSec: null };
+    }
+    const maxRevisions = parseOptionalInt(spaceDialog.defaultMaxRevisions, 1, 5);
+    if (!maxRevisions.valid) {
+      return { valid: false, error: t("默认返工上限需为 1–5 的整数。"), guardrails, outOfScope, maxHandoffs: null, maxRevisions: null, timeoutSec: null };
+    }
+    const timeoutSec = parseOptionalInt(spaceDialog.defaultTimeoutSec, 60, 7200);
+    if (!timeoutSec.valid) {
+      return { valid: false, error: t("默认超时需为 60–7200 秒之间的整数。"), guardrails, outOfScope, maxHandoffs: null, maxRevisions: null, timeoutSec: null };
+    }
+    return {
+      valid: true,
+      error: null,
+      guardrails,
+      outOfScope,
+      maxHandoffs: maxHandoffs.value,
+      maxRevisions: maxRevisions.value,
+      timeoutSec: timeoutSec.value,
+    };
+  })();
+
   const handleSaveSpaceDialog = async () => {
-    if (!spaceDialog) return;
+    if (!spaceDialog || !spaceDialogValidation.valid) return;
     const trimmedName = spaceDialog.name.trim();
     const trimmedDesc = spaceDialog.description.trim();
+    const governance = {
+      default_out_of_scope: spaceDialogValidation.outOfScope,
+      default_max_handoffs: spaceDialogValidation.maxHandoffs,
+      default_max_revisions: spaceDialogValidation.maxRevisions,
+      default_timeout_sec: spaceDialogValidation.timeoutSec,
+      guardrails: spaceDialogValidation.guardrails,
+    };
     if (spaceDialog.mode === "create") {
       if (!trimmedName) return;
       const res = await bridge.run(
         t("正在新建任务空间"),
         "create_task_space",
-        { name: trimmedName, description: trimmedDesc || null },
+        { name: trimmedName, description: trimmedDesc || null, governance },
         t("任务空间已创建"),
       );
       if (res.ok) {
@@ -453,6 +534,7 @@ export default function TasksPage({
         spaceId: spaceDialog.spaceId,
         name: spaceDialog.isDefault ? null : trimmedName,
         description: trimmedDesc,
+        governance,
       },
       t("空间设置已保存"),
     );
@@ -1178,7 +1260,7 @@ export default function TasksPage({
 
       {/* 新建 / 编辑空间与上下文说明弹窗 */}
       <Dialog open={spaceDialog !== null} onOpenChange={(open) => { if (!open) setSpaceDialog(null); }}>
-        <DialogContent className="max-w-lg rounded-xl">
+        <DialogContent className="max-h-[86vh] max-w-lg overflow-y-auto rounded-xl">
           <DialogHeader>
             <DialogTitle>
               {spaceDialog?.mode === "edit" ? t("编辑空间") : t("新建任务空间")}
@@ -1203,7 +1285,7 @@ export default function TasksPage({
                       setSpaceDialog((prev) => (prev ? { ...prev, name: e.target.value } : null))
                     }
                     onKeyDown={(e) => {
-                      if (e.key === "Enter" && !busy && spaceDialog.name.trim()) {
+                      if (e.key === "Enter" && !busy && spaceDialog.name.trim() && spaceDialogValidation.valid) {
                         e.preventDefault();
                         void handleSaveSpaceDialog();
                       }
@@ -1215,7 +1297,7 @@ export default function TasksPage({
                 <FieldLabel htmlFor="space-dialog-desc">{t("空间公共约定（选填）")}</FieldLabel>
                 <textarea
                   id="space-dialog-desc"
-                  rows={5}
+                  rows={4}
                   maxLength={2000}
                   value={spaceDialog.description}
                   placeholder={t("例如：必须运行的检查命令、禁止改动的目录、统一代码规范（留空则不附带）")}
@@ -1230,6 +1312,124 @@ export default function TasksPage({
                   {t("最多 2,000 字；本机 Agent 接取此空间内的任务时会自动带上，平时不填也可以。")}
                 </FieldDescription>
               </Field>
+
+              <details
+                open={
+                  Boolean(
+                    spaceDialog.guardrailsText.trim() ||
+                      spaceDialog.defaultOutOfScopeText.trim() ||
+                      spaceDialog.defaultMaxHandoffs.trim() ||
+                      spaceDialog.defaultMaxRevisions.trim() ||
+                      spaceDialog.defaultTimeoutSec.trim(),
+                  ) || undefined
+                }
+                className="group rounded-lg border border-border/80 bg-muted/20 px-3 py-2.5"
+              >
+                <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-foreground select-none">
+                  <span>{t("默认边界与对齐条款（选填）")}</span>
+                  <span className="text-[11px] font-normal text-muted-foreground tabular-nums">
+                    {spaceDialogValidation.guardrails.length}/8
+                  </span>
+                </summary>
+                <div className="mt-3 flex flex-col gap-3 border-t border-border/60 pt-3">
+                  <Field className="gap-1.5">
+                    <FieldLabel htmlFor="space-dialog-guardrails">
+                      {t("空间对齐条款（每行一条，最多 8 条、每条 ≤ 120 字）")}
+                    </FieldLabel>
+                    <textarea
+                      id="space-dialog-guardrails"
+                      rows={3}
+                      value={spaceDialog.guardrailsText}
+                      placeholder={t("例如：提交前必须通过单元测试\n不得静默修改外部接口契约")}
+                      onChange={(e) =>
+                        setSpaceDialog((prev) =>
+                          prev ? { ...prev, guardrailsText: e.target.value } : null,
+                        )
+                      }
+                      className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline focus-visible:outline-ring"
+                    />
+                    <FieldDescription>
+                      {t("自动注入本机 Agent 认领提示，并同步给 Muse 助理对账。")}
+                    </FieldDescription>
+                  </Field>
+
+                  <Field className="gap-1.5">
+                    <FieldLabel htmlFor="space-dialog-out-of-scope">
+                      {t("空间默认不做项（每行一条，最多 8 条）")}
+                    </FieldLabel>
+                    <textarea
+                      id="space-dialog-out-of-scope"
+                      rows={2}
+                      value={spaceDialog.defaultOutOfScopeText}
+                      placeholder={t("例如：docs/\n不要改动发版工作流")}
+                      onChange={(e) =>
+                        setSpaceDialog((prev) =>
+                          prev ? { ...prev, defaultOutOfScopeText: e.target.value } : null,
+                        )
+                      }
+                      className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline focus-visible:outline-ring"
+                    />
+                  </Field>
+
+                  <div className="grid grid-cols-3 gap-2">
+                    <Field className="gap-1">
+                      <FieldLabel htmlFor="space-dialog-handoffs" className="text-[11px]">
+                        {t("默认交接上限")}
+                      </FieldLabel>
+                      <Input
+                        id="space-dialog-handoffs"
+                        inputMode="numeric"
+                        value={spaceDialog.defaultMaxHandoffs}
+                        placeholder="4 (1–10)"
+                        className="h-8 text-xs tabular-nums"
+                        onChange={(e) =>
+                          setSpaceDialog((prev) =>
+                            prev ? { ...prev, defaultMaxHandoffs: e.target.value } : null,
+                          )
+                        }
+                      />
+                    </Field>
+                    <Field className="gap-1">
+                      <FieldLabel htmlFor="space-dialog-revisions" className="text-[11px]">
+                        {t("默认返工上限")}
+                      </FieldLabel>
+                      <Input
+                        id="space-dialog-revisions"
+                        inputMode="numeric"
+                        value={spaceDialog.defaultMaxRevisions}
+                        placeholder="3 (1–5)"
+                        className="h-8 text-xs tabular-nums"
+                        onChange={(e) =>
+                          setSpaceDialog((prev) =>
+                            prev ? { ...prev, defaultMaxRevisions: e.target.value } : null,
+                          )
+                        }
+                      />
+                    </Field>
+                    <Field className="gap-1">
+                      <FieldLabel htmlFor="space-dialog-timeout" className="text-[11px]">
+                        {t("默认超时（秒）")}
+                      </FieldLabel>
+                      <Input
+                        id="space-dialog-timeout"
+                        inputMode="numeric"
+                        value={spaceDialog.defaultTimeoutSec}
+                        placeholder="1800"
+                        className="h-8 text-xs tabular-nums"
+                        onChange={(e) =>
+                          setSpaceDialog((prev) =>
+                            prev ? { ...prev, defaultTimeoutSec: e.target.value } : null,
+                          )
+                        }
+                      />
+                    </Field>
+                  </div>
+                </div>
+              </details>
+
+              {spaceDialogValidation.error ? (
+                <p className="text-xs text-status-error">{spaceDialogValidation.error}</p>
+              ) : null}
             </div>
           ) : null}
           <DialogFooter>
@@ -1237,7 +1437,12 @@ export default function TasksPage({
               {t("取消")}
             </Button>
             <Button
-              disabled={busy || !spaceDialog || (!spaceDialog.isDefault && !spaceDialog.name.trim())}
+              disabled={
+                busy ||
+                !spaceDialog ||
+                !spaceDialogValidation.valid ||
+                (!spaceDialog.isDefault && !spaceDialog.name.trim())
+              }
               onClick={() => void handleSaveSpaceDialog()}
             >
               {spaceDialog?.mode === "edit" ? t("保存设置") : t("创建空间")}

@@ -430,13 +430,21 @@ impl AgentTaskRuntime {
             if !t.status.is_active() {
                 st.ensure_active_capacity_for(1, 0)?;
             }
+            let space_out_of_scope = st
+                .spaces
+                .iter()
+                .find(|s| s.space_id == t.space_id)
+                .map(|s| s.default_out_of_scope.as_slice())
+                .unwrap_or(&[]);
+            let effective_out =
+                merge_effective_out_of_scope(&t.spec.out_of_scope, space_out_of_scope);
             (
                 t.last_change_seq,
                 t.effective_cwd.clone(),
                 t.workspace_mode,
                 st.baselines.get(id).cloned().unwrap_or_default(),
                 t.spec.scope_paths.clone(),
-                t.spec.out_of_scope.clone(),
+                effective_out,
                 t.managed_worktree
                     .as_ref()
                     .filter(|w| !w.cleaned)
