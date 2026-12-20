@@ -514,6 +514,7 @@ export interface TaskDetailView {
   revisions: RevisionFeedback[];
   latest_result?: TaskResult | null;
   auto_continue_count?: number;
+  auto_continue_pending?: boolean;
   last_claim_drift_notices?: string[];
   last_claim_stale_context_refs?: string[];
   terminal_reason?: string | null;

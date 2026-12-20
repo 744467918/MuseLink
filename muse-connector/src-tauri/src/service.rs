@@ -222,6 +222,8 @@ pub struct ServiceController {
     pub exiting: AtomicBool,
     maintenance: AtomicBool,
     ntfs_service_observed: AtomicBool,
+    auto_dispatch_running: AtomicBool,
+    auto_dispatch_dirty: AtomicBool,
 }
 impl ServiceController {
     pub fn open(profile: RuntimeProfile) -> Arc<Self> {
@@ -491,6 +493,8 @@ impl ServiceController {
             exiting: AtomicBool::new(false),
             maintenance: AtomicBool::new(false),
             ntfs_service_observed: AtomicBool::new(false),
+            auto_dispatch_running: AtomicBool::new(false),
+            auto_dispatch_dirty: AtomicBool::new(false),
         });
         controller
             .api
@@ -500,8 +504,13 @@ impl ServiceController {
             controller.agent_tasks.set_on_change(Arc::new(move || {
                 if let Some(ctrl) = weak_tasks.upgrade() {
                     ctrl.exec.bump_external_event();
-                    ctrl.reconcile_terminal_cli_runs();
-                    ctrl.schedule_auto_cli_dispatch();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            ctrl.reconcile_terminal_cli_runs();
+                            ctrl.schedule_auto_cli_dispatch();
+                        })
+                        .await;
+                    });
                 }
             }));
         }
@@ -510,7 +519,10 @@ impl ServiceController {
             controller.cli_runner.set_on_finished(Arc::new(move || {
                 if let Some(ctrl) = weak_cli.upgrade() {
                     tauri::async_runtime::spawn(async move {
-                        ctrl.schedule_auto_cli_dispatch();
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            ctrl.schedule_auto_cli_dispatch();
+                        })
+                        .await;
                     });
                 }
             }));
@@ -518,9 +530,11 @@ impl ServiceController {
         {
             let weak_check = Arc::downgrade(&controller);
             controller.cli_runner.set_post_exit_check(Arc::new(
-                move |task_id, tool, output_tail| {
+                move |task_id, tool, run_seq, output_tail| {
                     let ctrl = weak_check.upgrade()?;
                     if ctrl.agent_tasks.is_task_still_queued(task_id) {
+                        ctrl.agent_tasks
+                            .clear_managed_cli_session(task_id, Some(run_seq));
                         Some(diagnose_unclaimed_zero_exit(tool, output_tail))
                     } else {
                         None
@@ -531,7 +545,7 @@ impl ServiceController {
         {
             let weak_abnormal = Arc::downgrade(&controller);
             controller.cli_runner.set_on_abnormal_exit(Arc::new(
-                move |task_id, tool, exit_code, err_msg| {
+                move |task_id, tool, run_seq, exit_code, err_msg| {
                     let Some(ctrl) = weak_abnormal.upgrade() else {
                         return;
                     };
@@ -545,11 +559,15 @@ impl ServiceController {
                         (None, Some(err)) => format!("{} exited abnormally: {err}", tool.label()),
                         (None, None) => format!("{} exited abnormally", tool.label()),
                     };
-                    if let Ok(Some(_)) = ctrl
-                        .agent_tasks
-                        .release_on_cli_abnormal_exit(task_id, &detail)
-                    {
+                    if let Ok(Some(_)) = ctrl.agent_tasks.release_on_cli_abnormal_exit(
+                        task_id,
+                        &detail,
+                        Some(run_seq),
+                    ) {
                         ctrl.status.send_modify(|_| {});
+                    } else {
+                        ctrl.agent_tasks
+                            .clear_managed_cli_session(task_id, Some(run_seq));
                     }
                 },
             ));
@@ -3033,7 +3051,9 @@ impl ServiceController {
             &task.task_id,
             &task.spec.title,
             cwd,
-            task.previous_attempt.is_some(),
+            task.previous_attempt.is_some()
+                || task.auto_continue_pending
+                || task.auto_continue_count > 0,
         )
     }
 
@@ -3060,10 +3080,24 @@ impl ServiceController {
         };
         let cwd = std::path::PathBuf::from(cwd_raw);
         let prompt = Self::build_cli_pickup_prompt(task);
-        let view =
-            self.cli_runner
-                .start_run(task.task_id.clone(), tool, cwd, prompt, permission_mode)?;
-        self.agent_tasks.mark_managed_cli_session(&task.task_id);
+        let run_seq = self.cli_runner.alloc_run_seq();
+        self.agent_tasks
+            .begin_managed_cli_launch(&task.task_id, tool.key(), run_seq);
+        let view = match self.cli_runner.start_run_with_seq(
+            task.task_id.clone(),
+            run_seq,
+            tool,
+            cwd,
+            prompt,
+            permission_mode,
+        ) {
+            Ok(view) => view,
+            Err(err) => {
+                self.agent_tasks
+                    .clear_managed_cli_session(&task.task_id, Some(run_seq));
+                return Err(err);
+            }
+        };
         self.logs.runtime_event(
             RuntimeLogCategory::Service,
             "info",
@@ -3108,6 +3142,7 @@ impl ServiceController {
 
     pub fn stop_agent_task_cli_run(&self, task_id: &str) -> bool {
         let stopped = self.cli_runner.stop_run(task_id);
+        self.agent_tasks.clear_managed_cli_session(task_id, None);
         if stopped {
             self.status.send_modify(|_| {});
         }
@@ -3141,17 +3176,26 @@ impl ServiceController {
             &cwd_display,
             candidate.is_resume,
         );
-        let view = self.cli_runner.start_auto_run(
+        let run_seq = self.cli_runner.alloc_run_seq();
+        self.agent_tasks
+            .begin_managed_cli_launch(&candidate.task_id, tool.key(), run_seq);
+        let view = match self.cli_runner.start_auto_run_with_seq(
             candidate.task_id.clone(),
+            run_seq,
             candidate.last_change_seq,
             MAX_CONCURRENT_AUTO_RUNS,
             tool,
             candidate.cwd.clone(),
             prompt,
             permission_mode,
-        )?;
-        self.agent_tasks
-            .mark_managed_cli_session(&candidate.task_id);
+        ) {
+            Ok(view) => view,
+            Err(err) => {
+                self.agent_tasks
+                    .clear_managed_cli_session(&candidate.task_id, Some(run_seq));
+                return Err(err);
+            }
+        };
         self.logs.runtime_event(
             RuntimeLogCategory::Service,
             "info",
@@ -3165,6 +3209,31 @@ impl ServiceController {
     }
 
     fn schedule_auto_cli_dispatch(&self) {
+        self.auto_dispatch_dirty.store(true, Ordering::Release);
+        if self
+            .auto_dispatch_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        struct RunningGuard<'a>(&'a AtomicBool);
+        impl Drop for RunningGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _guard = RunningGuard(&self.auto_dispatch_running);
+        loop {
+            self.auto_dispatch_dirty.store(false, Ordering::Release);
+            self.schedule_auto_cli_dispatch_once();
+            if !self.auto_dispatch_dirty.load(Ordering::Acquire) {
+                break;
+            }
+        }
+    }
+
+    fn schedule_auto_cli_dispatch_once(&self) {
         if self.exiting.load(Ordering::Relaxed) || self.maintenance.load(Ordering::Relaxed) {
             return;
         }
@@ -3179,21 +3248,40 @@ impl ServiceController {
         if !snap.enabled || !snap.mcp_running {
             return;
         }
-        if self.cli_runner.active_count() >= MAX_CONCURRENT_AUTO_RUNS {
+        let active_now = self.cli_runner.active_count();
+        if active_now >= MAX_CONCURRENT_AUTO_RUNS {
             return;
         }
-        for resume_id in self.agent_tasks.list_managed_auto_continue_candidates() {
-            if self.cli_runner.clean_exited_tool(&resume_id).is_some() {
-                let _ = self
-                    .agent_tasks
-                    .prepare_auto_continue_if_eligible(&resume_id);
+        let mut remaining_slots = MAX_CONCURRENT_AUTO_RUNS.saturating_sub(active_now);
+        let mut resume_tools: std::collections::HashMap<String, LocalCliTool> =
+            std::collections::HashMap::new();
+        for (resume_id, persisted_tool) in self.agent_tasks.list_managed_auto_continue_candidates()
+        {
+            if remaining_slots == 0 {
+                break;
+            }
+            let Some(mem_tool) = self.cli_runner.can_auto_continue(&resume_id) else {
+                continue;
+            };
+            let preferred = mem_tool
+                .or_else(|| persisted_tool.as_deref().and_then(LocalCliTool::from_key))
+                .unwrap_or(tool);
+            if matches!(
+                self.agent_tasks
+                    .prepare_auto_continue_if_eligible(&resume_id),
+                Ok(true)
+            ) {
+                resume_tools.insert(resume_id, preferred);
+                remaining_slots = remaining_slots.saturating_sub(1);
             }
         }
         let candidates = self.agent_tasks.list_queued_auto_dispatch_candidates();
         for candidate in candidates {
             let chosen_tool = if candidate.is_resume {
-                self.cli_runner
-                    .clean_exited_tool(&candidate.task_id)
+                resume_tools
+                    .get(&candidate.task_id)
+                    .copied()
+                    .or_else(|| self.cli_runner.clean_exited_tool(&candidate.task_id))
                     .unwrap_or(tool)
             } else {
                 tool
@@ -3216,7 +3304,7 @@ impl ServiceController {
                         "warn",
                         &format!(
                             "Auto-dispatch {} CLI for task {} failed: {}",
-                            tool.label(),
+                            chosen_tool.label(),
                             candidate.task_id,
                             err
                         ),

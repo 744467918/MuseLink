@@ -668,16 +668,16 @@ fn dispatch_tool(tasks: &AgentTaskRuntime, name: &str, args: Value) -> Result<Va
             let task_id = req_str(&args, "task_id")?;
             let worker_id = req_str(&args, "worker_id")?;
             let summary = req_str(&args, "summary")?.to_owned();
-            let mut checklist: Vec<ChecklistItem> = args
-                .get("checklist")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
-            let mut verification_runs: Vec<VerificationRun> = args
-                .get("verification_runs")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
+            let mut checklist: Vec<ChecklistItem> = match args.get("checklist") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| format!("invalid checklist: {e}"))?,
+            };
+            let mut verification_runs: Vec<VerificationRun> = match args.get("verification_runs") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => serde_json::from_value(v.clone())
+                    .map_err(|e| format!("invalid verification_runs: {e}"))?,
+            };
             // 服务端防伪：本机 MCP Worker 提交的检查项与命令结果强制标为 self_reported，绝不采信自报 system_verified / peer_reviewed。
             for item in &mut checklist {
                 item.source = EvidenceSource::SelfReported;
@@ -882,7 +882,7 @@ fn tool_definitions() -> Value {
             "name":"muselink_get_task","description":"Read an approved, unarchived task; pass optional sections to fetch full history on demand without pulling unrelated fields.",
             "inputSchema":{"type":"object","required":["task_id"],"properties":{
                 "task_id":{"type":"string"},
-                "sections":{"type":"array","maxItems":10,"items":{"type":"string","enum":["spec","plan","messages","clarifications","result","events","upstream_contexts","previous_attempt","handoff_files","ledger"]}}
+                "sections":{"type":"array","maxItems":11,"items":{"type":"string","enum":["spec","plan","messages","clarifications","assistant_advices","result","events","upstream_contexts","previous_attempt","handoff_files","ledger"]}}
             }}
         },
         {

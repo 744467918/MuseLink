@@ -336,8 +336,17 @@ export function buildAgentPickupPrompt(
   task: TaskDetailView,
   spaceLabel: string,
 ): string {
-  const isResume = Boolean(task.previous_attempt);
-  const worktreePreserved = Boolean(task.previous_attempt?.worktree_preserved);
+  const isResume = Boolean(
+    task.previous_attempt ||
+      task.auto_continue_pending ||
+      (task.auto_continue_count ?? 0) > 0,
+  );
+  const worktreePreserved = Boolean(
+    task.previous_attempt?.worktree_preserved ||
+      (task.workspace_mode === "managed_worktree" &&
+        task.worktree_branch &&
+        !task.worktree_cleaned),
+  );
   const hasNotes =
     Boolean(task.failed_attempts && task.failed_attempts.length > 0) ||
     Boolean(task.side_effects && task.side_effects.length > 0);

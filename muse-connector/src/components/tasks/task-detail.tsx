@@ -73,6 +73,7 @@ import { cn } from "@/lib/utils";
 export function TaskDetail({
   task,
   allTasks = [],
+  archivedSpaceIds,
   mode = "list",
   topBar,
   spaceLabel,
@@ -114,6 +115,7 @@ export function TaskDetail({
 }: {
   task: TaskDetailView | null;
   allTasks?: TaskDetailView[];
+  archivedSpaceIds?: ReadonlySet<string>;
   mode?: "list" | "canvas";
   topBar?: React.ReactNode;
   spaceLabel?: string;
@@ -671,15 +673,15 @@ export function TaskDetail({
           ) : null}
 
           {hasClaimIntegrityWarnings ? (
-            <div className="flex flex-col gap-1 rounded-md border border-status-warning/40 bg-status-warning/10 p-2.5 text-xs text-status-warning">
+            <div className="flex min-w-0 flex-col gap-1 rounded-md border border-status-warning/40 bg-status-warning/10 p-2.5 text-xs text-status-warning">
               <span className="font-medium">{t("最近接手时的仓库或引用变更提醒")}</span>
               {claimDriftNotices.map((notice, i) => (
-                <span key={`drift-${i}`} className="break-words text-foreground/90">
+                <span key={`drift-${i}`} className="min-w-0 [overflow-wrap:anywhere] text-foreground/90">
                   {notice}
                 </span>
               ))}
               {claimStaleRefs.length > 0 ? (
-                <span className="break-words text-foreground/90">
+                <span className="min-w-0 [overflow-wrap:anywhere] text-foreground/90">
                   {t("引用文件已变化或不可读：{0}", claimStaleRefs.join(", "))}
                 </span>
               ) : null}
@@ -1563,7 +1565,10 @@ export function TaskDetail({
                 : task.spec.parent_task_id,
             )}
           </span>
-          {parentTask && onSelectDependencyTask ? (
+          {parentTask &&
+          onSelectDependencyTask &&
+          !parentTask.archived &&
+          !archivedSpaceIds?.has(parentTask.space_id) ? (
             <button
               type="button"
               onClick={() => onSelectDependencyTask(parentTask.task_id, parentTask.space_id)}
@@ -1572,6 +1577,10 @@ export function TaskDetail({
               <span>{t("查看父任务")}</span>
               <ArrowRight className="size-3" />
             </button>
+          ) : parentTask && (parentTask.archived || archivedSpaceIds?.has(parentTask.space_id)) ? (
+            <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
+              {t("已归档")}
+            </Badge>
           ) : null}
         </div>
       ) : null}
@@ -1821,11 +1830,18 @@ export function TaskDetail({
         if (advices.length === 0) return null;
         const latestAdvice = advices[advices.length - 1];
         const earlierAdvices = advices.slice(0, -1).reverse();
-        const isDecisionFocus =
+        const adviceMatchesCurrentStage =
+          !latestAdvice.task_status || latestAdvice.task_status === task.status;
+        const adviceStageLabel = latestAdvice.task_status
+          ? statusMeta(t, latestAdvice.task_status).label
+          : null;
+        const hasReplyInput =
           task.status === "awaiting_plan_review" ||
           task.status === "needs_input" ||
-          task.status === "awaiting_review" ||
-          task.status === "escalated_to_user";
+          task.status === "awaiting_review";
+        const isDecisionFocus =
+          adviceMatchesCurrentStage &&
+          (hasReplyInput || task.status === "escalated_to_user");
         const stanceBadge =
           latestAdvice.stance === "concern"
             ? { variant: "danger" as const, label: t("存在偏差") }
@@ -1834,14 +1850,19 @@ export function TaskDetail({
               : { variant: "secondary" as const, label: t("建议通过") };
 
         const adviceBody = (
-          <div className="flex flex-col gap-2 text-xs">
+          <div className="flex min-w-0 flex-col gap-2 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-1.5">
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                 <MuseLogo className="size-3.5 shrink-0" />
                 <span className="font-medium text-foreground">{t("Muse 助理意见")}</span>
                 <Badge variant={stanceBadge.variant} className="px-1.5 py-0 text-[10px]">
                   {stanceBadge.label}
                 </Badge>
+                {!adviceMatchesCurrentStage && adviceStageLabel ? (
+                  <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                    {adviceStageLabel}
+                  </Badge>
+                ) : null}
               </div>
               <span className="text-[11px] text-muted-foreground">{t("最终决策归你")}</span>
             </div>
@@ -1856,7 +1877,7 @@ export function TaskDetail({
                 {latestAdvice.referenced_guardrails.map((rule, idx) => (
                   <span
                     key={idx}
-                    className="rounded border border-border/80 bg-muted/45 px-1.5 py-0.5 text-[11px] text-muted-foreground"
+                    className="rounded border border-border/80 bg-muted/45 px-1.5 py-0.5 text-[11px] text-muted-foreground [overflow-wrap:anywhere]"
                   >
                     {rule}
                   </span>
@@ -1867,20 +1888,29 @@ export function TaskDetail({
             {latestAdvice.suggested_options && latestAdvice.suggested_options.length > 0 ? (
               <div className="flex flex-col gap-1 border-t border-border/60 pt-2">
                 <span className="text-[11px] font-medium text-muted-foreground">
-                  {t("助理建议选项（点击填入回复框）")}
+                  {hasReplyInput ? t("助理建议选项（点击填入回复框）") : t("助理建议选项")}
                 </span>
                 <div className="flex flex-wrap gap-1.5">
-                  {latestAdvice.suggested_options.map((opt, idx) => (
-                    <button
-                      key={idx}
-                      type="button"
-                      disabled={busy}
-                      onClick={() => onReplyTextChange(opt)}
-                      className="cursor-pointer rounded-md border border-border bg-background/80 px-2 py-1 text-left text-[11px] text-foreground transition-colors hover:bg-muted disabled:pointer-events-none disabled:opacity-50"
-                    >
-                      {opt}
-                    </button>
-                  ))}
+                  {latestAdvice.suggested_options.map((opt, idx) =>
+                    hasReplyInput ? (
+                      <button
+                        key={idx}
+                        type="button"
+                        disabled={busy}
+                        onClick={() => onReplyTextChange(opt)}
+                        className="cursor-pointer rounded-md border border-border bg-background/80 px-2 py-1 text-left text-[11px] text-foreground transition-colors hover:bg-muted disabled:pointer-events-none disabled:opacity-50"
+                      >
+                        {opt}
+                      </button>
+                    ) : (
+                      <span
+                        key={idx}
+                        className="rounded-md border border-border/70 bg-muted/35 px-2 py-1 text-[11px] text-muted-foreground"
+                      >
+                        {opt}
+                      </span>
+                    ),
+                  )}
                 </div>
               </div>
             ) : null}
@@ -2273,7 +2303,8 @@ export function TaskDetail({
             {childTasks.map((child) => {
               const childMeta = statusMeta(t, child.status);
               const childCode = formatTaskShortCode(child.short_code);
-              return onSelectDependencyTask ? (
+              const childArchived = child.archived || Boolean(archivedSpaceIds?.has(child.space_id));
+              return onSelectDependencyTask && !childArchived ? (
                 <button
                   key={child.task_id}
                   type="button"
@@ -2292,13 +2323,18 @@ export function TaskDetail({
                   <ArrowRight className="size-3 shrink-0 text-muted-foreground" />
                 </button>
               ) : (
-                <code
+                <span
                   key={child.task_id}
-                  className="rounded border border-border bg-background px-2 py-0.5 font-mono text-[11px] text-muted-foreground"
+                  className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border/70 bg-muted/30 px-2 py-0.5 text-muted-foreground"
                 >
-                  {childCode ? `${childCode} ` : ""}
-                  {child.spec.title}
-                </code>
+                  {childCode ? (
+                    <span className="shrink-0 font-mono text-[11px]">{childCode}</span>
+                  ) : null}
+                  <span className="truncate">{child.spec.title}</span>
+                  <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px] leading-4">
+                    {childArchived ? t("已归档") : childMeta.label}
+                  </Badge>
+                </span>
               );
             })}
           </div>
@@ -2307,7 +2343,7 @@ export function TaskDetail({
 
       {/* 7.6 接手时仓库/引用变更提醒（尚无交付结果时的独立提示） */}
       {!task.latest_result && hasClaimIntegrityWarnings ? (
-        <div className="flex flex-col gap-1 rounded-[10px] border border-status-warning/40 bg-status-warning/10 px-3 py-2.5 text-xs text-status-warning">
+        <div className="flex min-w-0 flex-col gap-1 rounded-[10px] border border-status-warning/40 bg-status-warning/10 px-3 py-2.5 text-xs text-status-warning">
           <div className="flex items-center justify-between gap-2">
             <span className="font-medium">{t("最近接手时的仓库或引用变更提醒")}</span>
             <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
@@ -2315,12 +2351,12 @@ export function TaskDetail({
             </Badge>
           </div>
           {claimDriftNotices.map((notice, i) => (
-            <span key={`pre-drift-${i}`} className="break-words text-foreground/90">
+            <span key={`pre-drift-${i}`} className="min-w-0 [overflow-wrap:anywhere] text-foreground/90">
               {notice}
             </span>
           ))}
           {claimStaleRefs.length > 0 ? (
-            <span className="break-words text-foreground/90">
+            <span className="min-w-0 [overflow-wrap:anywhere] text-foreground/90">
               {t("引用文件已变化或不可读：{0}", claimStaleRefs.join(", "))}
             </span>
           ) : null}
@@ -2337,11 +2373,11 @@ export function TaskDetail({
             </span>
             <span className="text-[11px] tabular-nums opacity-75">{spaceGuardrails.length}</span>
           </summary>
-          <ul className="mt-2 flex flex-col gap-1 border-t border-border/60 pt-2 text-xs text-foreground/90">
+          <ul className="mt-2 flex min-w-0 flex-col gap-1 border-t border-border/60 pt-2 text-xs text-foreground/90">
             {spaceGuardrails.map((rule, idx) => (
-              <li key={idx} className="flex items-start gap-1.5 leading-[18px]">
+              <li key={idx} className="flex min-w-0 items-start gap-1.5 leading-[18px]">
                 <span className="mt-1.5 size-1 shrink-0 rounded-full bg-muted-foreground/70" />
-                <span className="break-words">{rule}</span>
+                <span className="min-w-0 [overflow-wrap:anywhere]">{rule}</span>
               </li>
             ))}
           </ul>

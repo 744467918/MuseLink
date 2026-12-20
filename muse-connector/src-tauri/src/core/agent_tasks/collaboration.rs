@@ -338,6 +338,7 @@ impl AgentTaskRuntime {
         &self,
         id: &str,
         reason: &str,
+        expected_run_seq: Option<u64>,
     ) -> Result<Option<AgentTaskStatusView>, TaskError> {
         let st = self.current_state();
         let Some(t) = st.tasks.get(id) else {
@@ -345,16 +346,24 @@ impl AgentTaskRuntime {
         };
         if st.is_effectively_archived(t)
             || t.direction == TaskDirection::AgentToMuse
+            || !t.managed_cli_session
             || !matches!(t.status, Planning | Running)
+            || expected_run_seq.is_some_and(|seq| t.managed_cli_run_seq != seq)
         {
             return Ok(None);
         }
+        let safe_reason = sanitize_single_line(reason, 300);
+        let final_reason = if safe_reason.is_empty() {
+            "managed CLI exited abnormally".to_owned()
+        } else {
+            safe_reason
+        };
         let view = self.release_to_queue(
             id,
             st,
             None,
             "system:cli_exit",
-            reason,
+            &final_reason,
             ReleaseDetails::default(),
             None,
         )?;
@@ -388,7 +397,7 @@ impl AgentTaskRuntime {
         }
         let is_desktop = worker_id.is_none() && actor == "desktop:local";
         // Capture the owner's exact version before leaving the mutex for Git.
-        let (version, cwd, mode, baseline, scope, excluded, worktree) = {
+        let (version, cwd, mode, baseline, scope, excluded, worktree, enforce_cwd_boundary) = {
             let t = st.tasks.get(id).ok_or(TaskError::NotFound)?;
             if st.is_effectively_archived(t) {
                 return Err(TaskError::Conflict(
@@ -442,6 +451,7 @@ impl AgentTaskRuntime {
                     .as_ref()
                     .filter(|w| !w.cleaned)
                     .map(|w| w.worktree_dir.clone()),
+                t.spec.parent_task_id.is_some(),
             )
         };
         drop(st);
@@ -459,7 +469,14 @@ impl AgentTaskRuntime {
         let unverified = clean_unverified(details.unverified);
         let pointers = clean_context_pointers(details.pointers);
         let worktree_preserved = worktree.is_some_and(|p| p.is_dir());
-        let evidence = git_ops::collect_git_evidence(&cwd, mode, &baseline, &scope, &excluded);
+        let evidence = git_ops::collect_git_evidence_with_boundary(
+            &cwd,
+            mode,
+            &baseline,
+            &scope,
+            &excluded,
+            enforce_cwd_boundary,
+        );
         let mut st = self.current_state();
         let (archived, inactive, current_version) = {
             let t = st.tasks.get(id).ok_or(TaskError::NotFound)?;
@@ -593,6 +610,9 @@ impl AgentTaskRuntime {
         t.host_restarted_stale = false;
         t.auto_continue_pending = false;
         t.managed_cli_session = false;
+        t.managed_cli_tool = None;
+        t.managed_cli_run_seq = 0;
+        t.managed_cli_awaiting_claim = false;
         if t.max_handoffs == 0 {
             t.max_handoffs = DEFAULT_MAX_HANDOFFS;
         }
@@ -716,6 +736,7 @@ impl AgentTaskRuntime {
             "plan",
             "messages",
             "clarifications",
+            "assistant_advices",
             "result",
             "events",
             "upstream_contexts",
@@ -723,6 +744,12 @@ impl AgentTaskRuntime {
             "handoff_files",
             "ledger",
         ];
+        if raw_sections.len() > ALLOWED.len() {
+            return Err(TaskError::Invalid(format!(
+                "too many sections requested (maximum {})",
+                ALLOWED.len()
+            )));
+        }
         let mut normalized: Vec<&str> = Vec::new();
         for raw in raw_sections {
             let name = raw.trim();
@@ -807,12 +834,29 @@ impl AgentTaskRuntime {
                         serde_json::json!(task.clarifications),
                     );
                 }
+                "assistant_advices" => {
+                    obj.insert(
+                        "assistant_advices".into(),
+                        serde_json::json!(task.assistant_advices),
+                    );
+                }
                 "result" => {
                     obj.insert(
                         "latest_result".into(),
                         serde_json::json!(task.latest_result),
                     );
                     obj.insert("revisions".into(), serde_json::json!(task.revisions));
+                    if task.direction == TaskDirection::AgentToMuse {
+                        obj.insert(
+                            "muse_ack_note".into(),
+                            serde_json::json!(task.muse_ack_note),
+                        );
+                        obj.insert(
+                            "muse_acked_at".into(),
+                            serde_json::json!(task.muse_acked_at),
+                        );
+                        obj.insert("muse_result".into(), serde_json::json!(task.muse_result));
+                    }
                 }
                 "events" => {
                     let mut events = self.store.read_events(&task.task_id);
@@ -838,11 +882,9 @@ impl AgentTaskRuntime {
                                 status: t.status,
                                 summary: result.map(|r| r.summary.clone()),
                                 summary_truncated: result.is_some_and(|r| r.summary_truncated),
-                                handoff_dir: self
-                                    .store
-                                    .handoff_dir(&t.task_id)
-                                    .to_string_lossy()
-                                    .into_owned(),
+                                handoff_dir: clean_display_path(
+                                    &self.store.handoff_dir(&t.task_id),
+                                ),
                                 handoff_files: result
                                     .map(|r| r.handoff_files.clone())
                                     .unwrap_or_default(),

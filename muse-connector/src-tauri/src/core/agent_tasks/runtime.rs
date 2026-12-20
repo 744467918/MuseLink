@@ -254,9 +254,9 @@ impl RuntimeState {
         task.archived || self.is_space_archived(&task.space_id)
     }
 
-    /// 合并任务自身 `out_of_scope`、祖先父任务链路 `out_of_scope` 及所属空间 `default_out_of_scope`（只收不放）。
+    /// 合并任务自身 `out_of_scope`、创建时快照的祖先限制、当前祖先链路 `out_of_scope` 及所属空间 `default_out_of_scope`（只收不放）。
     pub(super) fn effective_out_of_scope_for(&self, task: &TaskRecord) -> Vec<String> {
-        let mut inherited = Vec::new();
+        let mut inherited = task.inherited_out_of_scope.clone();
         let mut seen_parents = std::collections::HashSet::new();
         let mut cursor = task.spec.parent_task_id.as_deref();
         while let Some(pid) = cursor {
@@ -267,6 +267,7 @@ impl RuntimeState {
                 break;
             };
             inherited.extend(parent.spec.out_of_scope.iter().cloned());
+            inherited.extend(parent.inherited_out_of_scope.iter().cloned());
             cursor = parent.spec.parent_task_id.as_deref();
         }
         if let Some(space) = self.spaces.iter().find(|s| s.space_id == task.space_id) {
@@ -957,31 +958,98 @@ impl AgentTaskRuntime {
             )
     }
 
-    /// 标记该任务当前会话由本机受托管 CLI（Claude Code / Codex）发起，不触发变更回调。
-    pub fn mark_managed_cli_session(&self, task_id: &str) {
+    /// 在启动本机托管 CLI 进程前/时绑定本次运行代际与工具名，避免外部 IDE 抢单或滞后崩溃误踢新执行者。
+    pub fn begin_managed_cli_launch(&self, task_id: &str, tool_key: &str, run_seq: u64) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let can_launch = st
+            .tasks
+            .get(task_id)
+            .is_some_and(|r| r.status.is_active() && !st.is_effectively_archived(r));
+        if !can_launch {
+            return false;
+        }
+        let Some(record) = st.tasks.get_mut(task_id) else {
+            return false;
+        };
+        let awaiting_claim = record.status == AgentTaskStatus::Queued;
+        let prev = (
+            record.managed_cli_session,
+            record.managed_cli_tool.clone(),
+            record.managed_cli_run_seq,
+            record.managed_cli_awaiting_claim,
+        );
+        record.managed_cli_session = true;
+        record.managed_cli_tool = Some(tool_key.to_owned());
+        record.managed_cli_run_seq = run_seq;
+        record.managed_cli_awaiting_claim = awaiting_claim;
+        let updated = record.clone();
+        if self.store.save_task_meta(&updated).is_ok() {
+            st.committed_tasks.insert(task_id.to_owned(), updated);
+            true
+        } else {
+            if let Some(rec) = st.tasks.get_mut(task_id) {
+                rec.managed_cli_session = prev.0;
+                rec.managed_cli_tool = prev.1;
+                rec.managed_cli_run_seq = prev.2;
+                rec.managed_cli_awaiting_claim = prev.3;
+            }
+            false
+        }
+    }
+
+    /// 清除托管 CLI 会话标记（停止运行、启动失败或未认领退出时调用）；若指定 `expected_run_seq` 则仅匹配代际才清除。
+    pub fn clear_managed_cli_session(&self, task_id: &str, expected_run_seq: Option<u64>) {
         let mut st = self.state.lock().unwrap();
         let Some(record) = st.tasks.get_mut(task_id) else {
             return;
         };
-        if record.managed_cli_session {
+        if expected_run_seq.is_some_and(|seq| record.managed_cli_run_seq != seq) {
             return;
         }
-        record.managed_cli_session = true;
+        if !record.managed_cli_session
+            && !record.managed_cli_awaiting_claim
+            && !record.auto_continue_pending
+            && record.managed_cli_run_seq == 0
+        {
+            return;
+        }
+        let prev = (
+            record.managed_cli_session,
+            record.managed_cli_tool.clone(),
+            record.managed_cli_run_seq,
+            record.managed_cli_awaiting_claim,
+            record.auto_continue_pending,
+        );
+        record.managed_cli_session = false;
+        record.managed_cli_tool = None;
+        record.managed_cli_run_seq = 0;
+        record.managed_cli_awaiting_claim = false;
+        record.auto_continue_pending = false;
         let updated = record.clone();
         if self.store.save_task_meta(&updated).is_ok() {
             st.committed_tasks.insert(task_id.to_owned(), updated);
         } else if let Some(rec) = st.tasks.get_mut(task_id) {
-            rec.managed_cli_session = false;
+            rec.managed_cli_session = prev.0;
+            rec.managed_cli_tool = prev.1;
+            rec.managed_cli_run_seq = prev.2;
+            rec.managed_cli_awaiting_claim = prev.3;
+            rec.auto_continue_pending = prev.4;
         }
     }
 
-    /// 轻量只读筛选具备有界自动续跑资格的托管 CLI 任务 ID（不执行任何磁盘或 Git 探针）。
-    pub fn list_managed_auto_continue_candidates(&self) -> Vec<String> {
+    /// 标记该任务当前会话由本机受托管 CLI（Claude Code / Codex）发起，不触发变更回调。
+    #[cfg(test)]
+    pub fn mark_managed_cli_session(&self, task_id: &str) {
+        let _ = self.begin_managed_cli_launch(task_id, "claude", 1);
+    }
+
+    /// 轻量只读筛选具备有界自动续跑资格的托管 CLI 任务 ID 与持久化工具名（不执行任何磁盘或 Git 探针）。
+    pub fn list_managed_auto_continue_candidates(&self) -> Vec<(String, Option<String>)> {
         let st = self.current_state();
         st.tasks
             .values()
             .filter(|t| Self::is_auto_continue_eligible(&st, t))
-            .map(|t| t.task_id.clone())
+            .map(|t| (t.task_id.clone(), t.managed_cli_tool.clone()))
             .collect()
     }
 
@@ -1002,6 +1070,8 @@ impl AgentTaskRuntime {
         record.to = Some(TaskEndpoint::agent(None));
         record.auto_continue_count = record.auto_continue_count.saturating_add(1);
         record.auto_continue_pending = true;
+        // 明确置 false：在 CliRunner 实际启动下一轮前，若有外部 IDE 提前认领，claim_task 将识别为外部接管并解除托管会话标记。
+        record.managed_cli_awaiting_claim = false;
         record.updated_at = now_iso();
         let detail = format!(
             "round={}/{}",
@@ -1310,6 +1380,27 @@ impl AgentTaskRuntime {
         let Some(task) = st.tasks.get(task_id) else {
             return Err(TaskError::NotFound);
         };
+        if task.space_id != space_id {
+            if let Some(ref pid) = task.spec.parent_task_id
+                && st
+                    .tasks
+                    .get(pid)
+                    .is_some_and(|parent| parent.space_id != space_id)
+            {
+                return Err(TaskError::Conflict(
+                    "subtask cannot be moved out of its parent task's space".to_owned(),
+                ));
+            }
+            if st.tasks.values().any(|t| {
+                t.spec.parent_task_id.as_deref() == Some(task_id)
+                    && !st.is_effectively_archived(t)
+                    && t.status.is_active()
+            }) {
+                return Err(TaskError::Conflict(
+                    "cannot move a parent task while active subtasks exist".to_owned(),
+                ));
+            }
+        }
         if target_archived
             && !task.archived
             && !task.status.is_terminal()
@@ -1358,6 +1449,22 @@ impl AgentTaskRuntime {
 
         // Verify directory authorization & reject drive roots / network shares / protected dirs.
         let source_cwd = self.resolve_task_cwd(principal, &spec.root, &spec.cwd)?;
+        let idem_key = format!("{}:{}", principal.token_id, spec.idempotency_key);
+        // Fast pre-check for disabled state or idempotency replay before hashing up to 48 MiB of context_refs.
+        {
+            let st = self.current_state();
+            if !st.enabled {
+                return Err(TaskError::Disabled);
+            }
+            if let Some(existing) = st.idempotency.get(&idem_key)
+                && let Some(record) = st.tasks.get(&existing.task_id)
+                && record.token_id == principal.token_id
+                && record.direction == TaskDirection::MuseToAgent
+            {
+                let view = status_view_of(record, &st.tasks, chrono::Utc::now().timestamp_millis());
+                return Ok((202, view));
+            }
+        }
         // Compute context_refs SHA-256 baseline outside the state mutex via core/handle/.
         let context_ref_hashes = self.hash_context_refs_for_submit(principal, &spec);
 
@@ -1367,7 +1474,6 @@ impl AgentTaskRuntime {
         }
 
         // Idempotency check by (token_id, idempotency_key).
-        let idem_key = format!("{}:{}", principal.token_id, spec.idempotency_key);
         if let Some(existing) = st.idempotency.get(&idem_key)
             && let Some(record) = st.tasks.get(&existing.task_id)
             && record.token_id == principal.token_id
@@ -1398,6 +1504,8 @@ impl AgentTaskRuntime {
                     t.token_id == principal.token_id
                         && t.direction != TaskDirection::AgentToMuse
                         && !st.is_effectively_archived(t)
+                        && t.status.is_active()
+                        && t.status != AgentTaskStatus::AwaitingApproval
                 })
                 .ok_or_else(|| TaskError::Invalid("unknown or unavailable parent task".into()))?
                 .clone();
@@ -1482,18 +1590,33 @@ impl AgentTaskRuntime {
                 ));
             }
 
+            // 7) Workspace isolation cannot be downgraded from ManagedWorktree to Inplace/ExternalWorktree.
+            if parent.workspace_mode == WorkspaceMode::ManagedWorktree
+                && spec
+                    .workspace_mode
+                    .is_some_and(|m| m != WorkspaceMode::ManagedWorktree)
+            {
+                return Err(TaskError::Forbidden(
+                    "subtask cannot downgrade workspace_mode when parent uses managed_worktree"
+                        .into(),
+                ));
+            }
+            let inherited_out_of_scope = st.effective_out_of_scope_for(&parent);
+
             Some((
                 parent.space_id,
                 parent.spec.timeout_sec,
                 parent.spec.max_revisions,
                 parent.max_handoffs,
+                parent.workspace_mode,
+                inherited_out_of_scope,
             ))
         } else {
             None
         };
 
         // Resolve or auto-create target space (explicitly targeting an archived space is rejected).
-        let space_id = if let Some((ref parent_space_id, _, _, _)) = parent_caps {
+        let space_id = if let Some((ref parent_space_id, _, _, _, _, _)) = parent_caps {
             parent_space_id.clone()
         } else {
             self.resolve_or_create_space_locked(&mut st, &spec)?
@@ -1519,13 +1642,26 @@ impl AgentTaskRuntime {
         let mut max_handoffs = space_max_handoffs
             .map(|h| h.clamp(1, MAX_ALLOWED_HANDOFFS))
             .unwrap_or(DEFAULT_MAX_HANDOFFS);
-        if let Some((_, parent_timeout, parent_revisions, parent_handoffs)) = parent_caps {
+        let mut workspace_mode = spec.workspace_mode.unwrap_or(st.default_workspace_mode);
+        let mut inherited_out_of_scope = Vec::new();
+        if let Some((
+            _,
+            parent_timeout,
+            parent_revisions,
+            parent_handoffs,
+            parent_mode,
+            parent_out,
+        )) = parent_caps
+        {
             spec.timeout_sec = spec.timeout_sec.min(parent_timeout);
             spec.max_revisions = spec.max_revisions.min(parent_revisions);
             max_handoffs = max_handoffs.min(parent_handoffs);
+            if parent_mode == WorkspaceMode::ManagedWorktree {
+                workspace_mode = WorkspaceMode::ManagedWorktree;
+            }
+            inherited_out_of_scope = parent_out;
         }
         let spec_hash = spec.compute_hash();
-        let workspace_mode = spec.workspace_mode.unwrap_or(st.default_workspace_mode);
         let now = now_iso();
         let now_ms = chrono::Utc::now().timestamp_millis();
 
@@ -1589,8 +1725,12 @@ impl AgentTaskRuntime {
             plan: None,
             clarifications: Vec::new(),
             assistant_advices: Vec::new(),
+            inherited_out_of_scope,
             auto_continue_count: 0,
             managed_cli_session: false,
+            managed_cli_tool: None,
+            managed_cli_run_seq: 0,
+            managed_cli_awaiting_claim: false,
             auto_continue_pending: false,
             last_status_event_kind: None,
             last_claim_drift_notices: Vec::new(),
@@ -1750,6 +1890,10 @@ impl AgentTaskRuntime {
         req: AgentTaskReplyRequest,
     ) -> Result<AgentTaskStatusView, TaskError> {
         let mut st = self.current_state();
+        let effectively_archived = st
+            .tasks
+            .get(task_id)
+            .is_some_and(|t| st.is_effectively_archived(t));
         let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
         if let Some(tid) = token_id
             && !record.visible_for(tid)
@@ -1802,6 +1946,16 @@ impl AgentTaskRuntime {
                 );
             }
             AgentTaskReplyAction::Comment => {
+                if record.direction == TaskDirection::AgentToMuse {
+                    return Err(TaskError::Conflict(
+                        "reverse handoff tasks do not accept comment replies".into(),
+                    ));
+                }
+                if effectively_archived {
+                    return Err(TaskError::Conflict(
+                        "archived task cannot receive comments; restore it first".into(),
+                    ));
+                }
                 if record.status == AgentTaskStatus::AwaitingApproval {
                     return Err(TaskError::Conflict("task is awaiting approval".into()));
                 }
@@ -1819,6 +1973,16 @@ impl AgentTaskRuntime {
                 )?;
             }
             AgentTaskReplyAction::Advise => {
+                if record.direction == TaskDirection::AgentToMuse {
+                    return Err(TaskError::Conflict(
+                        "reverse handoff tasks do not accept assistant advice".into(),
+                    ));
+                }
+                if effectively_archived {
+                    return Err(TaskError::Conflict(
+                        "archived task cannot receive assistant advice; restore it first".into(),
+                    ));
+                }
                 if record.status == AgentTaskStatus::AwaitingApproval {
                     return Err(TaskError::Conflict("task is awaiting approval".into()));
                 }
@@ -1863,7 +2027,13 @@ impl AgentTaskRuntime {
                 if excess > 0 {
                     record.assistant_advices.drain(..excess);
                 }
-                record.updated_at = now;
+                // 仅在非执行计时状态更新 updated_at，避免助理非否决建言无意延长卡死任务的执行超时。
+                if !matches!(
+                    record.status,
+                    AgentTaskStatus::Claimed | AgentTaskStatus::Planning | AgentTaskStatus::Running
+                ) {
+                    record.updated_at = now;
+                }
                 let detail = format!(
                     "[{}] {}",
                     stance.as_str(),
@@ -1890,7 +2060,12 @@ impl AgentTaskRuntime {
                             ));
                         };
                         q.selected_option_index = Some(idx);
-                        let text = message.unwrap_or(opt_label);
+                        let text = match message {
+                            Some(custom) if custom != opt_label => {
+                                format!("{opt_label} — {custom}")
+                            }
+                            _ => opt_label,
+                        };
                         q.answer = Some(text.clone());
                         q.answered_by = Some(actor_label.to_owned());
                         q.answered_at = Some(now.clone());
@@ -2421,7 +2596,7 @@ impl AgentTaskRuntime {
                     worktree_branch: t.managed_worktree.as_ref().map(|w| w.branch.clone()),
                     head_commit: result.and_then(|r| r.git_evidence.head_commit.clone()),
                     diff_stat: result
-                        .map(|r| r.git_evidence.diff_stat.clone())
+                        .map(|r| truncate_utf8_bytes(&r.git_evidence.diff_stat, 1024).0)
                         .unwrap_or_default(),
                 }
             })
@@ -2644,9 +2819,20 @@ impl AgentTaskRuntime {
             record.inherited_from_task_id = inheritance.clone();
         }
         for (rel, digest) in newly_recorded_ref_hashes {
-            record.context_ref_hashes.entry(rel).or_insert(digest);
+            record.context_ref_hashes.insert(rel, digest);
         }
         record.auto_continue_pending = false;
+        if record.managed_cli_awaiting_claim
+            && worker_compatible_with_managed_tool(&worker, record.managed_cli_tool.as_deref())
+        {
+            record.managed_cli_awaiting_claim = false;
+        } else {
+            // 非托管 CLI 发起的认领（例如外部 IDE MCP 抢单或手动接手）立即解除托管会话归属，杜绝误续跑或滞后崩溃误踢。
+            record.managed_cli_session = false;
+            record.managed_cli_tool = None;
+            record.managed_cli_run_seq = 0;
+            record.managed_cli_awaiting_claim = false;
+        }
         record.last_claim_drift_notices = drift_notices.clone();
         record.last_claim_stale_context_refs = stale_context_refs.clone();
         let previous_attempt = record.previous_attempt.clone();
@@ -2732,7 +2918,8 @@ impl AgentTaskRuntime {
         );
         if let Some(parent_label) = parent_cap_label {
             notice.push_str(&format!(
-                "\nSUBTASK PRIVILEGE CAP: Bounded by parent task {parent_label} (directory, scope_paths, out_of_scope, plan-review gate, and limits)."
+                "\nSUBTASK PRIVILEGE CAP: Bounded by parent task {parent_label} (effective_cwd directory boundary {}, scope_paths, out_of_scope, workspace_mode, plan-review gate, and limits).",
+                clean_display_path(&effective_cwd)
             ));
         }
 
@@ -3017,7 +3204,16 @@ impl AgentTaskRuntime {
         worker_id: &str,
         input: ResultSubmitInput,
     ) -> Result<TaskResult, TaskError> {
-        let (effective_cwd, workspace_mode, baseline, scope_paths, out_of_scope, revision, version) = {
+        let (
+            effective_cwd,
+            workspace_mode,
+            baseline,
+            scope_paths,
+            out_of_scope,
+            enforce_cwd_boundary,
+            revision,
+            version,
+        ) = {
             let st = self.current_state();
             let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
             ensure_worker_owner(record, worker_id)?;
@@ -3038,18 +3234,20 @@ impl AgentTaskRuntime {
                 baseline,
                 record.spec.scope_paths.clone(),
                 effective_out_of_scope,
+                record.spec.parent_task_id.is_some(),
                 record.revision,
                 record.last_change_seq,
             )
         };
 
         // Independently inspect git changes and handoff files outside the state mutex.
-        let git_evidence = git_ops::collect_git_evidence(
+        let git_evidence = git_ops::collect_git_evidence_with_boundary(
             &effective_cwd,
             workspace_mode,
             &baseline,
             &scope_paths,
             &out_of_scope,
+            enforce_cwd_boundary,
         );
         let handoff_files = self.store.scan_handoff_files(task_id);
 
@@ -3511,40 +3709,43 @@ impl AgentTaskRuntime {
         force_unmerged_worktree: bool,
     ) -> Result<TaskDeleteOutcome, TaskError> {
         self.sync_managed_worktree_merged(task_id);
-        let (title, managed_wt, usage) =
-            {
-                let st = self.current_state();
-                let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
-                let space_archived = st
-                    .spaces
-                    .iter()
-                    .find(|s| s.space_id == record.space_id)
-                    .is_some_and(|s| s.archived);
-                let can_delete_unclaimed = (record.archived || space_archived)
-                    && matches!(
-                        record.status,
-                        AgentTaskStatus::AwaitingApproval | AgentTaskStatus::Queued
-                    );
-                if !record.status.is_terminal() && !can_delete_unclaimed {
-                    return Err(TaskError::Conflict(
-                        "cancel the active task before deleting it".to_owned(),
-                    ));
-                }
-                if st.tasks.values().any(|t| {
-                    t.status.is_active() && t.spec.depends_on.iter().any(|id| id == task_id)
-                }) {
-                    return Err(TaskError::Conflict("task has active dependents".into()));
-                }
-                let wt = record.managed_worktree.clone();
-                let wt_dir = wt
-                    .as_ref()
-                    .filter(|w| !w.cleaned)
-                    .map(|w| w.worktree_dir.as_path());
-                let title = record.spec.title.clone();
-                drop(st);
-                let usage = self.store.compute_task_disk_usage(task_id, wt_dir);
-                (title, wt, usage)
-            };
+        let (title, managed_wt, usage) = {
+            let st = self.current_state();
+            let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
+            let space_archived = st
+                .spaces
+                .iter()
+                .find(|s| s.space_id == record.space_id)
+                .is_some_and(|s| s.archived);
+            let can_delete_unclaimed = (record.archived || space_archived)
+                && matches!(
+                    record.status,
+                    AgentTaskStatus::AwaitingApproval | AgentTaskStatus::Queued
+                );
+            if !record.status.is_terminal() && !can_delete_unclaimed {
+                return Err(TaskError::Conflict(
+                    "cancel the active task before deleting it".to_owned(),
+                ));
+            }
+            if st.tasks.values().any(|t| {
+                t.status.is_active()
+                    && (t.spec.depends_on.iter().any(|id| id == task_id)
+                        || t.spec.parent_task_id.as_deref() == Some(task_id))
+            }) {
+                return Err(TaskError::Conflict(
+                    "task has active dependents or subtasks".into(),
+                ));
+            }
+            let wt = record.managed_worktree.clone();
+            let wt_dir = wt
+                .as_ref()
+                .filter(|w| !w.cleaned)
+                .map(|w| w.worktree_dir.as_path());
+            let title = record.spec.title.clone();
+            drop(st);
+            let usage = self.store.compute_task_disk_usage(task_id, wt_dir);
+            (title, wt, usage)
+        };
 
         let mut worktree_cleaned = false;
         let mut patch_saved = false;
@@ -3830,7 +4031,9 @@ impl AgentTaskRuntime {
         if context_refs.is_empty() || !effective_cwd.is_dir() {
             return (stale, newly_recorded);
         }
-        let roots = BTreeMap::from([("cwd".to_owned(), effective_cwd.to_path_buf())]);
+        let canonical_cwd =
+            std::fs::canonicalize(effective_cwd).unwrap_or_else(|_| effective_cwd.to_path_buf());
+        let roots = BTreeMap::from([("cwd".to_owned(), canonical_cwd)]);
         for rel in context_refs {
             if git_ops::is_sensitive_repo_path(rel) {
                 continue;
@@ -3850,6 +4053,8 @@ impl AgentTaskRuntime {
                     if let Some(prev) = recorded.get(rel) {
                         if prev != &digest {
                             stale.push(rel.clone());
+                            // 刷新基线摘要，避免后续正常续跑在文件未再次改动时无限重复告警。
+                            newly_recorded.insert(rel.clone(), digest);
                         }
                     } else {
                         newly_recorded.insert(rel.clone(), digest);
@@ -4057,6 +4262,9 @@ impl AgentTaskRuntime {
             if task.status.is_terminal() {
                 task.host_restarted_stale = false;
                 task.auto_continue_pending = false;
+                task.managed_cli_session = false;
+                task.managed_cli_awaiting_claim = false;
+                task.managed_cli_run_seq = 0;
             }
             if task.direction == TaskDirection::AgentToMuse
                 && let Some(result) = task.latest_result.as_mut()
@@ -4372,6 +4580,7 @@ impl AgentTaskRuntime {
             revisions: record.revisions.clone(),
             latest_result: record.latest_result.clone(),
             auto_continue_count: record.auto_continue_count,
+            auto_continue_pending: record.auto_continue_pending,
             last_claim_drift_notices: record.last_claim_drift_notices.clone(),
             last_claim_stale_context_refs: record.last_claim_stale_context_refs.clone(),
             terminal_reason: record.terminal_reason.clone(),
@@ -4469,12 +4678,16 @@ fn status_view_of(
             expires_in_sec,
         }
     });
-    let pending_question = record
-        .clarifications
-        .iter()
-        .rev()
-        .find(|q| q.answer.is_none())
-        .cloned();
+    let pending_question = (record.status == AgentTaskStatus::NeedsInput)
+        .then(|| {
+            record
+                .clarifications
+                .iter()
+                .rev()
+                .find(|q| q.answer.is_none())
+                .cloned()
+        })
+        .flatten();
     let drift_warnings = record
         .latest_result
         .as_ref()
@@ -4674,9 +4887,51 @@ fn cap_claim_clarifications(
         .collect()
 }
 
+fn worker_compatible_with_managed_tool(
+    worker: &WorkerIdentity,
+    managed_tool: Option<&str>,
+) -> bool {
+    let Some(tool) = managed_tool else {
+        return true;
+    };
+    let kind_l = worker.worker_kind.to_ascii_lowercase();
+    let name_l = worker
+        .worker_name
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if kind_l.contains(tool) || name_l.contains(tool) {
+        return true;
+    }
+    let explicitly_other = [
+        "cursor",
+        "antigravity",
+        "windsurf",
+        "cline",
+        "roo",
+        "copilot",
+        "zed",
+        "kiro",
+        "trae",
+        "opencode",
+        "gemini",
+        "qwen",
+        "claude",
+        "codex",
+    ]
+    .iter()
+    .any(|brand| *brand != tool && (kind_l.contains(brand) || name_l.contains(brand)));
+    !explicitly_other
+}
+
 fn relative_subpath_if_contained(child: &Path, parent: &Path) -> Option<String> {
-    let child_can = std::fs::canonicalize(child).unwrap_or_else(|_| child.to_path_buf());
-    let parent_can = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    if super::super::access::reject_reparse_ancestors(child).is_err()
+        || super::super::access::reject_reparse_ancestors(parent).is_err()
+    {
+        return None;
+    }
+    let child_can = std::fs::canonicalize(child).ok()?;
+    let parent_can = std::fs::canonicalize(parent).ok()?;
     let rel = child_can.strip_prefix(&parent_can).ok()?;
     let rel_str = rel
         .to_string_lossy()
@@ -4687,11 +4942,45 @@ fn relative_subpath_if_contained(child: &Path, parent: &Path) -> Option<String> 
 }
 
 fn scope_prefix_covered(candidate: &str, allowed_list: &[String]) -> bool {
-    let norm = candidate.trim_matches('/');
+    let norm = candidate.trim_start_matches("./").trim_matches('/');
     allowed_list.iter().any(|allowed| {
-        let a = allowed.trim_matches('/');
-        !a.is_empty() && (norm == a || norm.starts_with(&format!("{a}/")))
+        let a = allowed.trim_start_matches("./").trim_matches('/');
+        if a.is_empty() {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            let norm_l = norm.to_ascii_lowercase();
+            let a_l = a.to_ascii_lowercase();
+            norm_l == a_l || norm_l.starts_with(&format!("{a_l}/"))
+        }
+        #[cfg(not(windows))]
+        {
+            norm == a || norm.starts_with(&format!("{a}/"))
+        }
     })
+}
+
+fn strip_scope_prefix<'a>(norm: &'a str, rel_sub: &str) -> Option<&'a str> {
+    let prefix = rel_sub.trim_matches('/');
+    if prefix.is_empty() {
+        return Some(norm);
+    }
+    #[cfg(windows)]
+    {
+        let norm_l = norm.to_ascii_lowercase();
+        let prefix_l = format!("{}/", prefix.to_ascii_lowercase());
+        if norm_l.starts_with(&prefix_l) {
+            Some(&norm[prefix_l.len()..])
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let prefix_s = format!("{prefix}/");
+        norm.strip_prefix(&prefix_s)
+    }
 }
 
 fn cap_subtask_scope_paths(
@@ -4707,12 +4996,11 @@ fn cap_subtask_scope_paths(
         if scope_prefix_covered(rel_sub, parent_scopes) {
             return Ok(());
         }
-        let prefix = format!("{rel_sub}/");
         let projected: Vec<String> = parent_scopes
             .iter()
             .filter_map(|p| {
-                let norm = p.trim_matches('/');
-                norm.strip_prefix(&prefix).map(str::to_owned)
+                let norm = p.trim_start_matches("./").trim_matches('/');
+                strip_scope_prefix(norm, rel_sub).map(str::to_owned)
             })
             .filter(|s| !s.is_empty())
             .collect();
@@ -4725,9 +5013,12 @@ fn cap_subtask_scope_paths(
 
     for scope in child_scopes.iter() {
         let combined = if rel_sub.is_empty() {
-            scope.trim_matches('/').to_owned()
+            scope.trim_start_matches("./").trim_matches('/').to_owned()
         } else {
-            format!("{rel_sub}/{}", scope.trim_matches('/'))
+            format!(
+                "{rel_sub}/{}",
+                scope.trim_start_matches("./").trim_matches('/')
+            )
         };
         if !scope_prefix_covered(&combined, parent_scopes) {
             return Err("subtask scope_paths cannot exceed parent scope_paths".to_owned());
@@ -8542,17 +8833,22 @@ mod tests {
 
         // CLI abnormal exit on Queued task must be a no-op.
         assert!(
-            rt.release_on_cli_abnormal_exit(&view.task_id, "cli crashed")
+            rt.release_on_cli_abnormal_exit(&view.task_id, "cli crashed", None)
                 .unwrap()
                 .is_none()
         );
 
-        // Claim (plan already approved -> Running), then simulate CLI abnormal exit.
+        // Claim via managed CLI launch (plan already approved -> Running), then simulate CLI abnormal exit.
+        rt.begin_managed_cli_launch(&view.task_id, "codex", 10);
         let mut w3 = worker();
         w3.worker_id = "w-draft-3".into();
         rt.claim_task(&view.task_id, w3, None).unwrap();
         let cli_rel = rt
-            .release_on_cli_abnormal_exit(&view.task_id, "Codex exited abnormally (code 1)")
+            .release_on_cli_abnormal_exit(
+                &view.task_id,
+                "Codex exited abnormally (code 1)",
+                Some(10),
+            )
             .unwrap();
         assert!(cli_rel.is_some());
         let after_cli = rt.get_task_detail(&view.task_id).unwrap();
@@ -8563,14 +8859,15 @@ mod tests {
             "system:cli_exit"
         );
 
-        // Claim again, move to NeedsInput -> CLI abnormal exit must NOT release NeedsInput!
+        // Claim again via managed CLI, move to NeedsInput -> CLI abnormal exit must NOT release NeedsInput!
+        rt.begin_managed_cli_launch(&view.task_id, "codex", 11);
         let mut w4 = worker();
         w4.worker_id = "w-draft-4".into();
         rt.claim_task(&view.task_id, w4, None).unwrap();
         rt.ask_clarification(&view.task_id, "w-draft-4", "Need choice?", vec![], None)
             .unwrap();
         assert!(
-            rt.release_on_cli_abnormal_exit(&view.task_id, "cli exited")
+            rt.release_on_cli_abnormal_exit(&view.task_id, "cli exited", Some(11))
                 .unwrap()
                 .is_none()
         );
@@ -9674,7 +9971,7 @@ mod tests {
         rt.mark_managed_cli_session(&submitted.task_id);
         assert_eq!(
             rt.list_managed_auto_continue_candidates(),
-            vec![submitted.task_id.clone()]
+            vec![(submitted.task_id.clone(), Some("claude".to_owned()))]
         );
         assert!(
             rt.prepare_auto_continue_if_eligible(&submitted.task_id)
@@ -9688,6 +9985,7 @@ mod tests {
         // Modify context_ref before second claim so stale_context_refs gets recorded on TaskDetailView.
         std::fs::write(&ref_file, "v2 spec changed externally\n").unwrap();
 
+        rt.begin_managed_cli_launch(&submitted.task_id, "claude", 2);
         w.worker_id = "w-m6-2".into();
         let claim2 = rt.claim_task(&submitted.task_id, w.clone(), None).unwrap();
         assert_eq!(claim2.status, AgentTaskStatus::Running);
@@ -9731,8 +10029,11 @@ mod tests {
             rt.prepare_auto_continue_if_eligible(&submitted.task_id)
                 .unwrap()
         );
+        rt.begin_managed_cli_launch(&submitted.task_id, "claude", 3);
         w.worker_id = "w-m6-3".into();
-        rt.claim_task(&submitted.task_id, w.clone(), None).unwrap();
+        let claim3 = rt.claim_task(&submitted.task_id, w.clone(), None).unwrap();
+        // Refreshed baseline from claim2 means notes.md is NOT spuriously flagged stale again without another edit.
+        assert!(claim3.stale_context_refs.is_empty());
 
         // 4. Round 3 auto-continue (revision_requested).
         rt.submit_result(
@@ -9759,6 +10060,7 @@ mod tests {
             rt.prepare_auto_continue_if_eligible(&submitted.task_id)
                 .unwrap()
         );
+        rt.begin_managed_cli_launch(&submitted.task_id, "claude", 4);
         w.worker_id = "w-m6-4".into();
         rt.claim_task(&submitted.task_id, w.clone(), None).unwrap();
         assert_eq!(
@@ -9793,6 +10095,238 @@ mod tests {
             !rt.prepare_auto_continue_if_eligible(&submitted.task_id)
                 .unwrap()
         );
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn audit_stage2_stage3_edge_cases_and_security_hardening() {
+        let (base, project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+
+        // 1. Fail-closed validation: overlong parent_task_id and invalid clean_relative_paths must Err (never silently drop).
+        let mut bad_parent_len = sample_req("idem-audit-bad-pid", Some(WorkspaceMode::Inplace));
+        bad_parent_len.parent_task_id = Some("x".repeat(65));
+        assert!(matches!(
+            rt.submit_task(&principal, bad_parent_len, "127.0.0.1"),
+            Err(TaskError::Invalid(_))
+        ));
+
+        let mut bad_scope = sample_req("idem-audit-bad-scope", Some(WorkspaceMode::Inplace));
+        bad_scope.scope_paths = vec!["src//api".into()];
+        assert!(matches!(
+            rt.submit_task(&principal, bad_scope, "127.0.0.1"),
+            Err(TaskError::Invalid(_))
+        ));
+
+        let mut bad_slash = sample_req("idem-audit-bad-slash", Some(WorkspaceMode::Inplace));
+        bad_slash.scope_paths = vec!["/".into()];
+        assert!(matches!(
+            rt.submit_task(&principal, bad_slash, "127.0.0.1"),
+            Err(TaskError::Invalid(_))
+        ));
+
+        // 2. Subtask cwd boundary + projected scope_paths + workspace_mode isolation + post-creation protection.
+        std::fs::create_dir_all(project_dir.join("src/api")).unwrap();
+        std::fs::create_dir_all(project_dir.join("api")).unwrap();
+        let mut parent_req = sample_req("idem-audit-parent", Some(WorkspaceMode::ManagedWorktree));
+        parent_req.scope_paths = vec!["src/api".into()];
+        parent_req.out_of_scope = vec!["./src/api/secret".into()];
+        let (_, parent) = rt.submit_task(&principal, parent_req, "127.0.0.1").unwrap();
+
+        // 2a. Downgrading ManagedWorktree parent to Inplace child is Forbidden.
+        let mut downgrade_req = sample_req("idem-audit-downgrade", Some(WorkspaceMode::Inplace));
+        downgrade_req.parent_task_id = Some(parent.task_id.clone());
+        downgrade_req.space = Some(parent.space_id.clone());
+        downgrade_req.scope_paths = vec!["src/api".into()];
+        assert!(matches!(
+            rt.submit_task(&principal, downgrade_req, "127.0.0.1"),
+            Err(TaskError::Forbidden(_))
+        ));
+
+        // 2b. Child in subfolder `repo/src` with omitted scope_paths inherits projected ["api"] and enforces cwd boundary.
+        let mut sub_req = sample_req("idem-audit-sub-proj", None);
+        sub_req.parent_task_id = Some(parent.task_id.clone());
+        sub_req.space = Some(parent.space_id.clone());
+        sub_req.cwd = "repo/src".into();
+        sub_req.scope_paths = vec![];
+        let (_, sub) = rt.submit_task(&principal, sub_req, "127.0.0.1").unwrap();
+        let sub_detail = rt.get_task_detail(&sub.task_id).unwrap();
+        assert_eq!(sub_detail.workspace_mode, WorkspaceMode::ManagedWorktree);
+        assert_eq!(sub_detail.spec.scope_paths, vec!["api".to_owned()]);
+
+        // Claim child worktree, edit valid `src/api/ok.rs` AND escape `api/escape.rs` (at repo root) AND `README.md`.
+        let mut wc = worker();
+        wc.worker_id = "w-audit-sub".into();
+        let sub_claim = rt.claim_task(&sub.task_id, wc, None).unwrap();
+        let sub_cwd = PathBuf::from(&sub_claim.effective_cwd);
+        let wt_root = sub_cwd.parent().unwrap();
+        std::fs::create_dir_all(sub_cwd.join("api")).unwrap();
+        std::fs::write(sub_cwd.join("api/ok.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::create_dir_all(wt_root.join("api")).unwrap();
+        std::fs::write(wt_root.join("api/escape.rs"), "pub fn bad() {}\n").unwrap();
+        std::fs::write(wt_root.join("README.md"), "escaped\n").unwrap();
+
+        let sub_res = rt
+            .submit_result(
+                &sub.task_id,
+                "w-audit-sub",
+                ResultSubmitInput {
+                    summary: "tested scope".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            !sub_res
+                .git_evidence
+                .out_of_scope_paths_touched
+                .iter()
+                .any(|p| p == "src/api/ok.rs"),
+            "valid file under projected scope must not false-positive"
+        );
+        assert!(
+            sub_res
+                .git_evidence
+                .out_of_scope_paths_touched
+                .iter()
+                .any(|p| p == "api/escape.rs"),
+            "repo-root api/escape.rs must be flagged out-of-scope"
+        );
+        assert!(
+            sub_res
+                .git_evidence
+                .out_of_scope_paths_touched
+                .iter()
+                .any(|p| p == "README.md"),
+            "repo-root README.md must be flagged out-of-scope"
+        );
+
+        // 2c. Moving child to another space is blocked while parent is in original space; deleting cancelled parent with active child is blocked.
+        let other_space = rt.create_space("OtherSpace", None).unwrap();
+        assert!(matches!(
+            rt.move_task_to_space(&sub.task_id, &other_space.space_id),
+            Err(TaskError::Conflict(_))
+        ));
+        rt.cancel_task(None, "desktop:local", &parent.task_id, None)
+            .unwrap();
+        assert!(matches!(
+            rt.delete_task_to_trash(&parent.task_id, false, true),
+            Err(TaskError::Conflict(_))
+        ));
+
+        // 2d. Terminal parent cannot accept new subtasks.
+        let mut dead_parent_child = sample_req("idem-audit-dead-parent", None);
+        dead_parent_child.parent_task_id = Some(parent.task_id.clone());
+        dead_parent_child.space = Some(parent.space_id.clone());
+        assert!(matches!(
+            rt.submit_task(&principal, dead_parent_child, "127.0.0.1"),
+            Err(TaskError::Invalid(_))
+        ));
+
+        // 3. Managed CLI ownership anti-hijack + >300-char abnormal exit truncation + Advise timeout preservation + Answer option+note.
+        let mut t3_req = sample_req("idem-audit-cli-own", Some(WorkspaceMode::Inplace));
+        t3_req.require_plan_review = false;
+        let (_, t3) = rt.submit_task(&principal, t3_req, "127.0.0.1").unwrap();
+
+        // Codex CLI starts launching (run_seq=50), but Cursor IDE beats it to claim!
+        rt.begin_managed_cli_launch(&t3.task_id, "codex", 50);
+        let mut cursor_w = worker();
+        cursor_w.worker_kind = "cursor".into();
+        cursor_w.worker_id = "w-cursor-1".into();
+        rt.claim_task(&t3.task_id, cursor_w, None).unwrap();
+        // Codex's stale abnormal exit (run_seq=50) MUST NOT evict Cursor!
+        assert!(
+            rt.release_on_cli_abnormal_exit(&t3.task_id, "Codex crashed", Some(50))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            rt.get_task_detail(&t3.task_id).unwrap().status,
+            AgentTaskStatus::Running
+        );
+
+        // Advise on Running must NOT reset updated_at (timeout protection).
+        let updated_before_advise = rt.get_task_detail(&t3.task_id).unwrap().updated_at;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        rt.reply_task(
+            Some(&principal.token_id),
+            "muse:test",
+            &t3.task_id,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::Advise,
+                message: Some("Watch edge cases".into()),
+                stance: Some(AdviceStance::Caution),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rt.get_task_detail(&t3.task_id).unwrap().updated_at,
+            updated_before_advise
+        );
+
+        // Answer with BOTH selected_option_index and custom message preserves both.
+        rt.ask_clarification(
+            &t3.task_id,
+            "w-cursor-1",
+            "Format?",
+            vec!["JSON".into(), "TOML".into()],
+            None,
+        )
+        .unwrap();
+        rt.reply_task(
+            None,
+            "desktop:local",
+            &t3.task_id,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::Answer,
+                selected_option_index: Some(1),
+                message: Some("preserve comments".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rt.get_task_detail(&t3.task_id).unwrap().clarifications[0]
+                .answer
+                .as_deref(),
+            Some("TOML — preserve comments")
+        );
+
+        // Abnormal exit with >300-char diagnostic message truncates safely instead of returning Invalid.
+        let mut t4_req = sample_req("idem-audit-long-err", Some(WorkspaceMode::Inplace));
+        t4_req.require_plan_review = false;
+        let (_, t4) = rt.submit_task(&principal, t4_req, "127.0.0.1").unwrap();
+        rt.begin_managed_cli_launch(&t4.task_id, "codex", 60);
+        let mut codex_w = worker();
+        codex_w.worker_kind = "codex".into();
+        codex_w.worker_id = "w-codex-60".into();
+        rt.claim_task(&t4.task_id, codex_w, None).unwrap();
+        let long_err = format!("Codex exited abnormally (code 1): {}", "E".repeat(360));
+        let rel_t4 = rt
+            .release_on_cli_abnormal_exit(&t4.task_id, &long_err, Some(60))
+            .unwrap();
+        assert!(rel_t4.is_some());
+        assert_eq!(
+            rt.get_task_detail(&t4.task_id).unwrap().status,
+            AgentTaskStatus::Queued
+        );
+
+        // Archived task rejects Advise & Comment.
+        rt.set_task_archived(&t4.task_id, true).unwrap();
+        assert!(matches!(
+            rt.reply_task(
+                Some(&principal.token_id),
+                "muse:test",
+                &t4.task_id,
+                AgentTaskReplyRequest {
+                    action: AgentTaskReplyAction::Advise,
+                    message: Some("Archived advice".into()),
+                    ..Default::default()
+                },
+            ),
+            Err(TaskError::Conflict(_))
+        ));
 
         let _ = std::fs::remove_dir_all(base);
     }

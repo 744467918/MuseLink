@@ -321,7 +321,13 @@ impl AgentTaskRuntime {
                 }
                 // A truncated snapshot still reports the global cursor. Resume at the last delivered item first.
                 if matches.len() > limit {
-                    response["next_since_seq"] = json!(seq_of(matches[limit - 1]));
+                    let last = matches[limit - 1];
+                    let next_seq = seq_of(last);
+                    response["next_since_seq"] = json!(if next_seq > 0 {
+                        next_seq
+                    } else {
+                        last.last_change_seq.max(1)
+                    });
                 }
                 return Ok(response);
             }

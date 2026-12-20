@@ -257,12 +257,32 @@ pub fn create_managed_worktree_from_ref(
 }
 
 /// 独立采集任务执行后的 Git 证据、基线差集、敏感路径与越界漂移警告。
+#[cfg(test)]
 pub fn collect_git_evidence(
     effective_cwd: &Path,
     workspace_mode: WorkspaceMode,
     baseline: &GitBaseline,
     scope_paths: &[String],
     out_of_scope: &[String],
+) -> GitEvidence {
+    collect_git_evidence_with_boundary(
+        effective_cwd,
+        workspace_mode,
+        baseline,
+        scope_paths,
+        out_of_scope,
+        false,
+    )
+}
+
+/// 同 `collect_git_evidence`，并支持对子任务强制执行 `effective_cwd` 子目录边界校验。
+pub fn collect_git_evidence_with_boundary(
+    effective_cwd: &Path,
+    workspace_mode: WorkspaceMode,
+    baseline: &GitBaseline,
+    scope_paths: &[String],
+    out_of_scope: &[String],
+    enforce_cwd_boundary: bool,
 ) -> GitEvidence {
     if !baseline.git_available {
         return GitEvidence {
@@ -279,6 +299,8 @@ pub fn collect_git_evidence(
             ..Default::default()
         };
     };
+    let cwd_prefix =
+        git_stdout_trimmed(effective_cwd, &["rev-parse", "--show-prefix"]).unwrap_or_default();
 
     let branch = git_stdout_trimmed(effective_cwd, &["rev-parse", "--abbrev-ref", "HEAD"]);
     let head_commit = git_stdout_trimmed(effective_cwd, &["rev-parse", "--short=12", "HEAD"]);
@@ -374,7 +396,13 @@ pub fn collect_git_evidence(
         if is_sensitive_repo_path(path) {
             sensitive_paths_touched.push(path.clone());
         }
-        if is_out_of_scope_path(path, scope_paths, out_of_scope) {
+        if is_out_of_scope_path(
+            path,
+            &cwd_prefix,
+            enforce_cwd_boundary,
+            scope_paths,
+            out_of_scope,
+        ) {
             out_of_scope_paths_touched.push(path.clone());
         }
     }
@@ -817,13 +845,64 @@ pub(super) fn is_sensitive_repo_path(path: &str) -> bool {
     SENSITIVE_FILENAMES.contains(&file_name)
 }
 
-fn is_out_of_scope_path(path: &str, scope_paths: &[String], out_of_scope: &[String]) -> bool {
+fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    let p = prefix.trim_start_matches("./").trim_matches('/');
+    if p.is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let path_l = path.to_ascii_lowercase();
+        let p_l = p.to_ascii_lowercase();
+        path_l == p_l || path_l.starts_with(&format!("{p_l}/"))
+    }
+    #[cfg(not(windows))]
+    {
+        path == p || path.starts_with(&format!("{p}/"))
+    }
+}
+
+fn strip_cwd_prefix<'a>(path: &'a str, cwd_prefix: &str) -> Option<&'a str> {
+    let p = cwd_prefix.trim_matches('/');
+    if p.is_empty() {
+        return Some(path);
+    }
+    if !path_matches_prefix(path, p) {
+        return None;
+    }
+    if path.len() == p.len() {
+        return Some("");
+    }
+    Some(&path[p.len() + 1..])
+}
+
+fn is_out_of_scope_path(
+    path: &str,
+    cwd_prefix: &str,
+    enforce_cwd_boundary: bool,
+    scope_paths: &[String],
+    out_of_scope: &[String],
+) -> bool {
     let norm = path.trim_start_matches("./").replace('\\', "/");
+    let cwd_trimmed = cwd_prefix.trim_matches('/');
+    let rel_to_cwd = strip_cwd_prefix(&norm, cwd_trimmed);
+
+    if enforce_cwd_boundary && !cwd_trimmed.is_empty() && rel_to_cwd.is_none() {
+        return true;
+    }
+
     if !scope_paths.is_empty() {
-        let inside_scope = scope_paths.iter().any(|allowed| {
-            let a = allowed.trim_matches('/');
-            norm == a || norm.starts_with(&format!("{a}/"))
-        });
+        let inside_scope = if enforce_cwd_boundary && !cwd_trimmed.is_empty() {
+            let rel = rel_to_cwd.unwrap_or_default();
+            scope_paths
+                .iter()
+                .any(|allowed| path_matches_prefix(rel, allowed))
+        } else {
+            scope_paths.iter().any(|allowed| {
+                path_matches_prefix(&norm, allowed)
+                    || rel_to_cwd.is_some_and(|rel| path_matches_prefix(rel, allowed))
+            })
+        };
         if !inside_scope {
             return true;
         }
@@ -832,8 +911,11 @@ fn is_out_of_scope_path(path: &str, scope_paths: &[String], out_of_scope: &[Stri
     for item in out_of_scope {
         let trimmed = item.trim().replace('\\', "/");
         if trimmed.contains('/') && !trimmed.contains(' ') {
-            let prefix = trimmed.trim_matches('/');
-            if !prefix.is_empty() && (norm == prefix || norm.starts_with(&format!("{prefix}/"))) {
+            let prefix = trimmed.trim_start_matches("./").trim_matches('/');
+            if !prefix.is_empty()
+                && (path_matches_prefix(&norm, prefix)
+                    || rel_to_cwd.is_some_and(|rel| path_matches_prefix(rel, prefix)))
+            {
                 return true;
             }
         }

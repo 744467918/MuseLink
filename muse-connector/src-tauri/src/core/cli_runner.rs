@@ -55,6 +55,21 @@ impl LocalCliTool {
         }
     }
 
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            _ => None,
+        }
+    }
+
     fn candidate_names(self) -> &'static [&'static str] {
         #[cfg(windows)]
         {
@@ -936,8 +951,8 @@ pub(crate) enum AutoStartError {
 }
 
 type PostExitCheckFn =
-    Arc<dyn Fn(&str, LocalCliTool, Option<&str>) -> Option<String> + Send + Sync>;
-type AbnormalExitFn = Arc<dyn Fn(&str, LocalCliTool, Option<i32>, Option<&str>) + Send + Sync>;
+    Arc<dyn Fn(&str, LocalCliTool, u64, Option<&str>) -> Option<String> + Send + Sync>;
+type AbnormalExitFn = Arc<dyn Fn(&str, LocalCliTool, u64, Option<i32>, Option<&str>) + Send + Sync>;
 
 struct ActiveRun {
     cancel_tx: Option<oneshot::Sender<()>>,
@@ -951,6 +966,7 @@ struct RunnerInner {
     active: HashMap<String, ActiveRun>,
     auto_dispatched: HashSet<(String, u64)>,
     auto_preflight_failures: HashMap<(String, u64), u32>,
+    next_run_seq: u64,
 }
 
 pub(crate) struct CliRunner {
@@ -974,6 +990,7 @@ impl CliRunner {
                 active: HashMap::new(),
                 auto_dispatched: HashSet::new(),
                 auto_preflight_failures: HashMap::new(),
+                next_run_seq: 1,
             })),
             on_change,
             on_finished: Arc::new(Mutex::new(None)),
@@ -998,8 +1015,31 @@ impl CliRunner {
         self.inner.lock().unwrap().active.len()
     }
 
+    pub(crate) fn alloc_run_seq(&self) -> u64 {
+        let mut guard = self.inner.lock().unwrap();
+        let seq = guard.next_run_seq;
+        guard.next_run_seq = guard.next_run_seq.saturating_add(1).max(1);
+        seq
+    }
+
     pub(crate) fn active_task_ids(&self) -> Vec<String> {
         self.inner.lock().unwrap().active.keys().cloned().collect()
+    }
+
+    /// 检查给定任务是否可由托管 CLI 有界自动续跑：
+    /// - `None`：仍有活动进程，或最近一次运行为失败/手动停止（禁止续跑）；
+    /// - `Some(Some(tool))`：内存中记录上次干净退出（`exited` 且 `exit_code == 0`），返回对应工具；
+    /// - `Some(None)`：内存中无记录（重启或超过 32 条运行缓存淘汰），交由调用方回退持久化 `managed_cli_tool`。
+    pub(crate) fn can_auto_continue(&self, task_id: &str) -> Option<Option<LocalCliTool>> {
+        let guard = self.inner.lock().unwrap();
+        if guard.active.contains_key(task_id) {
+            return None;
+        }
+        match guard.runs.get(task_id) {
+            Some(run) if run.state == "exited" && run.exit_code == Some(0) => Some(Some(run.tool)),
+            Some(_) => None,
+            None => Some(None),
+        }
     }
 
     pub(crate) fn clean_exited_tool(&self, task_id: &str) -> Option<LocalCliTool> {
@@ -1120,7 +1160,8 @@ impl CliRunner {
     }
 
     fn insert_run_view(guard: &mut RunnerInner, task_id: &str, view: CliRunView) {
-        if guard.runs.len() >= MAX_RETAINED_RUNS
+        if !guard.runs.contains_key(task_id)
+            && guard.runs.len() >= MAX_RETAINED_RUNS
             && let Some(oldest_key) = guard
                 .runs
                 .iter()
@@ -1133,9 +1174,11 @@ impl CliRunner {
         guard.runs.insert(task_id.to_owned(), view);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_run_inner(
         &self,
         task_id: String,
+        run_seq: u64,
         tool: LocalCliTool,
         cwd: PathBuf,
         prompt: String,
@@ -1283,6 +1326,7 @@ impl CliRunner {
                 post_exit_check,
                 on_abnormal_exit,
                 task_id,
+                run_seq,
                 tool,
                 invocation,
                 cwd,
@@ -1295,15 +1339,16 @@ impl CliRunner {
         Ok(view)
     }
 
-    pub(crate) fn start_run(
+    pub(crate) fn start_run_with_seq(
         &self,
         task_id: String,
+        run_seq: u64,
         tool: LocalCliTool,
         cwd: PathBuf,
         prompt: String,
         permission_mode: CliPermissionMode,
     ) -> Result<CliRunView, String> {
-        self.start_run_inner(task_id, tool, cwd, prompt, permission_mode, None)
+        self.start_run_inner(task_id, run_seq, tool, cwd, prompt, permission_mode, None)
             .map_err(|err| match err {
                 AutoStartError::AlreadyActive => {
                     "a local CLI run is already active for this task".to_owned()
@@ -1315,6 +1360,44 @@ impl CliRunner {
             })
     }
 
+    #[cfg(test)]
+    pub(crate) fn start_run(
+        &self,
+        task_id: String,
+        tool: LocalCliTool,
+        cwd: PathBuf,
+        prompt: String,
+        permission_mode: CliPermissionMode,
+    ) -> Result<CliRunView, String> {
+        let run_seq = self.alloc_run_seq();
+        self.start_run_with_seq(task_id, run_seq, tool, cwd, prompt, permission_mode)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_auto_run_with_seq(
+        &self,
+        task_id: String,
+        run_seq: u64,
+        change_seq: u64,
+        max_concurrent: usize,
+        tool: LocalCliTool,
+        cwd: PathBuf,
+        prompt: String,
+        permission_mode: CliPermissionMode,
+    ) -> Result<CliRunView, AutoStartError> {
+        self.start_run_inner(
+            task_id,
+            run_seq,
+            tool,
+            cwd,
+            prompt,
+            permission_mode,
+            Some((change_seq, max_concurrent)),
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_auto_run(
         &self,
         task_id: String,
@@ -1325,13 +1408,16 @@ impl CliRunner {
         prompt: String,
         permission_mode: CliPermissionMode,
     ) -> Result<CliRunView, AutoStartError> {
-        self.start_run_inner(
+        let run_seq = self.alloc_run_seq();
+        self.start_auto_run_with_seq(
             task_id,
+            run_seq,
+            change_seq,
+            max_concurrent,
             tool,
             cwd,
             prompt,
             permission_mode,
-            Some((change_seq, max_concurrent)),
         )
     }
 
@@ -1377,6 +1463,7 @@ async fn run_managed_cli(
     post_exit_check: Arc<Mutex<Option<PostExitCheckFn>>>,
     on_abnormal_exit: Arc<Mutex<Option<AbnormalExitFn>>>,
     task_id: String,
+    run_seq: u64,
     tool: LocalCliTool,
     invocation: CliInvocation,
     cwd: PathBuf,
@@ -1537,7 +1624,13 @@ async fn run_managed_cli(
     }
     let output_tail = tail_string(&combined);
 
-    if stopped_by_user {
+    let stopped_during_drain = inner
+        .lock()
+        .unwrap()
+        .active
+        .get(&task_id)
+        .is_some_and(|run| run.cancelled_before_spawn);
+    if stopped_by_user || stopped_during_drain {
         finish_run(
             &inner,
             &on_change,
@@ -1555,7 +1648,7 @@ async fn run_managed_cli(
         Some(status) if status.success() => {
             let verifier = post_exit_check.lock().unwrap().clone();
             let unclaimed_error =
-                verifier.and_then(|cb| cb(&task_id, tool, output_tail.as_deref()));
+                verifier.and_then(|cb| cb(&task_id, tool, run_seq, output_tail.as_deref()));
             if let Some(err_msg) = unclaimed_error {
                 finish_run(
                     &inner,
@@ -1588,55 +1681,55 @@ async fn run_managed_cli(
                 started_instant.elapsed(),
                 output_tail.as_deref(),
             );
-            let abnormal_cb = on_abnormal_exit.lock().unwrap().clone();
-            if let Some(cb) = abnormal_cb {
-                let tid = task_id.clone();
-                let err_copy = err_msg.clone();
-                let _ = tauri::async_runtime::spawn_blocking(move || {
-                    cb(&tid, tool, code, Some(&err_copy));
-                })
-                .await;
-            }
-            finish_run(
+            // 先标记 failed 并释放 active 槽位，避免在 Git 证据采集期间 UI 误显 running 且占用并发槽位。
+            complete_run_state(
                 &inner,
                 &on_change,
-                &on_finished,
                 &task_id,
                 "failed",
                 code,
                 output_tail,
-                Some(err_msg),
+                Some(err_msg.clone()),
             );
-        }
-        None => {
-            let err_msg = "failed to wait for CLI process".to_owned();
             let abnormal_cb = on_abnormal_exit.lock().unwrap().clone();
             if let Some(cb) = abnormal_cb {
                 let tid = task_id.clone();
                 let err_copy = err_msg.clone();
                 let _ = tauri::async_runtime::spawn_blocking(move || {
-                    cb(&tid, tool, None, Some(&err_copy));
+                    cb(&tid, tool, run_seq, code, Some(&err_copy));
                 })
                 .await;
             }
-            finish_run(
+            notify_run_finished(&on_finished);
+        }
+        None => {
+            let err_msg = "failed to wait for CLI process".to_owned();
+            complete_run_state(
                 &inner,
                 &on_change,
-                &on_finished,
                 &task_id,
                 "failed",
                 None,
                 output_tail,
-                Some(err_msg),
+                Some(err_msg.clone()),
             );
+            let abnormal_cb = on_abnormal_exit.lock().unwrap().clone();
+            if let Some(cb) = abnormal_cb {
+                let tid = task_id.clone();
+                let err_copy = err_msg.clone();
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    cb(&tid, tool, run_seq, None, Some(&err_copy));
+                })
+                .await;
+            }
+            notify_run_finished(&on_finished);
         }
     }
 }
 
-fn finish_run(
+fn complete_run_state(
     inner: &Arc<Mutex<RunnerInner>>,
     on_change: &Arc<dyn Fn() + Send + Sync>,
-    on_finished: &Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     task_id: &str,
     state: &'static str,
     exit_code: Option<i32>,
@@ -1655,10 +1748,36 @@ fn finish_run(
         }
     }
     (on_change)();
+}
+
+fn notify_run_finished(on_finished: &Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>) {
     let cb = on_finished.lock().unwrap().clone();
     if let Some(cb) = cb {
         cb();
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_run(
+    inner: &Arc<Mutex<RunnerInner>>,
+    on_change: &Arc<dyn Fn() + Send + Sync>,
+    on_finished: &Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    task_id: &str,
+    state: &'static str,
+    exit_code: Option<i32>,
+    output_tail: Option<String>,
+    error: Option<String>,
+) {
+    complete_run_state(
+        inner,
+        on_change,
+        task_id,
+        state,
+        exit_code,
+        output_tail,
+        error,
+    );
+    notify_run_finished(on_finished);
 }
 
 #[cfg(test)]
@@ -1897,7 +2016,7 @@ mod tests {
         let mut custom = BTreeMap::new();
         custom.insert(LocalCliTool::Codex, script.to_string_lossy().into_owned());
         let runner = CliRunner::new(custom, Arc::new(|| {}));
-        runner.set_post_exit_check(Arc::new(|_task_id, tool, tail| {
+        runner.set_post_exit_check(Arc::new(|_task_id, tool, _run_seq, tail| {
             Some(diagnose_unclaimed_zero_exit(tool, tail))
         }));
 

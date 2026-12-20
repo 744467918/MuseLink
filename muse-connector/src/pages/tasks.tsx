@@ -152,6 +152,7 @@ export default function TasksPage({
     defaultMaxHandoffs: string;
     defaultMaxRevisions: string;
     defaultTimeoutSec: string;
+    governanceOpen: boolean;
   } | null>(null);
 
   const [replyText, setReplyText] = useState("");
@@ -417,10 +418,18 @@ export default function TasksPage({
       defaultMaxHandoffs: "",
       defaultMaxRevisions: "",
       defaultTimeoutSec: "",
+      governanceOpen: false,
     });
   };
 
   const openEditSpaceContext = (space: TaskSpaceSummary) => {
+    const hasGovernance = Boolean(
+      (space.guardrails && space.guardrails.length > 0) ||
+        (space.default_out_of_scope && space.default_out_of_scope.length > 0) ||
+        space.default_max_handoffs != null ||
+        space.default_max_revisions != null ||
+        space.default_timeout_sec != null,
+    );
     setSpaceDialog({
       mode: "edit",
       spaceId: space.space_id,
@@ -435,6 +444,7 @@ export default function TasksPage({
         space.default_max_revisions != null ? String(space.default_max_revisions) : "",
       defaultTimeoutSec:
         space.default_timeout_sec != null ? String(space.default_timeout_sec) : "",
+      governanceOpen: hasGovernance,
     });
   };
 
@@ -1002,16 +1012,22 @@ export default function TasksPage({
     />
   );
 
+  const selectedTaskSpace = selectedTask
+    ? spaces.find((s) => s.space_id === selectedTask.space_id)
+    : currentSpace;
+  const archivedSpaceIds = useMemo(
+    () => new Set(spaces.filter((s) => s.archived).map((s) => s.space_id)),
+    [spaces],
+  );
+
   const canvasInspectorNode = (
     <TaskDetail
       task={selectedTask}
       allTasks={allTasks}
+      archivedSpaceIds={archivedSpaceIds}
       mode="canvas"
       spaceLabel={currentSpaceLabel}
-      spaceGuardrails={
-        spaces.find((s) => s.space_id === selectedTask?.space_id)?.guardrails ??
-        currentSpace?.guardrails
-      }
+      spaceGuardrails={selectedTaskSpace?.guardrails ?? []}
       platform={snap.platform}
       busy={busy}
       replyText={replyText}
@@ -1219,14 +1235,12 @@ export default function TasksPage({
           <TaskDetail
             task={selectedTask}
             allTasks={allTasks}
+            archivedSpaceIds={archivedSpaceIds}
             mode="list"
             topBar={topToolbarNode}
             spaceLabel={currentSpaceLabel}
             spaceDescription={currentSpace?.description}
-            spaceGuardrails={
-              spaces.find((s) => s.space_id === selectedTask?.space_id)?.guardrails ??
-              currentSpace?.guardrails
-            }
+            spaceGuardrails={selectedTaskSpace?.guardrails ?? []}
             platform={snap.platform}
             busy={busy}
             refreshing={loading}
@@ -1325,15 +1339,15 @@ export default function TasksPage({
               </Field>
 
               <details
-                open={
-                  Boolean(
-                    spaceDialog.guardrailsText.trim() ||
-                      spaceDialog.defaultOutOfScopeText.trim() ||
-                      spaceDialog.defaultMaxHandoffs.trim() ||
-                      spaceDialog.defaultMaxRevisions.trim() ||
-                      spaceDialog.defaultTimeoutSec.trim(),
-                  ) || undefined
-                }
+                open={spaceDialog.governanceOpen}
+                onToggle={(e) => {
+                  const isOpen = e.currentTarget.open;
+                  setSpaceDialog((prev) =>
+                    prev && prev.governanceOpen !== isOpen
+                      ? { ...prev, governanceOpen: isOpen }
+                      : prev,
+                  );
+                }}
                 className="group rounded-lg border border-border/80 bg-muted/20 px-3 py-2.5"
               >
                 <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-foreground select-none">

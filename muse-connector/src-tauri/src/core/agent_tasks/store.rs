@@ -341,9 +341,20 @@ impl TaskStore {
             }
         }
 
+        for record in tasks.values_mut() {
+            if record.last_decision_seq == 0 && record.needs_attention() {
+                record.last_decision_seq = record.last_change_seq.max(1);
+            }
+        }
+
         let mut idempotency = self.load_idempotency();
         let mut repaired = false;
-        for record in tasks.values() {
+        let mut ordered_records: Vec<&TaskRecord> = tasks.values().collect();
+        ordered_records.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        for record in ordered_records {
+            if idempotency.len() >= MAX_IDEMPOTENCY_ENTRIES {
+                break;
+            }
             let raw_key = record.spec.idempotency_key.trim();
             if raw_key.is_empty() {
                 continue;

@@ -358,10 +358,22 @@ impl AgentTaskSubmitRequest {
             let clean = sanitize_single_line(&s, 64);
             (!clean.is_empty()).then_some(clean)
         });
-        let parent_task_id = self.parent_task_id.and_then(|s| {
-            let clean = s.trim().to_owned();
-            (!clean.is_empty() && clean.len() <= 64).then_some(clean)
-        });
+        let parent_task_id = match self.parent_task_id {
+            Some(raw) => {
+                if raw.chars().any(char::is_control) {
+                    return Err("parent_task_id contains invalid control characters".to_owned());
+                }
+                let clean = raw.trim().to_owned();
+                if clean.is_empty() {
+                    None
+                } else if clean.len() > 64 {
+                    return Err("parent_task_id exceeds maximum length (64)".to_owned());
+                } else {
+                    Some(clean)
+                }
+            }
+            None => None,
+        };
         let depends_on = clean_dependencies(self.depends_on)?;
         let timeout_sec = self
             .timeout_sec
@@ -1028,6 +1040,8 @@ pub(crate) fn is_decision_event(kind: &str) -> bool {
             | "muse_result_submitted"
             | "claim_interrupted"
             | "space_restored"
+            | "restored"
+            | "moved"
             | "message_posted"
             | "assistant_advised"
     )
@@ -1121,10 +1135,18 @@ pub struct TaskRecord {
     pub clarifications: Vec<ClarificationQuestion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assistant_advices: Vec<AssistantAdvice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inherited_out_of_scope: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub auto_continue_count: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub managed_cli_session: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_cli_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub managed_cli_run_seq: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed_cli_awaiting_claim: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_continue_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1344,6 +1366,8 @@ pub struct TaskDetailView {
     pub latest_result: Option<TaskResult>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub auto_continue_count: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_continue_pending: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub last_claim_drift_notices: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1564,16 +1588,24 @@ pub(super) fn clean_relative_paths(
     }
     let mut out = Vec::new();
     for raw in items {
-        let normalized = raw.trim().replace('\\', "/");
-        let trimmed = normalized.trim_matches('/');
-        if trimmed.is_empty() {
+        if raw.chars().any(char::is_control) {
+            return Err(format!("{field} contains invalid relative path"));
+        }
+        let raw_trimmed = raw.trim();
+        if raw_trimmed.is_empty() {
             continue;
         }
-        if trimmed.len() > MAX_PATH_ITEM_CHARS
-            || trimmed.contains('\0')
-            || trimmed.starts_with('/')
+        let normalized = raw_trimmed.replace('\\', "/");
+        if normalized.starts_with('/') {
+            return Err(format!("{field} contains invalid relative path"));
+        }
+        let trimmed = normalized.trim_end_matches('/');
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_PATH_ITEM_CHARS
             || trimmed.contains(':')
-            || trimmed.split('/').any(|seg| seg == ".." || seg == ".")
+            || trimmed
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == ".." || seg == ".")
         {
             return Err(format!("{field} contains invalid relative path"));
         }
