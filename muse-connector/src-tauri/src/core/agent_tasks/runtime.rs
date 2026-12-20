@@ -33,13 +33,16 @@ use super::super::token;
 use super::git_ops;
 use super::model::{
     AgentTaskReplyAction, AgentTaskReplyRequest, AgentTaskStatus, AgentTaskStatusView,
-    AgentTaskSubmitRequest, AgentTasksSnapshot, ChecklistItem, ClarificationQuestion,
+    AgentTaskSubmitRequest, AgentTasksSnapshot, CLAIM_ANSWERED_CLARIFICATIONS_CAP,
+    CLAIM_MESSAGES_CAP, CLAIM_PREVIOUS_RESULT_SUMMARY_MAX_BYTES, CLAIM_UPSTREAM_SUMMARY_MAX_BYTES,
+    CLAIM_UPSTREAM_TOTAL_SUMMARY_MAX_BYTES, ChecklistItem, ClarificationQuestion,
     ConnectedMcpClient, DEFAULT_APPROVAL_TTL_SECS, DEFAULT_MAX_ACTIVE_TASKS, DEFAULT_SPACE_ID,
     GitBaseline, HandoffFilePreview, MAX_CONTEXT_REF_HASH_BYTES, MAX_PLAN_FILES,
-    MAX_QUESTION_OPTIONS, MAX_SUMMARY_BYTES, PurgeArchivedOutcome, RevisionFeedback,
-    TaskApprovalHint, TaskApprovalView, TaskDeleteOutcome, TaskDetailView, TaskEvent, TaskFileDiff,
-    TaskPlan, TaskRecord, TaskResult, TaskSpace, TaskSpaceSummary, VerificationRun, WorkerIdentity,
-    WorkspaceMode, sanitize_multiline, sanitize_single_line, truncate_utf8_bytes,
+    MAX_QUESTION_OPTIONS, MAX_SUMMARY_BYTES, MCP_SECTION_EVENTS_CAP, PurgeArchivedOutcome,
+    RevisionFeedback, TaskApprovalHint, TaskApprovalView, TaskDeleteOutcome, TaskDetailView,
+    TaskEvent, TaskFileDiff, TaskPlan, TaskRecord, TaskResult, TaskSpace, TaskSpaceSummary,
+    VerificationRun, WorkerIdentity, WorkspaceMode, is_decision_event, sanitize_multiline,
+    sanitize_single_line, truncate_utf8_bytes,
 };
 use super::store::{EventsUndo, IdempotencyEntry, TaskStore};
 use super::trash;
@@ -164,10 +167,18 @@ pub struct McpClaimPayload {
     pub latest_revision_feedback: Option<RevisionFeedback>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub messages: Vec<super::model::TaskMessage>,
+    #[serde(default, skip_serializing_if = "super::model::is_zero_usize")]
+    pub messages_total: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub messages_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<super::model::TaskPlan>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clarifications: Vec<super::model::ClarificationQuestion>,
+    #[serde(default, skip_serializing_if = "super::model::is_zero_usize")]
+    pub clarifications_total: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clarifications_truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub existing_handoff_files: Vec<super::model::HandoffFileEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -176,6 +187,8 @@ pub struct McpClaimPayload {
     pub drift_notices: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_result_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub previous_result_summary_truncated: bool,
 }
 
 #[derive(Default)]
@@ -355,6 +368,14 @@ impl AgentTaskRuntime {
         change_seq = change_seq.max(legacy.len() as u64);
         for (i, task) in legacy.into_iter().enumerate() {
             task.last_change_seq = i as u64 + 1;
+        }
+        for task in tasks.values_mut() {
+            if task.last_decision_seq == 0
+                && task.last_change_seq > 0
+                && (task.needs_attention() || task.status.is_terminal())
+            {
+                task.last_decision_seq = task.last_change_seq;
+            }
         }
         let committed_spaces = spaces.clone();
         let committed_tasks = tasks.clone();
@@ -1258,6 +1279,7 @@ impl AgentTaskRuntime {
             to: Some(TaskEndpoint::agent(None)),
             messages: Vec::new(),
             last_change_seq: 0,
+            last_decision_seq: 0,
             muse_ack_note: None,
             muse_acked_at: None,
             muse_result: None,
@@ -1990,15 +2012,27 @@ impl AgentTaskRuntime {
             .store
             .ensure_handoff_dir(task_id)
             .unwrap_or_else(|_| self.store.handoff_dir(task_id));
+        let mut upstream_summary_budget = CLAIM_UPSTREAM_TOTAL_SUMMARY_MAX_BYTES;
         let upstream_contexts: Vec<_> = upstreams
             .iter()
             .map(|t| {
                 let result = t.latest_result.as_ref();
+                let (summary, summary_truncated) = match result {
+                    Some(r) => {
+                        let cap = CLAIM_UPSTREAM_SUMMARY_MAX_BYTES.min(upstream_summary_budget);
+                        let (clipped, cut) = truncate_utf8_bytes(&r.summary, cap);
+                        upstream_summary_budget =
+                            upstream_summary_budget.saturating_sub(clipped.len());
+                        (Some(clipped), cut || r.summary_truncated)
+                    }
+                    None => (None, false),
+                };
                 UpstreamTaskContext {
                     task_id: t.task_id.clone(),
                     title: t.spec.title.clone(),
                     status: t.status,
-                    summary: result.map(|r| r.summary.clone()),
+                    summary,
+                    summary_truncated,
                     handoff_dir: self
                         .store
                         .handoff_dir(&t.task_id)
@@ -2264,14 +2298,27 @@ impl AgentTaskRuntime {
         let record_wt_branch = record.managed_worktree.as_ref().map(|w| w.branch.clone());
         let record_spec = record.spec.clone();
         let record_latest_feedback = record.revisions.last().cloned();
-        let record_messages = record.messages.clone();
+        let messages_total = record.messages.len();
+        let messages_truncated = messages_total > CLAIM_MESSAGES_CAP;
+        let record_messages = if messages_truncated {
+            record.messages[messages_total - CLAIM_MESSAGES_CAP..].to_vec()
+        } else {
+            record.messages.clone()
+        };
         let record_plan = record.plan.clone();
-        let record_clarifications = record.clarifications.clone();
-        let record_prev_result_summary = record
-            .latest_result
-            .as_ref()
-            .map(|r| r.summary.clone())
-            .filter(|s| !s.trim().is_empty());
+        let clarifications_total = record.clarifications.len();
+        let record_clarifications =
+            cap_claim_clarifications(&record.clarifications, CLAIM_ANSWERED_CLARIFICATIONS_CAP);
+        let clarifications_truncated = record_clarifications.len() < clarifications_total;
+        let (record_prev_result_summary, previous_result_summary_truncated) =
+            match record.latest_result.as_ref() {
+                Some(r) if !r.summary.trim().is_empty() => {
+                    let (clipped, cut) =
+                        truncate_utf8_bytes(&r.summary, CLAIM_PREVIOUS_RESULT_SUMMARY_MAX_BYTES);
+                    (Some(clipped), cut || r.summary_truncated)
+                }
+                _ => (None, false),
+            };
         let existing_handoff_files = self.store.scan_handoff_files(&record_task_id);
 
         let space_context = st
@@ -2304,11 +2351,16 @@ impl AgentTaskRuntime {
                     "\nAUTO-DRAFTED HANDOFF: This progress summary was auto-drafted by MuseLink from Git and recent logs, NOT confirmed by the previous agent. Verify workspace state before editing.",
                 );
             }
-            notice.push_str(&format!(
-                "\nPrevious attempt: {}. {}",
-                prev.reason,
-                prev.progress_summary.as_deref().unwrap_or_default()
-            ));
+            let prev_excerpt = prev
+                .progress_summary
+                .as_deref()
+                .map(|s| sanitize_single_line(s, 400))
+                .filter(|s| !s.is_empty());
+            if let Some(excerpt) = prev_excerpt {
+                notice.push_str(&format!("\nPrevious attempt: {}. {excerpt}", prev.reason));
+            } else {
+                notice.push_str(&format!("\nPrevious attempt: {}.", prev.reason));
+            }
             if let Some(user_note) = &prev.user_note {
                 notice.push_str(&format!("\nUser handoff note: {user_note}"));
             }
@@ -2357,6 +2409,15 @@ impl AgentTaskRuntime {
                 stale_context_refs.join(", ")
             ));
         }
+        if messages_truncated
+            || clarifications_truncated
+            || previous_result_summary_truncated
+            || upstream_contexts.iter().any(|u| u.summary_truncated)
+        {
+            notice.push_str(
+                "\nTOKEN BUDGET: Some historical fields (messages, clarifications, previous_result_summary, or upstream summaries) were capped. Call muselink_get_task with sections=[\"messages\",\"clarifications\",\"result\",\"upstream_contexts\"] to fetch full text on demand.",
+            );
+        }
         if !record_messages.is_empty() || record_plan.is_some() || !record_clarifications.is_empty()
         {
             notice.push_str("\nReview bundled messages, prior plan, and answered clarifications in this claim payload before making changes.");
@@ -2386,12 +2447,17 @@ impl AgentTaskRuntime {
             boundary_notice: notice,
             latest_revision_feedback: record_latest_feedback,
             messages: record_messages,
+            messages_total,
+            messages_truncated,
             plan: record_plan,
             clarifications: record_clarifications,
+            clarifications_total,
+            clarifications_truncated,
             existing_handoff_files,
             stale_context_refs,
             drift_notices,
             previous_result_summary: record_prev_result_summary,
+            previous_result_summary_truncated,
         };
 
         st.baselines.insert(task_id.to_owned(), baseline);
@@ -3579,6 +3645,9 @@ impl AgentTaskRuntime {
             st.change_seq += 1;
             task.last_change_seq = st.change_seq;
             let events = std::mem::take(&mut task.pending_events);
+            if events.iter().any(|e| is_decision_event(&e.kind)) {
+                task.last_decision_seq = task.last_change_seq;
+            }
             let baseline = events
                 .iter()
                 .any(|e| matches!(e.kind.as_str(), "claimed" | "worktree_preserved"))
@@ -4144,6 +4213,29 @@ fn hash_file_via_handle(
         hasher.update(&buf[..n]);
     }
     Ok(Some(format!("sha256-{:x}", hasher.finalize())))
+}
+
+fn cap_claim_clarifications(
+    items: &[ClarificationQuestion],
+    answered_cap: usize,
+) -> Vec<ClarificationQuestion> {
+    let answered_indices: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, q)| q.answer.is_some().then_some(idx))
+        .collect();
+    let keep_answered_from = answered_indices
+        .len()
+        .saturating_sub(answered_cap)
+        .checked_sub(0)
+        .map(|start| &answered_indices[start..])
+        .unwrap_or(&[]);
+    items
+        .iter()
+        .enumerate()
+        .filter(|(idx, q)| q.answer.is_none() || keep_answered_from.contains(idx))
+        .map(|(_, q)| q.clone())
+        .collect()
 }
 
 fn short_id() -> String {
@@ -8073,6 +8165,376 @@ mod tests {
         let dup_req = sample_req("m1-self-heal-key", Some(WorkspaceMode::Inplace));
         let (_, dup_view) = rt2.submit_task(&principal, dup_req, "127.0.0.1").unwrap();
         assert_eq!(dup_view.task_id, created.task_id);
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn stage2_m2_claim_token_budget_envelope_and_sections_fetch() {
+        let (base, _project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+
+        // Create 7 completed upstream tasks, each with a 4 KiB summary (28 KiB total > 8 KiB budget).
+        let mut upstream_ids = Vec::new();
+        for idx in 0..7 {
+            let mut req = sample_req(&format!("m2-up-{idx}"), Some(WorkspaceMode::Inplace));
+            req.require_plan_review = false;
+            let (_, up) = rt.submit_task(&principal, req, "127.0.0.1").unwrap();
+            let mut w = worker();
+            w.worker_id = format!("w-up-{idx}");
+            rt.claim_task(&up.task_id, w, None).unwrap();
+            let big_summary = format!("UPSTREAM-{idx}: {}", "A".repeat(4000));
+            rt.submit_result(
+                &up.task_id,
+                &format!("w-up-{idx}"),
+                ResultSubmitInput {
+                    summary: big_summary,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            rt.reply_task(
+                Some(&principal.token_id),
+                "muse:test",
+                &up.task_id,
+                AgentTaskReplyRequest {
+                    action: AgentTaskReplyAction::Accept,
+                    message: None,
+                    failed_criteria: vec![],
+                },
+            )
+            .unwrap();
+            upstream_ids.push(up.task_id);
+        }
+
+        // Create downstream task depending on all 7 upstreams.
+        let mut req = sample_req("m2-down", Some(WorkspaceMode::Inplace));
+        req.require_plan_review = false;
+        req.depends_on = upstream_ids.clone();
+        req.goal = "Exact hard contract goal that must never be truncated".into();
+        let (_, down) = rt.submit_task(&principal, req, "127.0.0.1").unwrap();
+
+        let mut w1 = worker();
+        w1.worker_id = "w-m2-1".into();
+        rt.claim_task(&down.task_id, w1, None).unwrap();
+
+        // Generate 20 messages, 5 answered clarifications, and a 5 KiB previous result summary.
+        for i in 1..=20 {
+            rt.post_worker_update(
+                &down.task_id,
+                "w-m2-1",
+                &format!("msg-{i:02}"),
+                TaskMessageKind::Progress,
+            )
+            .unwrap();
+        }
+        for q_idx in 1..=5 {
+            rt.ask_clarification(
+                &down.task_id,
+                "w-m2-1",
+                &format!("question-{q_idx}"),
+                vec![],
+                None,
+            )
+            .unwrap();
+            rt.reply_task(
+                Some(&principal.token_id),
+                "muse:test",
+                &down.task_id,
+                AgentTaskReplyRequest {
+                    action: AgentTaskReplyAction::Answer,
+                    message: Some(format!("answer-{q_idx}")),
+                    failed_criteria: vec![],
+                },
+            )
+            .unwrap();
+        }
+        let big_prev_result = format!("PREV-RESULT: {}", "R".repeat(5000));
+        rt.submit_result(
+            &down.task_id,
+            "w-m2-1",
+            ResultSubmitInput {
+                summary: big_prev_result.clone(),
+                failed_attempts: vec![FailedAttempt {
+                    approach: "ruled-out-approach-1".into(),
+                    outcome: "failed".into(),
+                    reason_ruled_out: "dead end".into(),
+                    recorded_by: None,
+                    recorded_at: None,
+                }],
+                side_effects: vec![SideEffectRecord {
+                    action: "db-migration".into(),
+                    target: "staging".into(),
+                    reversible: Some(false),
+                    recorded_by: None,
+                    recorded_at: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Release with rich handoff pointers/next_step/unverified.
+        rt.release_claim_with_details(
+            &down.task_id,
+            "w-m2-1",
+            "handoff to w2",
+            ReleaseDetails {
+                progress_summary: Some("done half".into()),
+                next_step: Some("finish remaining integration tests".into()),
+                unverified: vec!["windows symlink edge".into()],
+                pointers: vec![ContextPointer {
+                    path: "src/app.rs".into(),
+                    note: "entry point".into(),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Also test cap_claim_clarifications preserves ALL unanswered + latest 3 answered in order.
+        let mixed = vec![
+            ClarificationQuestion {
+                id: "q1".into(),
+                question: "a1".into(),
+                options: vec![],
+                recommended_index: None,
+                asked_at: "t1".into(),
+                answer: Some("ans1".into()),
+                answered_by: None,
+                answered_at: None,
+            },
+            ClarificationQuestion {
+                id: "q2".into(),
+                question: "u1".into(),
+                options: vec![],
+                recommended_index: None,
+                asked_at: "t2".into(),
+                answer: None,
+                answered_by: None,
+                answered_at: None,
+            },
+            ClarificationQuestion {
+                id: "q3".into(),
+                question: "a2".into(),
+                options: vec![],
+                recommended_index: None,
+                asked_at: "t3".into(),
+                answer: Some("ans2".into()),
+                answered_by: None,
+                answered_at: None,
+            },
+            ClarificationQuestion {
+                id: "q4".into(),
+                question: "a3".into(),
+                options: vec![],
+                recommended_index: None,
+                asked_at: "t4".into(),
+                answer: Some("ans3".into()),
+                answered_by: None,
+                answered_at: None,
+            },
+            ClarificationQuestion {
+                id: "q5".into(),
+                question: "a4".into(),
+                options: vec![],
+                recommended_index: None,
+                asked_at: "t5".into(),
+                answer: Some("ans4".into()),
+                answered_by: None,
+                answered_at: None,
+            },
+        ];
+        let kept_ids: Vec<String> = cap_claim_clarifications(&mixed, 3)
+            .into_iter()
+            .map(|q| q.id)
+            .collect();
+        assert_eq!(kept_ids, vec!["q2", "q3", "q4", "q5"]);
+
+        // Second worker claims -> deterministic token budget envelope enforced.
+        let mut w2 = worker();
+        w2.worker_id = "w-m2-2".into();
+        let claim = rt.claim_task(&down.task_id, w2, None).unwrap();
+
+        // Hard contracts & ledger & latest handoff essentials MUST NEVER be truncated.
+        assert_eq!(
+            claim.spec.goal,
+            "Exact hard contract goal that must never be truncated"
+        );
+        assert_eq!(claim.failed_attempts.len(), 1);
+        assert_eq!(claim.side_effects.len(), 1);
+        let prev = claim.previous_attempt.as_ref().unwrap();
+        assert_eq!(
+            prev.next_step.as_deref(),
+            Some("finish remaining integration tests")
+        );
+        assert_eq!(prev.unverified, vec!["windows symlink edge".to_owned()]);
+        assert_eq!(prev.pointers.len(), 1);
+
+        // Historical fields capped deterministically with truncation flags & totals.
+        assert_eq!(claim.messages.len(), CLAIM_MESSAGES_CAP);
+        assert_eq!(claim.messages_total, 20);
+        assert!(claim.messages_truncated);
+        assert_eq!(claim.messages.first().unwrap().body, "msg-13");
+        assert_eq!(claim.messages.last().unwrap().body, "msg-20");
+
+        assert_eq!(
+            claim.clarifications.len(),
+            CLAIM_ANSWERED_CLARIFICATIONS_CAP
+        );
+        assert_eq!(claim.clarifications_total, 5);
+        assert!(claim.clarifications_truncated);
+        assert_eq!(claim.clarifications.first().unwrap().question, "question-3");
+        assert_eq!(claim.clarifications.last().unwrap().question, "question-5");
+
+        let prev_res = claim.previous_result_summary.as_deref().unwrap();
+        assert!(prev_res.len() <= CLAIM_PREVIOUS_RESULT_SUMMARY_MAX_BYTES);
+        assert!(claim.previous_result_summary_truncated);
+
+        let total_up_bytes: usize = claim
+            .upstream_contexts
+            .iter()
+            .filter_map(|u| u.summary.as_ref())
+            .map(String::len)
+            .sum();
+        assert!(total_up_bytes <= CLAIM_UPSTREAM_TOTAL_SUMMARY_MAX_BYTES);
+        assert!(claim.upstream_contexts.iter().all(|u| {
+            u.summary.as_deref().map_or(0, str::len) <= CLAIM_UPSTREAM_SUMMARY_MAX_BYTES
+        }));
+        assert!(claim.upstream_contexts.iter().all(|u| u.summary_truncated));
+        assert!(claim.boundary_notice.contains("TOKEN BUDGET:"));
+
+        // On-demand section fetch returns full un-truncated history without unrelated sections.
+        let sec = rt
+            .get_task_sections_for_mcp(
+                &down.task_id,
+                Some(&[
+                    "messages".into(),
+                    "clarifications".into(),
+                    "result".into(),
+                    "upstream_contexts".into(),
+                    "events".into(),
+                ]),
+            )
+            .unwrap();
+        assert_eq!(sec["messages"].as_array().unwrap().len(), 20);
+        assert_eq!(sec["messages_total"].as_u64(), Some(20));
+        assert_eq!(sec["clarifications"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            sec["latest_result"]["summary"].as_str(),
+            Some(big_prev_result.as_str())
+        );
+        assert_eq!(
+            sec["upstream_contexts"][0]["summary"]
+                .as_str()
+                .unwrap()
+                .len(),
+            format!("UPSTREAM-0: {}", "A".repeat(4000)).len()
+        );
+        assert!(sec.get("plan").is_none());
+        assert!(sec["events_total"].as_u64().unwrap() >= 20);
+
+        // Unknown section name is rejected cleanly.
+        assert!(matches!(
+            rt.get_task_sections_for_mcp(&down.task_id, Some(&["nonexistent".into()])),
+            Err(TaskError::Invalid(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn stage2_m2_feed_decisions_only_filters_worker_progress() {
+        let (base, _project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+
+        let mut req = sample_req("m2-feed-filter", Some(WorkspaceMode::Inplace));
+        req.require_plan_review = false;
+        let (_, view) = rt.submit_task(&principal, req, "127.0.0.1").unwrap();
+
+        let mut w1 = worker();
+        w1.worker_id = "w-feed-1".into();
+        rt.claim_task(&view.task_id, w1, None).unwrap();
+
+        let baseline_feed = rt
+            .inspect_tasks(
+                &principal.token_id,
+                &TaskQuery {
+                    decisions_only: true,
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        let cursor_after_claim = baseline_feed["cursor"].as_u64().unwrap();
+
+        // Worker posts routine progress and note updates -> decisions_only=true must NOT return them.
+        rt.post_worker_update(
+            &view.task_id,
+            "w-feed-1",
+            "step 1",
+            TaskMessageKind::Progress,
+        )
+        .unwrap();
+        rt.post_worker_update(
+            &view.task_id,
+            "w-feed-1",
+            "internal note",
+            TaskMessageKind::Note,
+        )
+        .unwrap();
+
+        let filtered_feed = rt
+            .inspect_tasks(
+                &principal.token_id,
+                &TaskQuery {
+                    since_seq: cursor_after_claim,
+                    decisions_only: true,
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(filtered_feed["has_updates"], serde_json::json!(false));
+        assert!(filtered_feed["items"].as_array().unwrap().is_empty());
+
+        // Normal feed (decisions_only=false) still sees the progress update.
+        let full_feed = rt
+            .inspect_tasks(
+                &principal.token_id,
+                &TaskQuery {
+                    since_seq: cursor_after_claim,
+                    decisions_only: false,
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(full_feed["has_updates"], serde_json::json!(true));
+        assert_eq!(full_feed["items"].as_array().unwrap().len(), 1);
+        let cursor_after_progress = filtered_feed["cursor"].as_u64().unwrap();
+
+        // Worker asks clarification -> decision event MUST surface immediately on decisions_only=true.
+        rt.ask_clarification(
+            &view.task_id,
+            "w-feed-1",
+            "Use option A or B?",
+            vec![],
+            None,
+        )
+        .unwrap();
+        let decision_feed = rt
+            .inspect_tasks(
+                &principal.token_id,
+                &TaskQuery {
+                    since_seq: cursor_after_progress,
+                    decisions_only: true,
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(decision_feed["has_updates"], serde_json::json!(true));
+        assert_eq!(decision_feed["items"].as_array().unwrap().len(), 1);
+        assert_eq!(decision_feed["items"][0]["status"], "needs_input");
 
         let _ = std::fs::remove_dir_all(base);
     }

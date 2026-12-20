@@ -12,6 +12,7 @@ pub struct TaskQuery {
     pub status: Option<AgentTaskStatus>,
     pub direction: Option<TaskDirection>,
     pub needs_attention: bool,
+    pub decisions_only: bool,
     pub include_archived: bool,
     pub limit: Option<usize>,
     pub since_seq: u64,
@@ -245,8 +246,18 @@ impl AgentTaskRuntime {
                 if q.needs_attention && !needs_attention {
                     continue;
                 }
-                if feed && !reset && q.since_seq != 0 && t.last_change_seq <= q.since_seq {
-                    continue;
+                if feed {
+                    if q.decisions_only {
+                        if !reset && q.since_seq != 0 {
+                            if t.last_decision_seq <= q.since_seq {
+                                continue;
+                            }
+                        } else if t.last_decision_seq == 0 && !needs_attention {
+                            continue;
+                        }
+                    } else if !reset && q.since_seq != 0 && t.last_change_seq <= q.since_seq {
+                        continue;
+                    }
                 }
                 matches.push(t);
             }
@@ -265,7 +276,14 @@ impl AgentTaskRuntime {
                 );
             }
             if reset || !matches.is_empty() || Instant::now() >= deadline {
-                matches.sort_unstable_by_key(|t| t.last_change_seq);
+                let seq_of = |t: &TaskRecord| {
+                    if q.decisions_only {
+                        t.last_decision_seq
+                    } else {
+                        t.last_change_seq
+                    }
+                };
+                matches.sort_unstable_by_key(|t| seq_of(t));
                 let items: Vec<_> = matches
                     .iter()
                     .take(limit)
@@ -277,7 +295,7 @@ impl AgentTaskRuntime {
                 }
                 // A truncated snapshot still reports the global cursor. Resume at the last delivered item first.
                 if matches.len() > limit {
-                    response["next_since_seq"] = json!(matches[limit - 1].last_change_seq);
+                    response["next_since_seq"] = json!(seq_of(matches[limit - 1]));
                 }
                 return Ok(response);
             }

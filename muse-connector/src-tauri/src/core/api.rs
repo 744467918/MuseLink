@@ -2460,6 +2460,7 @@ fn parse_task_query(
             .transpose()
             .map_err(|_| "invalid direction")?,
         needs_attention: parse_bool_query_flag(q, "needs_attention")?,
+        decisions_only: parse_bool_query_flag(q, "decisions_only")?,
         include_archived: parse_bool_query_flag(q, "include_archived")?,
         limit: number("limit")?.map(|n| n.min(100) as usize),
         since_seq: number("since_seq")?.unwrap_or(0),

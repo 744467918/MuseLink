@@ -504,11 +504,18 @@ fn dispatch_tool(tasks: &AgentTaskRuntime, name: &str, args: Value) -> Result<Va
         return Err("MuseLink Agent Tasks are currently disabled.".to_owned());
     }
     match name {
-        "muselink_get_task" => Ok(json!(
+        "muselink_get_task" => {
+            let sections: Option<Vec<String>> = match args.get("sections") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    serde_json::from_value(v.clone())
+                        .map_err(|e| format!("invalid sections: {e}"))?,
+                ),
+            };
             tasks
-                .get_task_for_mcp(req_str(&args, "task_id")?)
-                .map_err(map_task_err)?
-        )),
+                .get_task_sections_for_mcp(req_str(&args, "task_id")?, sections.as_deref())
+                .map_err(map_task_err)
+        }
         "muselink_list_muses" => {
             let muses = tasks.list_muses();
             Ok(json!({"count":muses.len(),"muses":muses}))
@@ -865,8 +872,11 @@ fn tool_definitions() -> Value {
             }}
         },
         {
-            "name":"muselink_get_task","description":"Read an approved, unarchived task including messages and reviews.",
-            "inputSchema":{"type":"object","required":["task_id"],"properties":{"task_id":{"type":"string"}}}
+            "name":"muselink_get_task","description":"Read an approved, unarchived task; pass optional sections to fetch full history on demand without pulling unrelated fields.",
+            "inputSchema":{"type":"object","required":["task_id"],"properties":{
+                "task_id":{"type":"string"},
+                "sections":{"type":"array","maxItems":10,"items":{"type":"string","enum":["spec","plan","messages","clarifications","result","events","upstream_contexts","previous_attempt","handoff_files","ledger"]}}
+            }}
         },
         {
             "name":"muselink_post_update","description":"Send progress or a note without changing the task state.",

@@ -699,6 +699,218 @@ impl AgentTaskRuntime {
         Ok(view)
     }
 
+    /// 按需分节拉取任务全文（保持 `muselink_get_task` 向后兼容：省略 `sections` 时返回原详情视图）。
+    pub fn get_task_sections_for_mcp(
+        &self,
+        id: &str,
+        sections: Option<&[String]>,
+    ) -> Result<Value, TaskError> {
+        let Some(raw_sections) = sections.filter(|s| !s.is_empty()) else {
+            return Ok(serde_json::json!(self.get_task_for_mcp(id)?));
+        };
+        const ALLOWED: &[&str] = &[
+            "spec",
+            "plan",
+            "messages",
+            "clarifications",
+            "result",
+            "events",
+            "upstream_contexts",
+            "previous_attempt",
+            "handoff_files",
+            "ledger",
+        ];
+        let mut normalized: Vec<&str> = Vec::new();
+        for raw in raw_sections {
+            let name = raw.trim();
+            let Some(&matched) = ALLOWED.iter().find(|&&allowed| allowed == name) else {
+                return Err(TaskError::Invalid(format!(
+                    "unknown section `{name}`; allowed: {}",
+                    ALLOWED.join(", ")
+                )));
+            };
+            if !normalized.contains(&matched) {
+                normalized.push(matched);
+            }
+        }
+        let need_upstreams = normalized.contains(&"upstream_contexts");
+        let (task, upstreams) = {
+            let st = self.current_state();
+            let task = st
+                .tasks
+                .get(id)
+                .filter(|t| st.mcp_visible(t))
+                .ok_or(TaskError::NotFound)?
+                .clone();
+            let upstreams = if need_upstreams {
+                task.spec
+                    .depends_on
+                    .iter()
+                    .filter_map(|dep_id| st.tasks.get(dep_id))
+                    .filter(|t| {
+                        t.token_id == task.token_id
+                            && t.status.visible_to_mcp()
+                            && (t.status != AgentTaskStatus::Cancelled || t.approved_by.is_some())
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (task, upstreams)
+        };
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("task_id".into(), serde_json::json!(task.task_id));
+        if let Some(ref code) = task.short_code {
+            obj.insert("short_code".into(), serde_json::json!(code));
+        }
+        obj.insert("space_id".into(), serde_json::json!(task.space_id));
+        obj.insert("status".into(), serde_json::json!(task.status));
+        obj.insert("revision".into(), serde_json::json!(task.revision));
+        obj.insert("sections".into(), serde_json::json!(normalized));
+
+        for section in normalized {
+            match section {
+                "spec" => {
+                    obj.insert("spec".into(), serde_json::json!(task.spec));
+                    obj.insert("spec_hash".into(), serde_json::json!(task.spec_hash));
+                    obj.insert(
+                        "effective_cwd".into(),
+                        serde_json::json!(clean_display_path(&task.effective_cwd)),
+                    );
+                    obj.insert(
+                        "workspace_mode".into(),
+                        serde_json::json!(task.workspace_mode),
+                    );
+                }
+                "plan" => {
+                    obj.insert("plan".into(), serde_json::json!(task.plan));
+                }
+                "messages" => {
+                    obj.insert(
+                        "messages_total".into(),
+                        serde_json::json!(task.messages.len()),
+                    );
+                    obj.insert("messages".into(), serde_json::json!(task.messages));
+                }
+                "clarifications" => {
+                    obj.insert(
+                        "clarifications_total".into(),
+                        serde_json::json!(task.clarifications.len()),
+                    );
+                    obj.insert(
+                        "clarifications".into(),
+                        serde_json::json!(task.clarifications),
+                    );
+                }
+                "result" => {
+                    obj.insert(
+                        "latest_result".into(),
+                        serde_json::json!(task.latest_result),
+                    );
+                    obj.insert("revisions".into(), serde_json::json!(task.revisions));
+                }
+                "events" => {
+                    let mut events = self.store.read_events(&task.task_id);
+                    let total = events.len();
+                    let truncated = total > MCP_SECTION_EVENTS_CAP;
+                    if truncated {
+                        events.drain(..total - MCP_SECTION_EVENTS_CAP);
+                    }
+                    obj.insert("events_total".into(), serde_json::json!(total));
+                    if truncated {
+                        obj.insert("events_truncated".into(), serde_json::json!(true));
+                    }
+                    obj.insert("events".into(), serde_json::json!(events));
+                }
+                "upstream_contexts" => {
+                    let contexts: Vec<UpstreamTaskContext> = upstreams
+                        .iter()
+                        .map(|t| {
+                            let result = t.latest_result.as_ref();
+                            UpstreamTaskContext {
+                                task_id: t.task_id.clone(),
+                                title: t.spec.title.clone(),
+                                status: t.status,
+                                summary: result.map(|r| r.summary.clone()),
+                                summary_truncated: result.is_some_and(|r| r.summary_truncated),
+                                handoff_dir: self
+                                    .store
+                                    .handoff_dir(&t.task_id)
+                                    .to_string_lossy()
+                                    .into_owned(),
+                                handoff_files: result
+                                    .map(|r| r.handoff_files.clone())
+                                    .unwrap_or_default(),
+                                worktree_branch: t
+                                    .managed_worktree
+                                    .as_ref()
+                                    .map(|w| w.branch.clone()),
+                                head_commit: result
+                                    .and_then(|r| r.git_evidence.head_commit.clone()),
+                                diff_stat: result
+                                    .map(|r| r.git_evidence.diff_stat.clone())
+                                    .unwrap_or_default(),
+                            }
+                        })
+                        .collect();
+                    obj.insert("upstream_contexts".into(), serde_json::json!(contexts));
+                }
+                "previous_attempt" => {
+                    obj.insert(
+                        "previous_attempt".into(),
+                        serde_json::json!(task.previous_attempt),
+                    );
+                }
+                "handoff_files" => {
+                    obj.insert(
+                        "handoff_dir".into(),
+                        serde_json::json!(clean_display_path(
+                            &self.store.handoff_dir(&task.task_id)
+                        )),
+                    );
+                    obj.insert(
+                        "handoff_files".into(),
+                        serde_json::json!(self.store.scan_handoff_files(&task.task_id)),
+                    );
+                }
+                "ledger" => {
+                    obj.insert(
+                        "failed_attempts".into(),
+                        serde_json::json!(task.failed_attempts),
+                    );
+                    if task.failed_attempts_dropped > 0 {
+                        obj.insert(
+                            "failed_attempts_dropped".into(),
+                            serde_json::json!(task.failed_attempts_dropped),
+                        );
+                    }
+                    obj.insert("side_effects".into(), serde_json::json!(task.side_effects));
+                    if task.side_effects_dropped > 0 {
+                        obj.insert(
+                            "side_effects_dropped".into(),
+                            serde_json::json!(task.side_effects_dropped),
+                        );
+                    }
+                    if task.irreversible_side_effects_dropped > 0 {
+                        obj.insert(
+                            "irreversible_side_effects_dropped".into(),
+                            serde_json::json!(task.irreversible_side_effects_dropped),
+                        );
+                    }
+                    obj.insert(
+                        "handoff_count".into(),
+                        serde_json::json!(task.handoff_count),
+                    );
+                    obj.insert("max_handoffs".into(), serde_json::json!(task.max_handoffs));
+                }
+                _ => {}
+            }
+        }
+        Ok(Value::Object(obj))
+    }
+
     pub fn ack_task(
         &self,
         token: &str,

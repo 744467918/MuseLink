@@ -33,6 +33,12 @@ pub const MAX_FAILED_ATTEMPTS: usize = 10;
 pub const MAX_SIDE_EFFECTS: usize = 12;
 pub const MAX_UNVERIFIED_ITEMS: usize = 8;
 pub const MAX_CONTEXT_POINTERS: usize = 8;
+pub const CLAIM_UPSTREAM_SUMMARY_MAX_BYTES: usize = 1536;
+pub const CLAIM_UPSTREAM_TOTAL_SUMMARY_MAX_BYTES: usize = 8192;
+pub const CLAIM_MESSAGES_CAP: usize = 8;
+pub const CLAIM_ANSWERED_CLARIFICATIONS_CAP: usize = 3;
+pub const CLAIM_PREVIOUS_RESULT_SUMMARY_MAX_BYTES: usize = 2048;
+pub const MCP_SECTION_EVENTS_CAP: usize = 200;
 pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 600;
 pub const DEFAULT_MAX_ACTIVE_TASKS: usize = 8;
 pub const DEFAULT_MAX_INBOX_HANDOFFS: usize = 32;
@@ -737,6 +743,8 @@ pub struct UpstreamTaskContext {
     pub title: String,
     pub status: AgentTaskStatus,
     pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub summary_truncated: bool,
     pub handoff_dir: String,
     pub handoff_files: Vec<HandoffFileEntry>,
     pub worktree_branch: Option<String>,
@@ -847,6 +855,50 @@ pub(crate) fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
+pub(crate) fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+pub(crate) fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+pub(crate) fn is_decision_event(kind: &str) -> bool {
+    matches!(
+        kind,
+        "submitted"
+            | "approved"
+            | "denied"
+            | "expired"
+            | "plan_submitted"
+            | "plan_approved"
+            | "plan_rejected"
+            | "clarification_asked"
+            | "clarification_answered"
+            | "result_submitted"
+            | "accepted"
+            | "revision_requested"
+            | "escalated_to_user"
+            | "handoff_limit_reached"
+            | "claim_released"
+            | "claim_requeued"
+            | "blocked_by_dependency"
+            | "dependency_unblocked"
+            | "dependencies_satisfied"
+            | "host_restarted_while_active"
+            | "timed_out"
+            | "cancelled"
+            | "revoked_by_token"
+            | "revoked_all"
+            | "handoff_created"
+            | "muse_acked"
+            | "muse_result_submitted"
+            | "claim_interrupted"
+            | "space_restored"
+            | "message_posted"
+    )
+}
+
 pub(crate) fn deserialize_max_handoffs<'de, D>(deserializer: D) -> Result<u32, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -898,6 +950,8 @@ pub struct TaskRecord {
     pub messages: Vec<TaskMessage>,
     #[serde(default)]
     pub last_change_seq: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub last_decision_seq: u64,
     #[serde(default)]
     pub muse_ack_note: Option<String>,
     #[serde(default)]

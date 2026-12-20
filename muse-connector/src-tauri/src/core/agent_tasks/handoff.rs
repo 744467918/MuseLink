@@ -352,6 +352,7 @@ impl AgentTaskRuntime {
             }),
             messages: vec![],
             last_change_seq: 0,
+            last_decision_seq: 0,
             muse_ack_note: None,
             muse_acked_at: None,
             muse_result: None,
