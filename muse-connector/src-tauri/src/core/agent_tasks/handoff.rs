@@ -374,6 +374,7 @@ impl AgentTaskRuntime {
             approved_by: direct.then(|| "inbox:notify_direct".into()),
             plan: None,
             clarifications: vec![],
+            assistant_advices: vec![],
             revisions: vec![],
             latest_result: Some(result),
             terminal_reason,

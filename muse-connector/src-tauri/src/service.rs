@@ -3292,7 +3292,7 @@ impl ServiceController {
             AgentTaskReplyRequest {
                 action: crate::core::agent_tasks::model::AgentTaskReplyAction::Comment,
                 message: Some(message.into()),
-                failed_criteria: Vec::new(),
+                ..Default::default()
             },
         )?;
         self.get_agent_task(task_id)

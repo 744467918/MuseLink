@@ -148,6 +148,9 @@ impl TaskRecord {
         if let Some(previous) = &self.previous_attempt {
             item["previous_attempt"] = json!(previous);
         }
+        if let Some(advice) = self.assistant_advices.last() {
+            item["latest_advice"] = json!(advice);
+        }
         let result = self.latest_result.as_ref();
         item["plan_summary"] = json!(
             self.plan

@@ -206,6 +206,8 @@ export function formatEventKind(t: Translate, kind: string): string {
       return t("发起澄清提问");
     case "clarification_answered":
       return t("已答复澄清");
+    case "assistant_advised":
+      return t("助理提出建议");
     case "result_submitted":
       return t("提交执行结果");
     case "accepted":
@@ -683,6 +685,7 @@ const RECOMMENDATION_TEXT_RE = /\brecommended\b|推荐|おすすめ|추천/i;
 
 export interface OrderedClarificationOption {
   label: string;
+  originalIndex: number;
   recommended: boolean;
   showRecommendedBadge: boolean;
 }
@@ -702,12 +705,16 @@ export function orderClarificationOptions(
   const ordered =
     validRec !== null && validRec > 0
       ? [
-          { label: options[validRec], recommended: true },
+          { label: options[validRec], originalIndex: validRec, recommended: true },
           ...options
-            .filter((_, i) => i !== validRec)
-            .map((label) => ({ label, recommended: false })),
+            .map((label, i) => ({ label, originalIndex: i, recommended: false }))
+            .filter((item) => item.originalIndex !== validRec),
         ]
-      : options.map((label, i) => ({ label, recommended: validRec === i }));
+      : options.map((label, i) => ({
+          label,
+          originalIndex: i,
+          recommended: validRec === i,
+        }));
   return ordered.map((item) => ({
     ...item,
     showRecommendedBadge: item.recommended && !RECOMMENDATION_TEXT_RE.test(item.label),

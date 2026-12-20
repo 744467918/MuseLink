@@ -188,6 +188,17 @@ export interface SpaceGovernanceInput {
   default_timeout_sec: number | null;
   guardrails: string[];
 }
+export type AdviceStance = "support" | "caution" | "concern";
+export interface AssistantAdvice {
+  id: string;
+  actor: string;
+  stance: AdviceStance;
+  summary: string;
+  referenced_guardrails?: string[];
+  suggested_options?: string[];
+  task_status?: AgentTaskStatus | null;
+  created_at: string;
+}
 export interface TaskSpace {
   space_id: string;
   name: string;
@@ -368,6 +379,7 @@ export interface ClarificationQuestion {
   recommended_index?: number | null;
   asked_at: string;
   answer?: string | null;
+  selected_option_index?: number | null;
   answered_by?: string | null;
   answered_at?: string | null;
 }
@@ -498,6 +510,7 @@ export interface TaskDetailView {
   approved_by?: string | null;
   plan?: TaskPlan | null;
   clarifications: ClarificationQuestion[];
+  assistant_advices?: AssistantAdvice[];
   revisions: RevisionFeedback[];
   latest_result?: TaskResult | null;
   terminal_reason?: string | null;

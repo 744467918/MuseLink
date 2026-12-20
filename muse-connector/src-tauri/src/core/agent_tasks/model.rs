@@ -34,6 +34,9 @@ pub const MAX_SPACE_GUARDRAILS: usize = 8;
 pub const MAX_SPACE_GUARDRAIL_CHARS: usize = 120;
 pub const MAX_SUBTASK_DEPTH: usize = 3;
 pub const MAX_ACTIVE_SUBTASKS_PER_PARENT: usize = 4;
+pub const MAX_ASSISTANT_ADVICES: usize = 8;
+pub const MAX_ADVICE_SUMMARY_CHARS: usize = 2000;
+pub const MAX_ADVICE_OPTIONS: usize = 4;
 pub const MAX_FAILED_ATTEMPTS: usize = 10;
 pub const MAX_SIDE_EFFECTS: usize = 12;
 pub const MAX_UNVERIFIED_ITEMS: usize = 8;
@@ -486,9 +489,47 @@ pub struct ClarificationQuestion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_option_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdviceStance {
+    #[default]
+    Support,
+    Caution,
+    Concern,
+}
+
+impl AdviceStance {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Support => "support",
+            Self::Caution => "caution",
+            Self::Concern => "concern",
+        }
+    }
+}
+
+/// 助理结构化意见：只建言不否决、不改变任务状态，供主人在决策焦点区参考拍板。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AssistantAdvice {
+    pub id: String,
+    pub actor: String,
+    #[serde(default)]
+    pub stance: AdviceStance,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub referenced_guardrails: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggested_options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_status: Option<AgentTaskStatus>,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -987,6 +1028,7 @@ pub(crate) fn is_decision_event(kind: &str) -> bool {
             | "claim_interrupted"
             | "space_restored"
             | "message_posted"
+            | "assistant_advised"
     )
 }
 
@@ -1076,6 +1118,8 @@ pub struct TaskRecord {
     pub plan: Option<TaskPlan>,
     #[serde(default)]
     pub clarifications: Vec<ClarificationQuestion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assistant_advices: Vec<AssistantAdvice>,
     #[serde(default)]
     pub revisions: Vec<RevisionFeedback>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1090,11 +1134,13 @@ pub struct TaskRecord {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentTaskReplyAction {
     Requeue,
+    #[default]
     Comment,
+    Advise,
     Answer,
     ApprovePlan,
     RejectPlan,
@@ -1102,7 +1148,7 @@ pub enum AgentTaskReplyAction {
     RequestRevision,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentTaskReplyRequest {
     pub action: AgentTaskReplyAction,
@@ -1110,6 +1156,14 @@ pub struct AgentTaskReplyRequest {
     pub message: Option<String>,
     #[serde(default)]
     pub failed_criteria: Vec<String>,
+    #[serde(default)]
+    pub selected_option_index: Option<usize>,
+    #[serde(default)]
+    pub stance: Option<AdviceStance>,
+    #[serde(default)]
+    pub referenced_guardrails: Vec<String>,
+    #[serde(default)]
+    pub suggested_options: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1193,6 +1247,8 @@ pub struct AgentTaskStatusView {
     pub submitted_plan: Option<TaskPlan>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_question: Option<ClarificationQuestion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assistant_advices: Vec<AssistantAdvice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_revision_feedback: Option<RevisionFeedback>,
     #[serde(default)]
@@ -1269,6 +1325,8 @@ pub struct TaskDetailView {
     pub approved_by: Option<String>,
     pub plan: Option<TaskPlan>,
     pub clarifications: Vec<ClarificationQuestion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assistant_advices: Vec<AssistantAdvice>,
     pub revisions: Vec<RevisionFeedback>,
     pub latest_result: Option<TaskResult>,
     pub terminal_reason: Option<String>,

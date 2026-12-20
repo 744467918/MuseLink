@@ -701,6 +701,7 @@ export default function TasksPage({
     taskId: string,
     action: "answer" | "approve_plan" | "reject_plan" | "accept" | "request_revision",
     message?: string,
+    selectedOptionIndex?: number,
   ) => {
     void bridge
       .run(
@@ -712,6 +713,8 @@ export default function TasksPage({
             action,
             message: message?.trim() || null,
             failed_criteria: [],
+            selected_option_index:
+              typeof selectedOptionIndex === "number" ? selectedOptionIndex : null,
           },
         },
         t("已更新任务状态"),

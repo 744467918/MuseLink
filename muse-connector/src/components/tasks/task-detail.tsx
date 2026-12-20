@@ -129,6 +129,7 @@ export function TaskDetail({
     taskId: string,
     action: "answer" | "approve_plan" | "reject_plan" | "accept" | "request_revision",
     message?: string,
+    selectedOptionIndex?: number,
   ) => void;
   onPostMessage: (taskId: string, message: string) => void;
   onUnblock: (task: TaskDetailView) => void;
@@ -894,7 +895,7 @@ export function TaskDetail({
                   variant="outline"
                   disabled={busy}
                   className="h-auto min-h-7 w-full max-w-full justify-between gap-2 whitespace-normal px-2.5 py-1.5 text-left text-xs leading-snug"
-                  onClick={() => onReply(task.task_id, "answer", opt.label)}
+                  onClick={() => onReply(task.task_id, "answer", opt.label, opt.originalIndex)}
                 >
                   <span className="min-w-0 flex-1 break-words">{opt.label}</span>
                   {opt.showRecommendedBadge ? (
@@ -1792,6 +1793,123 @@ export function TaskDetail({
       ) : null}
 
       {/* 2. 焦点区置顶：当前最需要决策或审阅的内容永远在首屏第一眼 */}
+      {(() => {
+        const advices = task.assistant_advices ?? [];
+        if (advices.length === 0) return null;
+        const latestAdvice = advices[advices.length - 1];
+        const earlierAdvices = advices.slice(0, -1).reverse();
+        const isDecisionFocus =
+          task.status === "awaiting_plan_review" ||
+          task.status === "needs_input" ||
+          task.status === "awaiting_review" ||
+          task.status === "escalated_to_user";
+        const stanceBadge =
+          latestAdvice.stance === "concern"
+            ? { variant: "danger" as const, label: t("存在偏差") }
+            : latestAdvice.stance === "caution"
+              ? { variant: "warning" as const, label: t("需留意") }
+              : { variant: "secondary" as const, label: t("建议通过") };
+
+        const adviceBody = (
+          <div className="flex flex-col gap-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <MuseLogo className="size-3.5 shrink-0" />
+                <span className="font-medium text-foreground">{t("Muse 助理意见")}</span>
+                <Badge variant={stanceBadge.variant} className="px-1.5 py-0 text-[10px]">
+                  {stanceBadge.label}
+                </Badge>
+              </div>
+              <span className="text-[11px] text-muted-foreground">{t("最终决策归你")}</span>
+            </div>
+
+            <MarkdownView
+              content={latestAdvice.summary}
+              className="text-xs leading-[18px] text-foreground/95"
+            />
+
+            {latestAdvice.referenced_guardrails && latestAdvice.referenced_guardrails.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-1">
+                {latestAdvice.referenced_guardrails.map((rule, idx) => (
+                  <span
+                    key={idx}
+                    className="rounded border border-border/80 bg-muted/45 px-1.5 py-0.5 text-[11px] text-muted-foreground"
+                  >
+                    {rule}
+                  </span>
+                ))}
+              </div>
+            ) : null}
+
+            {latestAdvice.suggested_options && latestAdvice.suggested_options.length > 0 ? (
+              <div className="flex flex-col gap-1 border-t border-border/60 pt-2">
+                <span className="text-[11px] font-medium text-muted-foreground">
+                  {t("助理建议选项（点击填入回复框）")}
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {latestAdvice.suggested_options.map((opt, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onReplyTextChange(opt)}
+                      className="cursor-pointer rounded-md border border-border bg-background/80 px-2 py-1 text-left text-[11px] text-foreground transition-colors hover:bg-muted disabled:pointer-events-none disabled:opacity-50"
+                    >
+                      {opt}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            {earlierAdvices.length > 0 ? (
+              <details className="border-t border-border/60 pt-1.5">
+                <summary className="cursor-pointer text-[11px] text-muted-foreground hover:text-foreground">
+                  {t("查看更早的 {0} 条助理意见", earlierAdvices.length)}
+                </summary>
+                <div className="mt-1.5 flex flex-col gap-1.5">
+                  {earlierAdvices.map((item) => (
+                    <div key={item.id} className="rounded bg-muted/35 p-2 text-[11px]">
+                      <div className="mb-1 flex items-center justify-between gap-2 text-muted-foreground">
+                        <span>{formatEventActor(t, item.actor)}</span>
+                        <span>
+                          {item.stance === "concern"
+                            ? t("存在偏差")
+                            : item.stance === "caution"
+                              ? t("需留意")
+                              : t("建议通过")}
+                        </span>
+                      </div>
+                      <MarkdownView content={item.summary} className="text-[11px]" />
+                    </div>
+                  ))}
+                </div>
+              </details>
+            ) : null}
+          </div>
+        );
+
+        return isDecisionFocus ? (
+          <div className="rounded-[10px] border border-border bg-card/65 p-3">{adviceBody}</div>
+        ) : (
+          <details className="group rounded-[10px] border border-border/80 bg-card/40 px-3 py-2">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground">
+              <span className="inline-flex items-center gap-1.5">
+                <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
+                {t("Muse 助理意见")}
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <Badge variant={stanceBadge.variant} className="px-1.5 py-0 text-[10px]">
+                  {stanceBadge.label}
+                </Badge>
+                <span className="text-[11px] tabular-nums opacity-75">{advices.length}</span>
+              </span>
+            </summary>
+            <div className="mt-2 border-t border-border/60 pt-2">{adviceBody}</div>
+          </details>
+        );
+      })()}
+
       {dependencyBlockedFocusSection}
       {isPlanFocus ? planSection : null}
       {clarificationFocusSection}

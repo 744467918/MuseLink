@@ -33,18 +33,19 @@ use super::super::token;
 use super::git_ops;
 use super::model::{
     AgentTaskReplyAction, AgentTaskReplyRequest, AgentTaskStatus, AgentTaskStatusView,
-    AgentTaskSubmitRequest, AgentTasksSnapshot, CLAIM_ANSWERED_CLARIFICATIONS_CAP,
+    AgentTaskSubmitRequest, AgentTasksSnapshot, AssistantAdvice, CLAIM_ANSWERED_CLARIFICATIONS_CAP,
     CLAIM_MESSAGES_CAP, CLAIM_PREVIOUS_RESULT_SUMMARY_MAX_BYTES, CLAIM_UPSTREAM_SUMMARY_MAX_BYTES,
     CLAIM_UPSTREAM_TOTAL_SUMMARY_MAX_BYTES, ChecklistItem, ClarificationQuestion,
     ConnectedMcpClient, DEFAULT_APPROVAL_TTL_SECS, DEFAULT_MAX_ACTIVE_TASKS, DEFAULT_SPACE_ID,
-    GitBaseline, HandoffFilePreview, MAX_ACTIVE_SUBTASKS_PER_PARENT, MAX_ALLOWED_HANDOFFS,
-    MAX_ALLOWED_REVISIONS, MAX_CONTEXT_REF_HASH_BYTES, MAX_PLAN_FILES, MAX_QUESTION_OPTIONS,
-    MAX_SUBTASK_DEPTH, MAX_SUMMARY_BYTES, MAX_TIMEOUT_SEC, MCP_SECTION_EVENTS_CAP, MIN_TIMEOUT_SEC,
-    PurgeArchivedOutcome, RevisionFeedback, SpaceGovernanceInput, TaskApprovalHint,
-    TaskApprovalView, TaskDeleteOutcome, TaskDetailView, TaskEvent, TaskFileDiff, TaskPlan,
-    TaskRecord, TaskResult, TaskSpace, TaskSpaceSummary, VerificationRun, WorkerIdentity,
-    WorkspaceMode, is_decision_event, merge_effective_out_of_scope, sanitize_multiline,
-    sanitize_single_line, truncate_utf8_bytes,
+    GitBaseline, HandoffFilePreview, MAX_ACTIVE_SUBTASKS_PER_PARENT, MAX_ADVICE_OPTIONS,
+    MAX_ADVICE_SUMMARY_CHARS, MAX_ALLOWED_HANDOFFS, MAX_ALLOWED_REVISIONS, MAX_ASSISTANT_ADVICES,
+    MAX_CONTEXT_REF_HASH_BYTES, MAX_PLAN_FILES, MAX_QUESTION_OPTIONS, MAX_SPACE_GUARDRAIL_CHARS,
+    MAX_SPACE_GUARDRAILS, MAX_SUBTASK_DEPTH, MAX_SUMMARY_BYTES, MAX_TIMEOUT_SEC,
+    MCP_SECTION_EVENTS_CAP, MIN_TIMEOUT_SEC, PurgeArchivedOutcome, RevisionFeedback,
+    SpaceGovernanceInput, TaskApprovalHint, TaskApprovalView, TaskDeleteOutcome, TaskDetailView,
+    TaskEvent, TaskFileDiff, TaskPlan, TaskRecord, TaskResult, TaskSpace, TaskSpaceSummary,
+    VerificationRun, WorkerIdentity, WorkspaceMode, is_decision_event,
+    merge_effective_out_of_scope, sanitize_multiline, sanitize_single_line, truncate_utf8_bytes,
 };
 use super::store::{EventsUndo, IdempotencyEntry, TaskStore};
 use super::trash;
@@ -1503,6 +1504,7 @@ impl AgentTaskRuntime {
             approved_by: direct_inbox.then(|| "inbox:notify_direct".to_owned()),
             plan: None,
             clarifications: Vec::new(),
+            assistant_advices: Vec::new(),
             revisions: Vec::new(),
             latest_result: None,
             terminal_reason,
@@ -1680,6 +1682,8 @@ impl AgentTaskRuntime {
                         | AgentTaskStatus::Failed
                         | AgentTaskStatus::EscalatedToUser
                 ))
+            && !(req.action == AgentTaskReplyAction::Advise
+                && record.status == AgentTaskStatus::EscalatedToUser)
         {
             return Err(TaskError::Conflict(
                 "task is already in a terminal state".to_owned(),
@@ -1724,33 +1728,117 @@ impl AgentTaskRuntime {
                     message.unwrap_or_default(),
                 )?;
             }
+            AgentTaskReplyAction::Advise => {
+                if record.status == AgentTaskStatus::AwaitingApproval {
+                    return Err(TaskError::Conflict("task is awaiting approval".into()));
+                }
+                let summary = req
+                    .message
+                    .as_deref()
+                    .map(|m| sanitize_multiline(m, MAX_ADVICE_SUMMARY_CHARS))
+                    .filter(|m| !m.is_empty())
+                    .ok_or_else(|| {
+                        TaskError::Invalid("message is required for advise action".to_owned())
+                    })?;
+                let stance = req.stance.unwrap_or_default();
+                let referenced_guardrails: Vec<String> = req
+                    .referenced_guardrails
+                    .into_iter()
+                    .map(|g| sanitize_single_line(&g, MAX_SPACE_GUARDRAIL_CHARS))
+                    .filter(|g| !g.is_empty())
+                    .take(MAX_SPACE_GUARDRAILS)
+                    .collect();
+                let suggested_options: Vec<String> = req
+                    .suggested_options
+                    .into_iter()
+                    .map(|o| sanitize_single_line(&o, 200))
+                    .filter(|o| !o.is_empty())
+                    .take(MAX_ADVICE_OPTIONS)
+                    .collect();
+                let current_status = record.status;
+                record.assistant_advices.push(AssistantAdvice {
+                    id: format!("adv_{}", short_id()),
+                    actor: actor_label.to_owned(),
+                    stance,
+                    summary: summary.clone(),
+                    referenced_guardrails,
+                    suggested_options,
+                    task_status: Some(current_status),
+                    created_at: now.clone(),
+                });
+                let excess = record
+                    .assistant_advices
+                    .len()
+                    .saturating_sub(MAX_ASSISTANT_ADVICES);
+                if excess > 0 {
+                    record.assistant_advices.drain(..excess);
+                }
+                record.updated_at = now;
+                let detail = format!(
+                    "[{}] {}",
+                    stance.as_str(),
+                    sanitize_single_line(&summary, 240)
+                );
+                self.push_event(record, "assistant_advised", actor_label, None, Some(detail));
+            }
             AgentTaskReplyAction::Answer => {
                 if record.status != AgentTaskStatus::NeedsInput {
                     return Err(TaskError::Conflict(
                         "task is not waiting for clarification".to_owned(),
                     ));
                 }
-                let answer = message.ok_or_else(|| {
-                    TaskError::Invalid("message is required for answer action".to_owned())
-                })?;
-                if let Some(q) = record
+                let pending = record
                     .clarifications
                     .iter_mut()
                     .rev()
-                    .find(|q| q.answer.is_none())
-                {
-                    q.answer = Some(answer.clone());
-                    q.answered_by = Some(actor_label.to_owned());
-                    q.answered_at = Some(now.clone());
-                }
+                    .find(|q| q.answer.is_none());
+                let (answer, selected_idx) = match (req.selected_option_index, pending) {
+                    (Some(idx), Some(q)) => {
+                        let Some(opt_label) = q.options.get(idx).cloned() else {
+                            return Err(TaskError::Invalid(
+                                "selected_option_index out of range".to_owned(),
+                            ));
+                        };
+                        q.selected_option_index = Some(idx);
+                        let text = message.unwrap_or(opt_label);
+                        q.answer = Some(text.clone());
+                        q.answered_by = Some(actor_label.to_owned());
+                        q.answered_at = Some(now.clone());
+                        (text, Some(idx))
+                    }
+                    (Some(_), None) => {
+                        return Err(TaskError::Invalid(
+                            "selected_option_index out of range".to_owned(),
+                        ));
+                    }
+                    (None, Some(q)) => {
+                        let text = message.ok_or_else(|| {
+                            TaskError::Invalid("message is required for answer action".to_owned())
+                        })?;
+                        q.answer = Some(text.clone());
+                        q.answered_by = Some(actor_label.to_owned());
+                        q.answered_at = Some(now.clone());
+                        (text, None)
+                    }
+                    (None, None) => {
+                        let text = message.ok_or_else(|| {
+                            TaskError::Invalid("message is required for answer action".to_owned())
+                        })?;
+                        (text, None)
+                    }
+                };
                 record.status = AgentTaskStatus::Running;
                 record.updated_at = now;
+                let detail = match selected_idx {
+                    Some(idx) => format!("[option #{idx}] {answer}"),
+                    None => answer,
+                };
                 self.push_event(
                     record,
                     "clarification_answered",
                     actor_label,
                     Some(AgentTaskStatus::Running),
-                    Some(answer),
+                    Some(detail),
                 );
             }
             AgentTaskReplyAction::ApprovePlan => {
@@ -2813,6 +2901,7 @@ impl AgentTaskRuntime {
             recommended_index: normalized_recommended,
             asked_at: now.clone(),
             answer: None,
+            selected_option_index: None,
             answered_by: None,
             answered_at: None,
         });
@@ -4182,6 +4271,7 @@ impl AgentTaskRuntime {
             approved_by: record.approved_by.clone(),
             plan: record.plan.clone(),
             clarifications: record.clarifications.clone(),
+            assistant_advices: record.assistant_advices.clone(),
             revisions: record.revisions.clone(),
             latest_result: record.latest_result.clone(),
             terminal_reason: record.terminal_reason.clone(),
@@ -4339,6 +4429,7 @@ fn status_view_of(
         approval_hint,
         submitted_plan: record.plan.clone(),
         pending_question,
+        assistant_advices: record.assistant_advices.clone(),
         latest_revision_feedback: record.revisions.last().cloned(),
         drift_warnings,
         terminal_reason: record.terminal_reason.clone(),
@@ -4551,6 +4642,7 @@ fn short_id() -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::model::AdviceStance;
     use super::*;
     use std::collections::BTreeMap;
     use std::process::Command;
@@ -4752,6 +4844,7 @@ mod tests {
                     action: AgentTaskReplyAction::ApprovePlan,
                     message: Some("LGTM".to_owned()),
                     failed_criteria: vec![],
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -4784,6 +4877,7 @@ mod tests {
                     action: AgentTaskReplyAction::Answer,
                     message: Some("Yes, return String".to_owned()),
                     failed_criteria: vec![],
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -4865,6 +4959,7 @@ mod tests {
                     action: AgentTaskReplyAction::RequestRevision,
                     message: Some("Revert README.md".to_owned()),
                     failed_criteria: vec!["Do not touch README.md".to_owned()],
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -4894,6 +4989,7 @@ mod tests {
                     action: AgentTaskReplyAction::RequestRevision,
                     message: Some("Still failing".to_owned()),
                     failed_criteria: vec![],
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -4935,6 +5031,7 @@ mod tests {
                 action: AgentTaskReplyAction::Accept,
                 message: None,
                 failed_criteria: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5067,6 +5164,7 @@ mod tests {
                 action: AgentTaskReplyAction::Accept,
                 message: None,
                 failed_criteria: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5187,6 +5285,7 @@ mod tests {
             action,
             message: Some("Review note".into()),
             failed_criteria: vec![],
+            ..Default::default()
         }
     }
 
@@ -5858,6 +5957,7 @@ mod tests {
                     action: AgentTaskReplyAction::Requeue,
                     message: Some("previous agent hit quota limit".into()),
                     failed_criteria: vec![],
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -5917,6 +6017,7 @@ mod tests {
                 action: AgentTaskReplyAction::Requeue,
                 message: Some("retry with another agent".into()),
                 failed_criteria: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5954,6 +6055,7 @@ mod tests {
                 action: AgentTaskReplyAction::Accept,
                 message: None,
                 failed_criteria: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -6018,6 +6120,7 @@ mod tests {
                 action: AgentTaskReplyAction::ApprovePlan,
                 message: None,
                 failed_criteria: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -6053,6 +6156,7 @@ mod tests {
                 action: AgentTaskReplyAction::Requeue,
                 message: Some("worker-1 ran out of quota".into()),
                 failed_criteria: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -6099,6 +6203,7 @@ mod tests {
                     action: AgentTaskReplyAction::RequestRevision,
                     message: Some("needs polish".into()),
                     failed_criteria: vec![],
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -6113,6 +6218,7 @@ mod tests {
                 action: AgentTaskReplyAction::Requeue,
                 message: Some("try another agent after escalation".into()),
                 failed_criteria: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -6144,6 +6250,7 @@ mod tests {
                     action: AgentTaskReplyAction::RequestRevision,
                     message: Some("one more tweak".into()),
                     failed_criteria: vec![],
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -6345,6 +6452,7 @@ mod tests {
                 action: AgentTaskReplyAction::Accept,
                 message: None,
                 failed_criteria: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -6548,6 +6656,7 @@ mod tests {
                 action: AgentTaskReplyAction::Accept,
                 message: None,
                 failed_criteria: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -6787,6 +6896,7 @@ mod tests {
                     action: AgentTaskReplyAction::Requeue,
                     message: Some("try once more with stronger model".into()),
                     failed_criteria: vec![],
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -6978,6 +7088,7 @@ mod tests {
                 action: AgentTaskReplyAction::Requeue,
                 message: Some("muse auto retry".into()),
                 failed_criteria: vec![],
+                ..Default::default()
             },
         );
         assert!(matches!(muse_bypass, Err(TaskError::Conflict(_))));
@@ -7274,6 +7385,7 @@ mod tests {
                     action: AgentTaskReplyAction::RequestRevision,
                     message: Some("fix rev1".into()),
                     failed_criteria: vec![],
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -8264,6 +8376,7 @@ mod tests {
                 action: AgentTaskReplyAction::ApprovePlan,
                 message: Some("approved".into()),
                 failed_criteria: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -8509,6 +8622,7 @@ mod tests {
                     action: AgentTaskReplyAction::Accept,
                     message: None,
                     failed_criteria: vec![],
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -8553,6 +8667,7 @@ mod tests {
                     action: AgentTaskReplyAction::Answer,
                     message: Some(format!("answer-{q_idx}")),
                     failed_criteria: vec![],
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -8609,6 +8724,7 @@ mod tests {
                 recommended_index: None,
                 asked_at: "t1".into(),
                 answer: Some("ans1".into()),
+                selected_option_index: None,
                 answered_by: None,
                 answered_at: None,
             },
@@ -8619,6 +8735,7 @@ mod tests {
                 recommended_index: None,
                 asked_at: "t2".into(),
                 answer: None,
+                selected_option_index: None,
                 answered_by: None,
                 answered_at: None,
             },
@@ -8629,6 +8746,7 @@ mod tests {
                 recommended_index: None,
                 asked_at: "t3".into(),
                 answer: Some("ans2".into()),
+                selected_option_index: None,
                 answered_by: None,
                 answered_at: None,
             },
@@ -8639,6 +8757,7 @@ mod tests {
                 recommended_index: None,
                 asked_at: "t4".into(),
                 answer: Some("ans3".into()),
+                selected_option_index: None,
                 answered_by: None,
                 answered_at: None,
             },
@@ -8649,6 +8768,7 @@ mod tests {
                 recommended_index: None,
                 asked_at: "t5".into(),
                 answer: Some("ans4".into()),
+                selected_option_index: None,
                 answered_by: None,
                 answered_at: None,
             },
@@ -9160,5 +9280,249 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn stage3_m5_assistant_advice_and_structured_option_answer() {
+        let (base, _, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+
+        // 1. Create a task requiring plan review and claim it.
+        let mut req = sample_req("idem-m5-1", Some(WorkspaceMode::Inplace));
+        req.require_plan_review = true;
+        let (_, submitted) = rt.submit_task(&principal, req, "127.0.0.1").unwrap();
+        let mut w = worker();
+        w.worker_id = "w-m5-1".into();
+        rt.claim_task(&submitted.task_id, w, None).unwrap();
+
+        // 2. Submit a plan -> AwaitingPlanReview, capture feed cursor before advising.
+        rt.submit_plan(
+            &submitted.task_id,
+            "w-m5-1",
+            PlanSubmitInput {
+                summary: "Add feature flag safely".into(),
+                files_to_touch: vec!["src/main.rs".into()],
+                risks: vec![],
+            },
+        )
+        .unwrap();
+        let cursor_before = rt
+            .inspect_tasks(
+                &principal.token_id,
+                &TaskQuery {
+                    decisions_only: true,
+                    limit: Some(20),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap()["cursor"]
+            .as_u64()
+            .unwrap();
+
+        // 3. Assistant posts structured advice (must NOT mutate status).
+        let advised = rt
+            .reply_task(
+                Some(&principal.token_id),
+                "muse:test",
+                &submitted.task_id,
+                AgentTaskReplyRequest {
+                    action: AgentTaskReplyAction::Advise,
+                    message: Some("Plan matches guardrails; confirm rollback path.".into()),
+                    stance: Some(AdviceStance::Caution),
+                    referenced_guardrails: vec!["Keep backwards compatibility".into(), "".into()],
+                    suggested_options: vec![
+                        "Approve with rollback note".into(),
+                        "Request rollback test".into(),
+                    ],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(advised.status, AgentTaskStatus::AwaitingPlanReview);
+        assert_eq!(advised.assistant_advices.len(), 1);
+        assert_eq!(advised.assistant_advices[0].stance, AdviceStance::Caution);
+        assert_eq!(
+            advised.assistant_advices[0].referenced_guardrails,
+            vec!["Keep backwards compatibility".to_owned()]
+        );
+        assert_eq!(advised.assistant_advices[0].suggested_options.len(), 2);
+
+        // 4. Verify decisions_only feed advances past cursor_before and returns latest_advice.
+        let feed = rt
+            .inspect_tasks(
+                &principal.token_id,
+                &TaskQuery {
+                    decisions_only: true,
+                    since_seq: cursor_before,
+                    limit: Some(20),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        let adv_item = feed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["task_id"] == submitted.task_id.as_str())
+            .expect("decisions_only feed should wake on assistant_advised");
+        assert_eq!(adv_item["latest_advice"]["stance"], "caution");
+
+        // 5. Posting 10 advices caps retained assistant_advices at MAX_ASSISTANT_ADVICES (8).
+        for idx in 2..=10 {
+            rt.reply_task(
+                Some(&principal.token_id),
+                "muse:test",
+                &submitted.task_id,
+                AgentTaskReplyRequest {
+                    action: AgentTaskReplyAction::Advise,
+                    message: Some(format!("Advice #{idx}")),
+                    stance: Some(AdviceStance::Support),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let detail = rt.get_task_detail(&submitted.task_id).unwrap();
+        assert_eq!(detail.assistant_advices.len(), MAX_ASSISTANT_ADVICES);
+        assert_eq!(
+            detail.assistant_advices.first().unwrap().summary,
+            "Advice #3"
+        );
+        assert_eq!(
+            detail.assistant_advices.last().unwrap().summary,
+            "Advice #10"
+        );
+
+        // 6. Approve plan -> Running, then ask clarification with 3 options.
+        rt.reply_task(
+            None,
+            "desktop:local",
+            &submitted.task_id,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::ApprovePlan,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        rt.ask_clarification(
+            &submitted.task_id,
+            "w-m5-1",
+            "Choose serialization format",
+            vec!["JSON".into(), "TOML".into(), "YAML".into()],
+            Some(1),
+        )
+        .unwrap();
+
+        // 7. Out-of-range selected_option_index is rejected.
+        assert!(matches!(
+            rt.reply_task(
+                None,
+                "desktop:local",
+                &submitted.task_id,
+                AgentTaskReplyRequest {
+                    action: AgentTaskReplyAction::Answer,
+                    selected_option_index: Some(9),
+                    ..Default::default()
+                },
+            ),
+            Err(TaskError::Invalid(_))
+        ));
+
+        // 8. Valid selected_option_index without message auto-populates answer from normalized options[idx].
+        // Note: ask_clarification promotes recommended_index=1 ("TOML") to index 0 -> ["TOML", "JSON", "YAML"].
+        let answered = rt
+            .reply_task(
+                None,
+                "desktop:local",
+                &submitted.task_id,
+                AgentTaskReplyRequest {
+                    action: AgentTaskReplyAction::Answer,
+                    selected_option_index: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(answered.status, AgentTaskStatus::Running);
+        let detail_after_answer = rt.get_task_detail(&submitted.task_id).unwrap();
+        assert_eq!(
+            detail_after_answer.clarifications[0].options,
+            vec!["TOML", "JSON", "YAML"]
+        );
+        assert_eq!(
+            detail_after_answer.clarifications[0].selected_option_index,
+            Some(1)
+        );
+        assert_eq!(
+            detail_after_answer.clarifications[0].answer.as_deref(),
+            Some("JSON")
+        );
+
+        // 9. Advise on terminal state (Completed) is rejected; Advise on AwaitingApproval is rejected.
+        rt.submit_result(
+            &submitted.task_id,
+            "w-m5-1",
+            ResultSubmitInput {
+                summary: "Completed".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        rt.reply_task(
+            None,
+            "desktop:local",
+            &submitted.task_id,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::Accept,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            rt.reply_task(
+                Some(&principal.token_id),
+                "muse:test",
+                &submitted.task_id,
+                AgentTaskReplyRequest {
+                    action: AgentTaskReplyAction::Advise,
+                    message: Some("Too late".into()),
+                    ..Default::default()
+                },
+            ),
+            Err(TaskError::Conflict(_))
+        ));
+
+        let (base2, _, rt_strict, principal2) = setup_test_env(AgentTaskInboxMode::StrictApproval);
+        let (_, pending) = rt_strict
+            .submit_task(
+                &principal2,
+                sample_req("idem-m5-strict", Some(WorkspaceMode::Inplace)),
+                "127.0.0.1",
+            )
+            .unwrap();
+        assert_eq!(pending.status, AgentTaskStatus::AwaitingApproval);
+        assert!(matches!(
+            rt_strict.reply_task(
+                Some(&principal2.token_id),
+                "muse:test",
+                &pending.task_id,
+                AgentTaskReplyRequest {
+                    action: AgentTaskReplyAction::Advise,
+                    message: Some("Not yet approved".into()),
+                    ..Default::default()
+                },
+            ),
+            Err(TaskError::Conflict(_))
+        ));
+
+        // 10. Legacy ClarificationQuestion JSON without selected_option_index deserializes cleanly.
+        let legacy_q: ClarificationQuestion = serde_json::from_str(
+            r#"{"id":"q1","question":"Pick?","options":["A"],"asked_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_q.selected_option_index, None);
+
+        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(base2);
     }
 }
