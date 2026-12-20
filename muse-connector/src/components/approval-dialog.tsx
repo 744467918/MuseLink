@@ -157,7 +157,7 @@ export default function ApprovalDialog({ bridge }: { bridge: BridgeModel }) {
 
         <div className="flex flex-col gap-4 text-sm">
           <div className="flex flex-wrap items-center gap-2">
-            <Badge variant={highRisk ? "destructive" : "secondary"}>
+            <Badge variant={highRisk ? "danger" : "secondary"}>
               {current.sandboxed ? t("写受限沙箱") : t("无沙箱（高风险）")}
             </Badge>
             <Badge variant="outline">
@@ -249,7 +249,7 @@ export default function ApprovalDialog({ bridge }: { bridge: BridgeModel }) {
               <Separator />
               <div className="flex flex-col gap-1 text-caption">
                 <span className="text-muted-foreground">
-                  {t("来自 Muse 的说明（仅供参考）")}
+                  {t("来自 Muse 的说明")}
                 </span>
                 <p className="break-words text-foreground">{current.reason}</p>
               </div>

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   Archive,
@@ -1824,7 +1824,236 @@ export function TaskDetail({
         })()
       ) : null}
 
-      {/* 2. 焦点区置顶：当前最需要决策或审阅的内容永远在首屏第一眼 */}
+      {/* 2. 焦点区置顶：结构化决策摘要卡 + 当前最需要决策或审阅的内容 */}
+      {(() => {
+        const isDecisionStage =
+          task.status === "awaiting_approval" ||
+          (task.status === "awaiting_plan_review" && Boolean(task.plan)) ||
+          (task.status === "awaiting_review" && Boolean(task.latest_result)) ||
+          task.status === "escalated_to_user";
+        if (!isDecisionStage) return null;
+
+        type DecisionRow = {
+          label: string;
+          value: ReactNode;
+          fullWidth?: boolean;
+        };
+
+        let cardTitle = "";
+        let rows: DecisionRow[] = [];
+
+        if (task.status === "awaiting_approval") {
+          cardTitle = t("入箱决策摘要");
+          if (reverse) {
+            rows = [
+              { label: t("接收方"), value: museLabel },
+              { label: t("附带交接文件"), value: t("{0} 个文件", task.handoff_files.length) },
+            ];
+          } else {
+            rows = [
+              {
+                label: t("发起方"),
+                value: (
+                  <span className="inline-flex flex-wrap items-center gap-1.5">
+                    <span>{museLabel}</span>
+                    {task.spec.parent_task_id ? (
+                      <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                        {t("子任务")}
+                      </Badge>
+                    ) : null}
+                  </span>
+                ),
+              },
+              {
+                label: t("工作区模式"),
+                value:
+                  task.workspace_mode === "inplace" ? (
+                    <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                      {t("原地修改")}
+                    </Badge>
+                  ) : (
+                    t("隔离副本")
+                  ),
+              },
+              {
+                label: t("方案闸门"),
+                value: task.spec.require_plan_review ? (
+                  t("先审方案")
+                ) : (
+                  <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                    {t("直接施工")}
+                  </Badge>
+                ),
+              },
+              {
+                label: t("范围约束"),
+                value:
+                  task.spec.scope_paths.length > 0
+                    ? t(
+                        "{0} 条允许路径 · {1} 条禁止项",
+                        task.spec.scope_paths.length,
+                        task.spec.out_of_scope.length,
+                      )
+                    : t("项目目录 · {0} 条禁止项", task.spec.out_of_scope.length),
+              },
+            ];
+          }
+        } else if (task.status === "awaiting_plan_review" && task.plan) {
+          cardTitle = t("方案决策摘要");
+          const normScopes = task.spec.scope_paths
+            .map((p) => p.replace(/\\/g, "/").replace(/^\.\/+/, "").replace(/\/+$/, ""))
+            .filter(Boolean);
+          const sensitiveRe = /(^|\/)(\.env(\.|$)|\.git\/|id_rsa|id_ed25519|credentials|secrets?(\.|\/|$))/i;
+          const flaggedPlanFiles = task.plan.files_to_touch.filter((raw) => {
+            const p = raw.replace(/\\/g, "/").replace(/^\.\/+/, "");
+            if (sensitiveRe.test(p)) return true;
+            if (normScopes.length > 0) {
+              return !normScopes.some((scope) => p === scope || p.startsWith(`${scope}/`));
+            }
+            return false;
+          }).length;
+          rows = [
+            { label: t("计划改动"), value: t("{0} 个文件", task.plan.files_to_touch.length) },
+            {
+              label: t("范围预检"),
+              value:
+                flaggedPlanFiles > 0 ? (
+                  <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                    {t("{0} 处需复核", flaggedPlanFiles)}
+                  </Badge>
+                ) : (
+                  t("未见明显越界")
+                ),
+            },
+            {
+              label: t("自报风险"),
+              value:
+                task.plan.risks.length > 0 ? (
+                  <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                    {t("{0} 项", task.plan.risks.length)}
+                  </Badge>
+                ) : (
+                  t("无")
+                ),
+            },
+            {
+              label: t("工作区模式"),
+              value:
+                task.workspace_mode === "inplace" ? (
+                  <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                    {t("原地修改")}
+                  </Badge>
+                ) : (
+                  t("隔离副本")
+                ),
+            },
+          ];
+        } else if (task.status === "awaiting_review" && task.latest_result) {
+          cardTitle = t("验收决策摘要");
+          const gitEv = task.latest_result.git_evidence;
+          const driftAlertCount =
+            gitEv.drift_warnings.length > 0
+              ? gitEv.drift_warnings.length
+              : gitEv.sensitive_paths_touched.length + gitEv.out_of_scope_paths_touched.length;
+          const irreversibleCount =
+            (task.side_effects ?? []).filter((item) => !item.reversible).length +
+            (task.irreversible_side_effects_dropped ?? 0);
+          const claimWarnCount = claimDriftNotices.length + claimStaleRefs.length;
+          rows = [
+            {
+              label: t("核验改动"),
+              value: gitEv.git_available
+                ? t("{0} 个文件", gitEv.task_changed_files.length)
+                : t("非 Git 目录"),
+            },
+            {
+              label: t("越界与敏感路径"),
+              value:
+                driftAlertCount > 0 ? (
+                  <Badge variant="danger" className="px-1.5 py-0 text-[10px]">
+                    {t("{0} 处告警", driftAlertCount)}
+                  </Badge>
+                ) : (
+                  t("无告警")
+                ),
+            },
+            {
+              label: t("副作用与漂移"),
+              value:
+                irreversibleCount > 0 || claimWarnCount > 0 ? (
+                  <span className="inline-flex flex-wrap items-center justify-end gap-1">
+                    {irreversibleCount > 0 ? (
+                      <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                        {t("{0} 项不可逆副作用", irreversibleCount)}
+                      </Badge>
+                    ) : null}
+                    {claimWarnCount > 0 ? (
+                      <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                        {t("{0} 处上下文漂移", claimWarnCount)}
+                      </Badge>
+                    ) : null}
+                  </span>
+                ) : (
+                  t("无异常")
+                ),
+            },
+            {
+              label: t("修订轮次"),
+              value: t("第 {0} / {1} 轮", task.revision, task.spec.max_revisions),
+            },
+          ];
+        } else if (task.status === "escalated_to_user") {
+          cardTitle = t("熔断放行摘要");
+          rows = [
+            {
+              label: t("触发原因"),
+              value: isHandoffLimitEscalated
+                ? t("交接达上限（{0}/{1}）", task.handoff_count ?? 0, task.max_handoffs ?? 4)
+                : t("返工达上限（{0}/{1}）", task.revision, task.spec.max_revisions),
+            },
+            {
+              label: t("副本状态"),
+              value:
+                task.worktree_branch && !task.worktree_cleaned
+                  ? t("已保留独立副本")
+                  : t("原地工作区"),
+            },
+            {
+              label: t("放行影响"),
+              value: t("放行后对应上限 +1 并重新入队，其他边界不变"),
+              fullWidth: true,
+            },
+          ];
+        }
+
+        return (
+          <div className="flex flex-col gap-2 rounded-[10px] border border-border bg-muted/25 px-3 py-2.5 text-xs">
+            <span className="text-[11px] font-medium text-muted-foreground">{cardTitle}</span>
+            <div
+              className={cn(
+                "grid gap-x-3 gap-y-1.5",
+                isCanvas ? "grid-cols-1" : "grid-cols-1 sm:grid-cols-2",
+              )}
+            >
+              {rows.map((row) => (
+                <div
+                  key={row.label}
+                  className={cn(
+                    "flex min-w-0 items-center justify-between gap-2",
+                    row.fullWidth && !isCanvas && "sm:col-span-2",
+                  )}
+                >
+                  <span className="shrink-0 text-[11px] text-muted-foreground">{row.label}</span>
+                  <span className="min-w-0 truncate text-right font-medium text-foreground">
+                    {row.value}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
+
       {(() => {
         const advices = task.assistant_advices ?? [];
         if (advices.length === 0) return null;

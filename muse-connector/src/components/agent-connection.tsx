@@ -40,6 +40,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { publicAddress } from "@/lib/setup-progress";
 import { agentTrial, connectorBrief, formatTokenLabel, hasFileGrant, markCollabBriefSynced, tokenCapabilities } from "@/lib/agent-setup";
 import type {
+  AgentTaskRole,
   AgentTokenScopes,
   AgentTokenView,
   AuthorizedFolderNode,
@@ -56,9 +57,13 @@ type EditorState = {
   note: string;
   enabled: boolean;
   scopes: AgentTokenScopes;
+  agentTaskRole: AgentTaskRole;
+  requireTaskApproval: boolean;
   rootMode: "global" | "selected";
   selectedRoots: string[];
 };
+
+type TokenPresetId = "readonly" | "assistant" | "controlled" | "full";
 
 type RevealState = {
   mode: "created" | "rotated";
@@ -387,7 +392,12 @@ export default function AgentConnection({
     read: !!policy && policy.read !== "off",
     write: !!policy && policy.write !== "off",
     exec: execSupported && execEnabled,
-    agent_tasks: Boolean(
+    agent_tasks_read: Boolean(
+      snapshot.agent_tasks?.enabled &&
+      policy &&
+      policy.read !== "off",
+    ),
+    agent_tasks_write: Boolean(
       snapshot.agent_tasks?.enabled &&
       policy &&
       policy.read !== "off" &&
@@ -401,12 +411,15 @@ export default function AgentConnection({
     const ensured = defaults.search || defaults.read || defaults.write || defaults.exec
       ? defaults
       : { search: true, read: true, write: false, exec: false, agent_tasks: false };
+    const defaultRole: AgentTaskRole = globalAllows.agent_tasks_write ? "full_collab" : "assistant_only";
     setEditor({
       mode: "create",
       token: null,
       note: "",
       enabled: true,
       scopes: ensured,
+      agentTaskRole: defaultRole,
+      requireTaskApproval: false,
       rootMode: "global",
       selectedRoots: [],
     });
@@ -414,15 +427,89 @@ export default function AgentConnection({
 
   const openEditDialog = (token: AgentTokenView) => {
     setEditorError(null);
+    const role: AgentTaskRole = token.agent_task_role ?? "full_collab";
     setEditor({
       mode: "edit",
       token,
       note: token.note,
       enabled: token.enabled,
       scopes: { ...token.scopes, agent_tasks: Boolean(token.scopes.agent_tasks) },
+      agentTaskRole: role,
+      requireTaskApproval: Boolean(token.require_task_approval),
       rootMode: token.roots ? "selected" : "global",
       selectedRoots: token.roots ? [...token.roots] : [],
     });
+  };
+
+  const applyTokenPreset = (preset: TokenPresetId) => {
+    setEditor((prev) => {
+      if (!prev) return null;
+      if (preset === "readonly") {
+        return {
+          ...prev,
+          scopes: {
+            search: globalAllows.search,
+            read: globalAllows.read,
+            write: false,
+            exec: false,
+            agent_tasks: false,
+          },
+          agentTaskRole: "full_collab",
+          requireTaskApproval: false,
+        };
+      }
+      if (preset === "assistant") {
+        return {
+          ...prev,
+          scopes: {
+            search: globalAllows.search,
+            read: globalAllows.read,
+            write: false,
+            exec: false,
+            agent_tasks: globalAllows.agent_tasks_read,
+          },
+          agentTaskRole: "assistant_only",
+          requireTaskApproval: false,
+        };
+      }
+      if (preset === "controlled") {
+        return {
+          ...prev,
+          scopes: {
+            search: globalAllows.search,
+            read: globalAllows.read,
+            write: globalAllows.write,
+            exec: false,
+            agent_tasks: globalAllows.agent_tasks_write,
+          },
+          agentTaskRole: globalAllows.agent_tasks_write ? "dispatch_only" : "assistant_only",
+          requireTaskApproval: false,
+        };
+      }
+      return {
+        ...prev,
+        scopes: {
+          search: globalAllows.search,
+          read: globalAllows.read,
+          write: globalAllows.write,
+          exec: globalAllows.exec,
+          agent_tasks: globalAllows.agent_tasks_write,
+        },
+        agentTaskRole: globalAllows.agent_tasks_write ? "full_collab" : "assistant_only",
+        requireTaskApproval: false,
+      };
+    });
+  };
+
+  const activePreset = (ed: EditorState): TokenPresetId | null => {
+    const s = ed.scopes;
+    if (!s.write && !s.exec && !s.agent_tasks && (s.search || s.read)) return "readonly";
+    if (!s.write && !s.exec && s.agent_tasks && ed.agentTaskRole === "assistant_only") return "assistant";
+    if (s.write && !s.exec && s.agent_tasks && ed.agentTaskRole === "dispatch_only") return "controlled";
+    if (s.write && s.agent_tasks && ed.agentTaskRole === "full_collab" && Boolean(s.exec) === globalAllows.exec) {
+      return "full";
+    }
+    return null;
   };
 
   const toggleExpandNode = async (node: AuthorizedFolderNode) => {
@@ -489,16 +576,33 @@ export default function AgentConnection({
 
   const submitEditor = async () => {
     if (!editor || busy) return;
+    const requestedWrite = globalAllows.write ? editor.scopes.write : false;
+    const requestedRead = globalAllows.read ? editor.scopes.read : false;
+    const resolvedRole: AgentTaskRole =
+      editor.agentTaskRole === "assistant_only" || !requestedWrite || !globalAllows.agent_tasks_write
+        ? "assistant_only"
+        : editor.agentTaskRole;
+    const agentTasksAllowed =
+      resolvedRole === "assistant_only"
+        ? globalAllows.agent_tasks_read && requestedRead
+        : globalAllows.agent_tasks_write && requestedRead && requestedWrite;
     const effectiveSubmittedScopes: AgentTokenScopes = {
       search: globalAllows.search ? editor.scopes.search : false,
-      read: globalAllows.read ? editor.scopes.read : false,
-      write: globalAllows.write ? editor.scopes.write : false,
+      read: requestedRead,
+      write: requestedWrite,
       exec: globalAllows.exec ? editor.scopes.exec
         : snapshot.sandbox_backend === "unsupported" && !!editor.token?.scopes.exec,
-      agent_tasks: globalAllows.agent_tasks
-        ? Boolean(editor.scopes.agent_tasks)
+      agent_tasks: globalAllows.agent_tasks_read
+        ? Boolean(editor.scopes.agent_tasks && agentTasksAllowed)
         : Boolean(editor.token?.scopes.agent_tasks),
     };
+    const submittedRole: AgentTaskRole = effectiveSubmittedScopes.agent_tasks
+      ? resolvedRole
+      : editor.agentTaskRole;
+    const submittedRequireApproval =
+      effectiveSubmittedScopes.agent_tasks && submittedRole !== "assistant_only"
+        ? editor.requireTaskApproval
+        : false;
     if (
       !effectiveSubmittedScopes.search &&
       !effectiveSubmittedScopes.read &&
@@ -523,6 +627,8 @@ export default function AgentConnection({
             note: editor.note.trim(),
             scopes: effectiveSubmittedScopes,
             agent_task_inbox_mode: "strict_approval",
+            agent_task_role: submittedRole,
+            require_task_approval: submittedRequireApproval,
             roots,
           },
         },
@@ -549,6 +655,8 @@ export default function AgentConnection({
           enabled: editor.enabled,
           scopes: effectiveSubmittedScopes,
           agent_task_inbox_mode: editor.token.agent_task_inbox_mode ?? "strict_approval",
+          agent_task_role: submittedRole,
+          require_task_approval: submittedRequireApproval,
           roots,
         },
       },
@@ -573,6 +681,8 @@ export default function AgentConnection({
           enabled: nextEnabled,
           scopes: token.scopes,
           agent_task_inbox_mode: token.agent_task_inbox_mode ?? "strict_approval",
+          agent_task_role: token.agent_task_role ?? "full_collab",
+          require_task_approval: Boolean(token.require_task_approval),
           roots: token.roots,
         },
       },
@@ -832,6 +942,14 @@ export default function AgentConnection({
                             {token.note ? (
                               <Badge variant="secondary">{token.note}</Badge>
                             ) : null}
+                            {token.effective_agent_tasks && snapshot.agent_tasks?.enabled && token.agent_task_role === "assistant_only" ? (
+                              <Badge variant="outline">{t("项目助理")}</Badge>
+                            ) : token.effective_agent_tasks && snapshot.agent_tasks?.enabled && token.agent_task_role === "dispatch_only" ? (
+                              <Badge variant="outline">{t("受控协作")}</Badge>
+                            ) : null}
+                            {token.effective_agent_tasks && snapshot.agent_tasks?.enabled && token.require_task_approval && token.agent_task_role !== "assistant_only" ? (
+                              <Badge variant="outline">{t("逐单审批")}</Badge>
+                            ) : null}
                             <code className="font-mono text-caption text-muted-foreground">{token.token_hint}</code>
                             {!token.enabled ? (
                               <Badge variant="outline">{t("已停用")}</Badge>
@@ -997,6 +1115,62 @@ export default function AgentConnection({
               </Field>
 
               <div className="flex flex-col gap-2">
+                <span className="text-sm font-medium text-foreground">{t("快捷权限档位")}</span>
+                <div className="grid grid-cols-2 gap-2">
+                  {([
+                    {
+                      id: "readonly" as const,
+                      title: t("只读观察"),
+                      desc: t("仅搜索与读取，不改文件"),
+                      disabled: !globalAllows.search && !globalAllows.read,
+                    },
+                    {
+                      id: "assistant" as const,
+                      title: t("项目助理"),
+                      desc: t("零写权限，看进度与提建议"),
+                      disabled: !globalAllows.agent_tasks_read,
+                    },
+                    {
+                      id: "controlled" as const,
+                      title: t("受控协作"),
+                      desc: t("可派单与答复，审方案/验收由你拍板"),
+                      disabled: !globalAllows.agent_tasks_write,
+                    },
+                    {
+                      id: "full" as const,
+                      title: t("全能开发"),
+                      desc: t("完整协作与沙箱命令，高风险仍需审批"),
+                      disabled: !globalAllows.agent_tasks_write,
+                    },
+                  ]).map((preset) => {
+                    const isCurrent = activePreset(editor) === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        disabled={preset.disabled}
+                        onClick={() => applyTokenPreset(preset.id)}
+                        className={cn(
+                          "flex flex-col gap-0.5 rounded-md border px-3 py-2 text-left transition-colors",
+                          preset.disabled
+                            ? "cursor-not-allowed opacity-50"
+                            : "cursor-pointer hover:bg-accent/50",
+                          isCurrent
+                            ? "border-primary bg-primary/8"
+                            : "border-border bg-transparent",
+                        )}
+                      >
+                        <span className="text-xs font-medium text-foreground">{preset.title}</span>
+                        <span className="text-[11px] leading-[15px] text-muted-foreground">
+                          {preset.desc}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-2">
                 <span className="text-sm font-medium text-foreground">{t("允许的操作（受控全局权限）")}</span>
                 <div className="grid grid-cols-2 gap-2.5">
                   {([
@@ -1004,7 +1178,7 @@ export default function AgentConnection({
                     ["read", t("读取与列目录"), globalAllows.read],
                     ["write", t("写入与建目录"), globalAllows.write],
                     ...(execSupported ? [["exec", t("执行本机命令"), globalAllows.exec] as const] : []),
-                    ["agent_tasks", t("派发协作任务"), globalAllows.agent_tasks],
+                    ["agent_tasks", t("Agent 任务协作"), globalAllows.agent_tasks_read],
                   ] as const).map(([key, label, globalOn]) => {
                     const checkedValue = Boolean(editor.scopes[key]);
                     const rowContent = (
@@ -1023,7 +1197,32 @@ export default function AgentConnection({
                           disabled={!globalOn}
                           onCheckedChange={(checked) => {
                             if (!globalOn) return;
-                            setEditor(prev => prev ? { ...prev, scopes: { ...prev.scopes, [key]: checked } } : null);
+                            setEditor((prev) => {
+                              if (!prev) return null;
+                              const nextScopes = { ...prev.scopes, [key]: checked };
+                              let nextRole = prev.agentTaskRole;
+                              let nextRequireApproval = prev.requireTaskApproval;
+                              if (key === "agent_tasks" && checked) {
+                                if (globalAllows.read) nextScopes.read = true;
+                                if (!nextScopes.write || !globalAllows.agent_tasks_write) {
+                                  nextRole = "assistant_only";
+                                  nextRequireApproval = false;
+                                }
+                              }
+                              if (key === "write" && !checked && nextScopes.agent_tasks && nextRole !== "assistant_only") {
+                                nextRole = "assistant_only";
+                                nextRequireApproval = false;
+                              }
+                              if (key === "read" && !checked && nextScopes.agent_tasks) {
+                                nextScopes.agent_tasks = false;
+                              }
+                              return {
+                                ...prev,
+                                scopes: nextScopes,
+                                agentTaskRole: nextRole,
+                                requireTaskApproval: nextRequireApproval,
+                              };
+                            });
                           }}
                         />
                       </label>
@@ -1035,7 +1234,7 @@ export default function AgentConnection({
                           <TooltipTrigger asChild>{rowContent}</TooltipTrigger>
                           <TooltipContent>
                             {key === "agent_tasks"
-                              ? t("需先开启本地读写权限，并保持本机 Agent 协作处于开启状态")
+                              ? t("需先开启本地读取权限，并保持本机 Agent 协作处于开启状态")
                               : t("需先在「权限」开启总开关")}
                           </TooltipContent>
                         </Tooltip>
@@ -1044,6 +1243,70 @@ export default function AgentConnection({
                     return rowContent;
                   })}
                 </div>
+
+                {globalAllows.agent_tasks_read && editor.scopes.agent_tasks ? (
+                  <div className="flex flex-col gap-3 rounded-md border bg-muted/25 p-3">
+                    <Field className="gap-1.5">
+                      <FieldLabel htmlFor="token-collab-role">{t("协作角色")}</FieldLabel>
+                      <Select
+                        value={editor.agentTaskRole}
+                        onValueChange={(value) => {
+                          const role = value as AgentTaskRole;
+                          setEditor((prev) => {
+                            if (!prev) return null;
+                            const nextScopes = { ...prev.scopes };
+                            if (role !== "assistant_only") {
+                              if (globalAllows.read) nextScopes.read = true;
+                              if (globalAllows.write) nextScopes.write = true;
+                            }
+                            return {
+                              ...prev,
+                              scopes: nextScopes,
+                              agentTaskRole: role,
+                              requireTaskApproval: role === "assistant_only" ? false : prev.requireTaskApproval,
+                            };
+                          });
+                        }}
+                      >
+                        <SelectTrigger id="token-collab-role" className="w-full">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectGroup>
+                            <SelectItem value="assistant_only">
+                              {t("项目助理 · 仅查看、巡检与提建议（无需写权限）")}
+                            </SelectItem>
+                            <SelectItem value="dispatch_only" disabled={!globalAllows.agent_tasks_write}>
+                              {t("受控派单 · 可派单与答复，审方案与验收需本机确认")}
+                            </SelectItem>
+                            <SelectItem value="full_collab" disabled={!globalAllows.agent_tasks_write}>
+                              {t("完整协作 · 可派单、审方案、验收与更换执行者")}
+                            </SelectItem>
+                          </SelectGroup>
+                        </SelectContent>
+                      </Select>
+                    </Field>
+
+                    {editor.agentTaskRole !== "assistant_only" ? (
+                      <label className="flex cursor-pointer items-center justify-between gap-3 rounded-md border bg-background/60 px-3 py-2 text-sm">
+                        <div className="flex min-w-0 flex-col gap-0.5">
+                          <span className="text-xs font-medium text-foreground">
+                            {t("强制此令牌派单逐单审批入箱")}
+                          </span>
+                          <span className="text-[11px] text-muted-foreground">
+                            {t("即使全局设为直接入箱，此令牌发来的任务仍需你逐单确认。")}
+                          </span>
+                        </div>
+                        <Switch
+                          checked={editor.requireTaskApproval}
+                          onCheckedChange={(checked) =>
+                            setEditor((prev) => (prev ? { ...prev, requireTaskApproval: checked } : null))
+                          }
+                        />
+                      </label>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
 
               <Field className="gap-2">
