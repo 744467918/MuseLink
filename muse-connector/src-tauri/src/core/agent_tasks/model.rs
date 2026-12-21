@@ -846,6 +846,10 @@ pub(crate) fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
+pub(crate) fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 pub(crate) fn deserialize_max_handoffs<'de, D>(deserializer: D) -> Result<u32, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -908,6 +912,8 @@ pub struct TaskRecord {
     pub space_id: String,
     pub token_id: String,
     pub token_label: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub token_rotation_epoch: u64,
     pub spec: TaskSpec,
     pub spec_hash: String,
     pub status: AgentTaskStatus,

@@ -38,6 +38,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTokenScopes {
     pub search: bool,
@@ -97,6 +101,8 @@ pub struct AgentTokenRecord {
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used_at: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub rotation_epoch: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -606,6 +612,7 @@ pub(crate) fn migrate_legacy_record(legacy_secret: &str) -> LoadedAgentToken {
             roots: None,
             created_at: now_iso(),
             last_used_at: None,
+            rotation_epoch: 0,
         },
         digest,
     }
@@ -632,6 +639,7 @@ mod tests {
             roots: None,
             created_at: now_iso(),
             last_used_at: None,
+            rotation_epoch: 0,
         }
     }
 

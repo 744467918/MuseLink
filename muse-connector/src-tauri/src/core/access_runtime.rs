@@ -961,6 +961,7 @@ impl AccessRuntime {
             roots,
             created_at: now_iso(),
             last_used_at: None,
+            rotation_epoch: 0,
         };
         let mut next = active.tokens.clone();
         next.push(LoadedAgentToken {
@@ -1096,7 +1097,7 @@ impl AccessRuntime {
         global_exec_enabled: bool,
         protect: impl FnOnce(&str),
     ) -> Result<IssuedAgentToken, String> {
-        self.rotate_agent_token_and_reconcile(id, global_exec_enabled, protect, || {})
+        self.rotate_agent_token_and_reconcile(id, global_exec_enabled, protect, |_| {})
     }
 
     pub(crate) fn rotate_agent_token_and_reconcile(
@@ -1104,10 +1105,10 @@ impl AccessRuntime {
         id: &str,
         global_exec_enabled: bool,
         protect: impl FnOnce(&str),
-        on_committed: impl FnOnce(),
+        on_committed: impl FnOnce(u64),
     ) -> Result<IssuedAgentToken, String> {
         let _requests = self.legacy_requests.write().unwrap();
-        let issued = {
+        let (issued, new_rotation_epoch) = {
             let mut active = self.active.write().unwrap();
             let mut next = active.tokens.clone();
             let Some(entry) = next.iter_mut().find(|item| item.record.id == id) else {
@@ -1121,8 +1122,10 @@ impl AccessRuntime {
             let (secret, token_hash, digest, token_hint) = agent_tokens::generate_secret();
             entry.record.token_hash = token_hash;
             entry.record.token_hint = token_hint;
+            entry.record.rotation_epoch = entry.record.rotation_epoch.saturating_add(1);
             entry.digest = digest;
             let updated_record = entry.record.clone();
+            let new_rotation_epoch = updated_record.rotation_epoch;
             agent_tokens::save_store(&self.agent_tokens_path, &next).map_err(|_| {
                 crate::profile::msg(
                     "无法轮换 Agent 令牌，原令牌仍有效",
@@ -1141,12 +1144,15 @@ impl AccessRuntime {
             active.tokens_version = active.tokens_version.wrapping_add(1);
             self.invalidate_search(&mut active);
             let view = self.build_token_view(&active, &updated_record, global_exec_enabled);
-            IssuedAgentToken {
-                token: view,
-                secret,
-            }
+            (
+                IssuedAgentToken {
+                    token: view,
+                    secret,
+                },
+                new_rotation_epoch,
+            )
         };
-        on_committed();
+        on_committed(new_rotation_epoch);
         Ok(issued)
     }
 
@@ -1291,6 +1297,61 @@ impl AccessRuntime {
             .iter()
             .find(|item| item.record.enabled && item.record.id == token_id)
             .map(|item| AgentPrincipal::from_record(&item.record))
+    }
+
+    pub(crate) fn token_rotation_epoch(&self, token_id: &str) -> u64 {
+        let active = self.active.read().unwrap();
+        active
+            .tokens
+            .iter()
+            .find(|item| item.record.id == token_id)
+            .map(|item| item.record.rotation_epoch)
+            .unwrap_or(0)
+    }
+
+    /// 检查给定 `token_id` 当前是否已丧失协作任务活跃资格（已撤销、已停用、或已关闭读写/协作权限）。
+    /// 当令牌库损坏或处于阻断态时返回 `None`，避免因配置读取失败误取消合法任务。
+    pub(crate) fn token_task_revocation_reason(&self, token_id: &str) -> Option<&'static str> {
+        self.token_task_revocation_reason_for_epoch(token_id, None)
+    }
+
+    /// 检查归属于 `token_id` 且创建于 `task_rotation_epoch` 的任务当前是否应撤销（包含令牌轮换代次落后）。
+    /// 当令牌库损坏或处于阻断态时返回 `None`，避免因配置读取失败误取消合法任务。
+    pub(crate) fn token_task_revocation_reason_for_task(
+        &self,
+        token_id: &str,
+        task_rotation_epoch: u64,
+    ) -> Option<&'static str> {
+        self.token_task_revocation_reason_for_epoch(token_id, Some(task_rotation_epoch))
+    }
+
+    fn token_task_revocation_reason_for_epoch(
+        &self,
+        token_id: &str,
+        task_rotation_epoch: Option<u64>,
+    ) -> Option<&'static str> {
+        let active = self.active.read().unwrap();
+        if active.blocked || active.store_state == "invalid" {
+            return None;
+        }
+        let Some(item) = active.tokens.iter().find(|item| item.record.id == token_id) else {
+            return Some("token revoked");
+        };
+        if !item.record.enabled {
+            return Some("token disabled");
+        }
+        if !(item.record.scopes.read && item.record.scopes.write) {
+            return Some("read/write scope disabled");
+        }
+        if !item.record.scopes.agent_tasks {
+            return Some("agent_tasks scope disabled");
+        }
+        if let Some(task_epoch) = task_rotation_epoch
+            && task_epoch < item.record.rotation_epoch
+        {
+            return Some("token rotated");
+        }
+        None
     }
 
     #[cfg(test)]

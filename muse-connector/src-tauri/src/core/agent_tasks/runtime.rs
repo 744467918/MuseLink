@@ -48,7 +48,7 @@ use super::model::{
     TaskSpaceSummary, VerificationRun, WorkerIdentity, WorkspaceMode, sanitize_multiline,
     sanitize_single_line, truncate_utf8_bytes,
 };
-use super::store::{EventsUndo, IdempotencyEntry, TaskStore};
+use super::store::{EventsUndo, IdempotencyEntry, PendingTaskRevocation, TaskStore};
 use super::trash;
 
 pub const MAX_TASK_WAIT_MS: u64 = 25_000;
@@ -79,6 +79,12 @@ impl TaskError {
             | Self::Internal(m) => m,
             Self::NotFound => "task not found",
         }
+    }
+}
+
+impl std::fmt::Display for TaskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
     }
 }
 
@@ -294,10 +300,33 @@ type ArchivedBytesCacheEntry = (Vec<(String, Option<PathBuf>)>, std::time::Insta
 
 const ARCHIVED_BYTES_CACHE_TTL: Duration = Duration::from_secs(60);
 
+struct PendingRevocationLedger {
+    /// 是否已与磁盘 `pending-revocations.json` 完成至少一次成功加载同步。
+    /// 为 `false` 时严禁使用内存快照覆盖磁盘文件，防止启动时暂不可读/损坏的既有记录被覆盖丢失。
+    synced_from_disk: bool,
+    last_load_error: Option<String>,
+    /// 以 `(task_id, token_id)` 为键，避免同一启动漏载任务被多个待核验令牌互相覆盖。
+    entries: HashMap<(String, String), PendingTaskRevocation>,
+}
+
+impl PendingRevocationLedger {
+    fn sorted_entries(&self) -> Vec<PendingTaskRevocation> {
+        let mut list: Vec<PendingTaskRevocation> = self.entries.values().cloned().collect();
+        list.sort_by(|a, b| {
+            a.task_id
+                .cmp(&b.task_id)
+                .then_with(|| a.token_id.cmp(&b.token_id))
+        });
+        list
+    }
+}
+
 pub struct AgentTaskRuntime {
     store: TaskStore,
     access: Arc<AccessRuntime>,
     state: Mutex<RuntimeState>,
+    /// 持久化待补偿撤销账本（独立于 `state` 锁，严禁与 `state` 嵌套加锁）。
+    pending_revocations: Mutex<PendingRevocationLedger>,
     archived_bytes_cache: Mutex<Option<ArchivedBytesCacheEntry>>,
     handoff_writer: Mutex<()>,
     changed: Condvar,
@@ -364,10 +393,26 @@ impl AgentTaskRuntime {
         let committed_baselines = baselines.clone();
         let committed_idempotency = idempotency.clone();
         let committed_short_code_seq = short_code_seq;
+        let pending_revocations = match store.load_pending_revocations() {
+            Ok(list) => PendingRevocationLedger {
+                synced_from_disk: true,
+                last_load_error: None,
+                entries: list
+                    .into_iter()
+                    .map(|entry| ((entry.task_id.clone(), entry.token_id.clone()), entry))
+                    .collect(),
+            },
+            Err(err) => PendingRevocationLedger {
+                synced_from_disk: false,
+                last_load_error: Some(err),
+                entries: HashMap::new(),
+            },
+        };
         let (events_tx, _) = watch::channel(change_seq);
         let runtime = Arc::new(Self {
             store,
             access,
+            pending_revocations: Mutex::new(pending_revocations),
             archived_bytes_cache: Mutex::new(None),
             handoff_writer: Mutex::new(()),
             state: Mutex::new(RuntimeState {
@@ -669,13 +714,7 @@ impl AgentTaskRuntime {
             })
             .collect();
 
-        let mut pending_approvals: Vec<TaskApprovalView> = st
-            .tasks
-            .values()
-            .filter(|t| t.status == AgentTaskStatus::AwaitingApproval)
-            .map(|t| approval_view_of(t, now_ms))
-            .collect();
-        pending_approvals.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        let pending_approvals = Self::collect_pending_approvals(&st, now_ms);
 
         let archived_space_ids: std::collections::HashSet<&str> = st
             .spaces
@@ -866,10 +905,15 @@ impl AgentTaskRuntime {
     }
 
     fn collect_pending_approvals(st: &RuntimeState, now_ms: i64) -> Vec<TaskApprovalView> {
+        if !st.enabled {
+            return Vec::new();
+        }
         let mut list: Vec<TaskApprovalView> = st
             .tasks
             .values()
-            .filter(|t| t.status == AgentTaskStatus::AwaitingApproval)
+            .filter(|t| {
+                !st.is_effectively_archived(t) && t.status == AgentTaskStatus::AwaitingApproval
+            })
             .map(|t| approval_view_of(t, now_ms))
             .collect();
         list.sort_by(|a, b| a.created_at.cmp(&b.created_at));
@@ -1376,6 +1420,7 @@ impl AgentTaskRuntime {
             (!direct_inbox).then_some(now_ms + (DEFAULT_APPROVAL_TTL_SECS as i64) * 1000);
 
         let short_code = st.allocate_short_code();
+        let token_rotation_epoch = self.access.token_rotation_epoch(&principal.token_id);
         let mut record = TaskRecord {
             previous_attempt: None,
             short_code,
@@ -1405,6 +1450,7 @@ impl AgentTaskRuntime {
             space_id,
             token_id: principal.token_id.clone(),
             token_label: principal.display_label(),
+            token_rotation_epoch,
             spec,
             spec_hash,
             status: initial_status,
@@ -1849,11 +1895,21 @@ impl AgentTaskRuntime {
         reason: Option<&str>,
     ) -> Result<AgentTaskStatusView, TaskError> {
         let mut st = self.current_state();
-        let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
+        let Some(record) = st.tasks.get(task_id) else {
+            return Err(TaskError::NotFound);
+        };
         if record.status != AgentTaskStatus::AwaitingApproval {
             return Err(TaskError::Conflict(
                 "task is not awaiting approval".to_owned(),
             ));
+        }
+        if approve {
+            if !st.enabled {
+                return Err(TaskError::Conflict("agent tasks are disabled".to_owned()));
+            }
+            if st.is_effectively_archived(record) {
+                return Err(TaskError::Conflict("task or space is archived".to_owned()));
+            }
         }
         let now = now_iso();
         if approve {
@@ -1883,6 +1939,7 @@ impl AgentTaskRuntime {
             );
             self.record_initial_block(record);
         } else {
+            let record = st.tasks.get_mut(task_id).unwrap();
             let deny_reason = reason
                 .map(|r| sanitize_single_line(r, 200))
                 .filter(|r| !r.is_empty())
@@ -1902,59 +1959,798 @@ impl AgentTaskRuntime {
         self.finish_view(st, task_id)
     }
 
-    /// 令牌紧急停用或轮换时原子撤销该令牌名下所有活跃任务。
-    pub fn revoke_token_tasks(&self, token_id: &str, reason: &str) -> usize {
-        self.revoke_matching(Some(token_id), reason)
+    /// 令牌紧急停用、撤销、轮换或收回协作权限时原子撤销该令牌名下所有活跃任务。
+    /// 若批量落盘失败（例如 Windows 上个别 `meta.json` 被临时占用），自动降级为逐任务隔离落盘
+    /// （不把同批后代拉进同一事务），并将失败的精确 `task_id` 持久化至 `pending-revocations.json`
+    /// 供跨重启与解锁后精确补偿，同时显式返回 `Err`。
+    pub fn revoke_token_tasks(&self, token_id: &str, reason: &str) -> Result<usize, TaskError> {
+        self.revoke_matching(Some(token_id), None, reason)
     }
 
-    pub fn revoke_all_tasks(&self, reason: &str) -> usize {
-        self.revoke_matching(None, reason)
+    /// 令牌轮换时仅撤销旧代次（`token_rotation_epoch < new_rotation_epoch`）活跃任务，
+    /// 避免并发或跨重启补偿时误伤轮换后新建任务。
+    pub fn revoke_rotated_token_tasks(
+        &self,
+        token_id: &str,
+        new_rotation_epoch: u64,
+        reason: &str,
+    ) -> Result<usize, TaskError> {
+        self.revoke_matching(Some(token_id), Some(new_rotation_epoch), reason)
     }
 
-    fn revoke_matching(&self, token: Option<&str>, reason: &str) -> usize {
-        let mut st = self.state.lock().unwrap();
-        let now = now_iso();
-        let (roots, children): (Vec<_>, Vec<_>) = st
-            .tasks
-            .values()
-            .filter(|t| token.is_none_or(|id| t.token_id == id) && t.status.is_active())
-            .map(|t| t.task_id.clone())
-            .partition(|id| {
-                st.tasks[id]
-                    .spec
-                    .depends_on
-                    .iter()
-                    .all(|p| st.tasks.get(p).is_none_or(|t| t.status.is_terminal()))
-            });
-        let count = roots.len() + children.len();
-        if count == 0 {
-            return 0;
+    pub fn revoke_all_tasks(&self, reason: &str) -> Result<usize, TaskError> {
+        self.revoke_matching(None, None, reason)
+    }
+
+    /// 将内存中尚未落盘的待补偿撤销记录与磁盘账本合并持久化（用于正常关闭或更新前收尾）。
+    /// 若磁盘账本当前不可读或格式损坏，绝不覆盖磁盘文件，原样保留并返回 `Err`。
+    pub fn flush_pending_revocations(&self) -> Result<(), String> {
+        let mut guard = self.pending_revocations.lock().unwrap();
+        if guard.entries.is_empty() {
+            return Ok(());
         }
-        // Capture the causal block in the audit timeline. Revocation still
-        // cancels every affected task atomically, including blocked children.
-        for ids in [roots, children] {
-            for id in ids {
-                let t = st.tasks.get_mut(&id).unwrap();
-                t.status = AgentTaskStatus::Cancelled;
-                t.approval_expires_at_ms = None;
-                t.terminal_reason = Some(reason.into());
-                t.updated_at = now.clone();
-                self.push_event(
-                    t,
-                    if token.is_some() {
-                        "revoked_by_token"
-                    } else {
-                        "revoked_all"
-                    },
-                    "system:token_revoke",
-                    Some(t.status),
-                    Some(reason.into()),
-                );
+        self.sync_pending_revocations_locked(&mut guard, true)
+            .map(|_| ())
+    }
+
+    /// 全局幂等对账：处理持久化待补偿撤销账本 + 扫描所有失效令牌及轮换旧代次活跃任务并补偿取消落盘。
+    /// 仅影响活跃任务，不触碰已终结的历史任务（含 `MuseAcked` 结果记录）；
+    /// 令牌库损坏或阻断时不误杀正常任务，但账本中已记录的待撤销任务仍会继续核验与补偿。
+    pub fn reconcile_revoked_tokens(&self) -> Result<usize, TaskError> {
+        self.reconcile_revoked_matching(None)
+    }
+
+    /// 针对单个 `token_id` 的幂等对账（用于该令牌恢复权限/重新启用前的守门，避免误阻断其他正常令牌）。
+    pub fn reconcile_revoked_token(&self, token_id: &str) -> Result<usize, TaskError> {
+        self.reconcile_revoked_matching(Some(token_id))
+    }
+
+    /// 检查针对 `token_id` 是否存在待补偿撤销记录、轮换旧代次活跃任务，或账本文件本身当前不可读/损坏。
+    /// 每次都会复核磁盘账本一致性，确保运行中账本损坏时同样 fail-closed 阻断恢复；
+    /// 账本健康且不包含该令牌或全局撤销记录时，不误阻断未失权的其他正常令牌。
+    pub fn has_pending_revocations_for(&self, token_id: &str) -> bool {
+        let ledger_needs_reconcile = {
+            let mut guard = self.pending_revocations.lock().unwrap();
+            let sync_err = self
+                .sync_pending_revocations_locked(&mut guard, true)
+                .is_err();
+            sync_err
+                || !guard.synced_from_disk
+                || guard
+                    .entries
+                    .values()
+                    .any(|e| e.token_id.is_empty() || e.token_id == token_id)
+        };
+        if ledger_needs_reconcile {
+            return true;
+        }
+        let has_stale_in_memory = {
+            let st = self.state.lock().unwrap();
+            st.tasks.values().any(|t| {
+                t.status.is_active()
+                    && t.token_id == token_id
+                    && self
+                        .access
+                        .token_task_revocation_reason_for_task(&t.token_id, t.token_rotation_epoch)
+                        .is_some()
+            })
+        };
+        if has_stale_in_memory {
+            return true;
+        }
+        if self.access.token_rotation_epoch(token_id) > 0 {
+            match self.reload_unloaded_disk_tasks(Some(token_id)) {
+                Ok(unreadable) => {
+                    if !unreadable.is_empty() {
+                        return true;
+                    }
+                    let st = self.state.lock().unwrap();
+                    return st.tasks.values().any(|t| {
+                        t.status.is_active()
+                            && t.token_id == token_id
+                            && self
+                                .access
+                                .token_task_revocation_reason_for_task(
+                                    &t.token_id,
+                                    t.token_rotation_epoch,
+                                )
+                                .is_some()
+                    });
+                }
+                Err(_) => return true,
             }
-            self.reconcile_dependents_locked(&mut st);
         }
-        let _ = self.finish(st);
-        count
+        false
+    }
+
+    fn merge_max_rotation_epoch(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+        match (a, b) {
+            (Some(ea), Some(eb)) => Some(ea.max(eb)),
+            _ => None,
+        }
+    }
+
+    /// 每次调用均重新校验并读取磁盘 `pending-revocations.json`（不因历史 `synced_from_disk == true` 跳过），
+    /// 与内存中尚未落盘的待补偿项做保守并集合并：
+    /// - 磁盘不可读或 JSON 损坏时：将 `synced_from_disk` 置 `false`，原样保留磁盘文件与内存待补偿项并返回 `Err`；
+    /// - 磁盘正常时：合并磁盘与内存项，若 `flush_mem_only == true` 且内存存在尚未落盘的增量或更严格项，则回写持久化。
+    /// 返回 `Ok(needs_flush)` 表示合并后是否存在未落盘增量。
+    fn sync_pending_revocations_locked(
+        &self,
+        guard: &mut PendingRevocationLedger,
+        flush_mem_only: bool,
+    ) -> Result<bool, String> {
+        match self.store.load_pending_revocations() {
+            Ok(disk_entries) => {
+                let mut disk_map: HashMap<(String, String), PendingTaskRevocation> =
+                    HashMap::with_capacity(disk_entries.len());
+                for entry in disk_entries {
+                    let key = (entry.task_id.clone(), entry.token_id.clone());
+                    disk_map
+                        .entry(key)
+                        .and_modify(|existing| {
+                            if !entry.verify_token_match {
+                                existing.verify_token_match = false;
+                            }
+                            existing.max_rotation_epoch = Self::merge_max_rotation_epoch(
+                                existing.max_rotation_epoch,
+                                entry.max_rotation_epoch,
+                            );
+                        })
+                        .or_insert(entry);
+                }
+                let needs_flush = guard.entries.iter().any(|(k, mem)| match disk_map.get(k) {
+                    None => true,
+                    Some(disk) => {
+                        (!mem.verify_token_match && disk.verify_token_match)
+                            || Self::merge_max_rotation_epoch(
+                                mem.max_rotation_epoch,
+                                disk.max_rotation_epoch,
+                            ) != disk.max_rotation_epoch
+                    }
+                });
+                for (key, entry) in disk_map {
+                    match guard.entries.get_mut(&key) {
+                        Some(existing) => {
+                            if !entry.verify_token_match {
+                                existing.verify_token_match = false;
+                            }
+                            existing.max_rotation_epoch = Self::merge_max_rotation_epoch(
+                                existing.max_rotation_epoch,
+                                entry.max_rotation_epoch,
+                            );
+                        }
+                        None => {
+                            guard.entries.insert(key, entry);
+                        }
+                    }
+                }
+                guard.synced_from_disk = true;
+                guard.last_load_error = None;
+                if flush_mem_only && needs_flush {
+                    let merged = guard.sorted_entries();
+                    self.store.save_pending_revocations(&merged)?;
+                    return Ok(false);
+                }
+                Ok(needs_flush)
+            }
+            Err(err) => {
+                guard.synced_from_disk = false;
+                guard.last_load_error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    fn sync_pending_revocations_from_disk(&self) -> Result<(), String> {
+        let mut guard = self.pending_revocations.lock().unwrap();
+        self.sync_pending_revocations_locked(&mut guard, true)
+            .map(|_| ())
+    }
+
+    fn record_pending_revocations(
+        &self,
+        entries: Vec<PendingTaskRevocation>,
+    ) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.pending_revocations.lock().unwrap();
+        let sync_res = self.sync_pending_revocations_locked(&mut guard, false);
+        for entry in entries {
+            let key = (entry.task_id.clone(), entry.token_id.clone());
+            match guard.entries.get_mut(&key) {
+                Some(existing) => {
+                    // 绝不把已确认归属的精确记录（verify_token_match=false）降级为待核验记录，
+                    // 也绝不收窄已有的轮换代次边界。
+                    let keep_exact = !existing.verify_token_match;
+                    let merged_epoch = Self::merge_max_rotation_epoch(
+                        existing.max_rotation_epoch,
+                        entry.max_rotation_epoch,
+                    );
+                    *existing = entry;
+                    if keep_exact {
+                        existing.verify_token_match = false;
+                    }
+                    existing.max_rotation_epoch = merged_epoch;
+                }
+                None => {
+                    guard.entries.insert(key, entry);
+                }
+            }
+        }
+        if !guard.synced_from_disk {
+            return Err(sync_res
+                .err()
+                .or_else(|| guard.last_load_error.clone())
+                .unwrap_or_else(|| {
+                    "pending revocations ledger could not be loaded from disk; refusing to overwrite"
+                        .to_owned()
+                }));
+        }
+        let snapshot = guard.sorted_entries();
+        self.store.save_pending_revocations(&snapshot)
+    }
+
+    fn clear_pending_revocation_keys(
+        &self,
+        exact_keys: &[(String, String)],
+        cancelled_task_ids: &[String],
+    ) -> Result<(), String> {
+        if exact_keys.is_empty() && cancelled_task_ids.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.pending_revocations.lock().unwrap();
+        let had_mem_only = self.sync_pending_revocations_locked(&mut guard, false)?;
+        let key_set: std::collections::HashSet<&(String, String)> = exact_keys.iter().collect();
+        let cancelled_set: std::collections::HashSet<&str> =
+            cancelled_task_ids.iter().map(String::as_str).collect();
+        let would_remove = guard
+            .entries
+            .keys()
+            .any(|k| key_set.contains(k) || cancelled_set.contains(k.0.as_str()));
+        if !would_remove && !had_mem_only {
+            return Ok(());
+        }
+        let mut next_entries: Vec<PendingTaskRevocation> = guard
+            .entries
+            .iter()
+            .filter(|(k, _)| !key_set.contains(k) && !cancelled_set.contains(k.0.as_str()))
+            .map(|(_, v)| v.clone())
+            .collect();
+        next_entries.sort_by(|a, b| {
+            a.task_id
+                .cmp(&b.task_id)
+                .then_with(|| a.token_id.cmp(&b.token_id))
+        });
+        self.store.save_pending_revocations(&next_entries)?;
+        guard
+            .entries
+            .retain(|k, _| !key_set.contains(k) && !cancelled_set.contains(k.0.as_str()));
+        Ok(())
+    }
+
+    /// 若 `task_id` 因启动时 `meta.json` 被独占占用而未加载进内存，主动重读磁盘单条任务：
+    /// - `Ok(true)`：任务已在内存（或已成功重载进内存）；
+    /// - `Ok(false)`：任务文件在磁盘上已不存在（已彻底删除，可清理账本）；
+    /// - `Err(_)`：文件仍被占用或损坏，绝不可视为“无残留”。
+    fn reload_missing_task_for_revocation(&self, task_id: &str) -> Result<bool, TaskError> {
+        {
+            let st = self.state.lock().unwrap();
+            if st.tasks.contains_key(task_id) {
+                return Ok(true);
+            }
+        }
+        let loaded = self
+            .store
+            .load_single_task(task_id)
+            .map_err(TaskError::Internal)?;
+        let Some((mut record, baseline)) = loaded else {
+            return Ok(false);
+        };
+        let max_logged_seq = self
+            .store
+            .read_events(task_id)
+            .into_iter()
+            .map(|e| e.seq)
+            .max()
+            .unwrap_or(0);
+        if max_logged_seq > record.event_seq {
+            record.event_seq = max_logged_seq;
+        }
+        let mut st = self.state.lock().unwrap();
+        if !st.tasks.contains_key(task_id) {
+            st.change_seq = st.change_seq.max(record.last_change_seq);
+            if let Some(seq) = record.short_code.as_deref().and_then(parse_short_code_seq) {
+                st.short_code_seq = st.short_code_seq.max(seq);
+                st.committed_short_code_seq = st.committed_short_code_seq.max(seq);
+            }
+            if let Some(b) = baseline {
+                st.baselines.insert(task_id.to_owned(), b.clone());
+                st.committed_baselines.insert(task_id.to_owned(), b);
+            }
+            st.committed_tasks
+                .insert(task_id.to_owned(), record.clone());
+            st.tasks.insert(task_id.to_owned(), record);
+        }
+        Ok(true)
+    }
+
+    /// 扫描磁盘 `tasks/` 目录，尝试把启动时因独占占用漏载且不在内存中的任务重载进内存。
+    /// 返回仍无法读取的 `(task_id, error_msg)` 列表；在按单令牌对账时跳过已明确登记归属其他令牌的账本项。
+    fn reload_unloaded_disk_tasks(
+        &self,
+        exclude_other_known_token: Option<&str>,
+    ) -> Result<Vec<(String, String)>, String> {
+        let disk_ids = self.store.list_disk_task_ids()?;
+        let missing_ids: Vec<String> = {
+            let st = self.state.lock().unwrap();
+            disk_ids
+                .into_iter()
+                .filter(|id| !st.tasks.contains_key(id))
+                .collect()
+        };
+        if missing_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let known_other_ids: std::collections::HashSet<String> = if let Some(target_token) =
+            exclude_other_known_token
+        {
+            let guard = self.pending_revocations.lock().unwrap();
+            guard
+                .entries
+                .values()
+                .filter(|e| {
+                    !e.verify_token_match && !e.token_id.is_empty() && e.token_id != target_token
+                })
+                .map(|e| e.task_id.clone())
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+        let mut unreadable = Vec::new();
+        for id in missing_ids {
+            if known_other_ids.contains(&id) {
+                continue;
+            }
+            if let Err(err) = self.reload_missing_task_for_revocation(&id) {
+                unreadable.push((id, err.message().to_owned()));
+            }
+        }
+        Ok(unreadable)
+    }
+
+    fn collect_pending_revocations_for(
+        &self,
+        filter_token: Option<&str>,
+    ) -> (
+        Vec<PendingTaskRevocation>,
+        Vec<(String, String)>,
+        Vec<String>,
+    ) {
+        let pending_entries: Vec<PendingTaskRevocation> = {
+            let guard = self.pending_revocations.lock().unwrap();
+            let mut list: Vec<PendingTaskRevocation> = guard
+                .entries
+                .values()
+                .filter(|e| filter_token.is_none_or(|id| e.token_id.is_empty() || e.token_id == id))
+                .cloned()
+                .collect();
+            list.sort_by(|a, b| {
+                a.task_id
+                    .cmp(&b.task_id)
+                    .then_with(|| a.token_id.cmp(&b.token_id))
+            });
+            list
+        };
+        let mut active_targets = Vec::new();
+        let mut resolved_keys = Vec::new();
+        let mut load_errors = Vec::new();
+        for entry in pending_entries {
+            let key = (entry.task_id.clone(), entry.token_id.clone());
+            match self.reload_missing_task_for_revocation(&entry.task_id) {
+                Ok(false) => resolved_keys.push(key),
+                Ok(true) => {
+                    let action = {
+                        let st = self.state.lock().unwrap();
+                        match st.tasks.get(&entry.task_id) {
+                            None => None,
+                            Some(t) if !t.status.is_active() => None,
+                            Some(t)
+                                if entry.verify_token_match
+                                    && !entry.token_id.is_empty()
+                                    && t.token_id != entry.token_id =>
+                            {
+                                None
+                            }
+                            Some(t)
+                                if entry.max_rotation_epoch.is_some_and(|max_epoch| {
+                                    t.token_rotation_epoch >= max_epoch
+                                }) =>
+                            {
+                                None
+                            }
+                            Some(t) => Some(t.token_id.clone()),
+                        }
+                    };
+                    if let Some(real_token_id) = action {
+                        let mut concrete = entry;
+                        concrete.token_id = real_token_id;
+                        concrete.verify_token_match = false;
+                        active_targets.push(concrete);
+                    } else {
+                        resolved_keys.push(key);
+                    }
+                }
+                Err(err) => load_errors.push(format!("{}: {}", entry.task_id, err.message())),
+            }
+        }
+        (active_targets, resolved_keys, load_errors)
+    }
+
+    fn combine_revocation_errors(errors: Vec<String>) -> Option<TaskError> {
+        if errors.is_empty() {
+            None
+        } else {
+            Some(TaskError::Internal(errors.join("; ")))
+        }
+    }
+
+    fn reconcile_revoked_matching(&self, filter_token: Option<&str>) -> Result<usize, TaskError> {
+        let mut errors = Vec::new();
+        if let Err(err) = self.sync_pending_revocations_from_disk() {
+            errors.push(format!("failed to load pending-revocations ledger: {err}"));
+        }
+
+        match self.reload_unloaded_disk_tasks(filter_token) {
+            Ok(unreadable) => {
+                for (id, err) in unreadable {
+                    errors.push(format!("failed to reload unloaded task {id}: {err}"));
+                }
+            }
+            Err(err) => errors.push(err),
+        }
+
+        let (mut targets, resolved_keys, load_errors) =
+            self.collect_pending_revocations_for(filter_token);
+        for err in load_errors {
+            errors.push(format!("failed to reload pending revocation task {err}"));
+        }
+        if let Err(err) = self.clear_pending_revocation_keys(&resolved_keys, &[]) {
+            errors.push(format!(
+                "failed to clear resolved pending revocations: {err}"
+            ));
+        }
+
+        let mut seen: std::collections::HashSet<String> =
+            targets.iter().map(|t| t.task_id.clone()).collect();
+        {
+            let st = self.state.lock().unwrap();
+            let mut extra: Vec<PendingTaskRevocation> = st
+                .tasks
+                .values()
+                .filter(|t| {
+                    t.status.is_active()
+                        && filter_token.is_none_or(|id| t.token_id == id)
+                        && !seen.contains(&t.task_id)
+                })
+                .filter_map(|t| {
+                    self.access
+                        .token_task_revocation_reason_for_task(&t.token_id, t.token_rotation_epoch)
+                        .map(|reason| PendingTaskRevocation {
+                            task_id: t.task_id.clone(),
+                            token_id: t.token_id.clone(),
+                            reason: reason.to_owned(),
+                            event_kind: "revoked_by_token".to_owned(),
+                            verify_token_match: false,
+                            max_rotation_epoch: (reason == "token rotated")
+                                .then(|| self.access.token_rotation_epoch(&t.token_id)),
+                        })
+                })
+                .collect();
+            extra.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+            for entry in extra {
+                seen.insert(entry.task_id.clone());
+                targets.push(entry);
+            }
+        }
+
+        let cancelled = if targets.is_empty() {
+            0
+        } else {
+            match self.revoke_target_list(targets) {
+                Ok(count) => count,
+                Err(err) => {
+                    errors.push(err.message().to_owned());
+                    0
+                }
+            }
+        };
+
+        if let Some(err) = Self::combine_revocation_errors(errors) {
+            Err(err)
+        } else {
+            Ok(cancelled)
+        }
+    }
+
+    fn revoke_matching(
+        &self,
+        token: Option<&str>,
+        max_rotation_epoch: Option<u64>,
+        reason: &str,
+    ) -> Result<usize, TaskError> {
+        let mut errors = Vec::new();
+        if let Err(err) = self.sync_pending_revocations_from_disk() {
+            errors.push(format!("failed to load pending-revocations ledger: {err}"));
+        }
+
+        let event_kind = if token.is_some() {
+            "revoked_by_token"
+        } else {
+            "revoked_all"
+        };
+
+        // 先扫描磁盘上不在内存中的任务：
+        // - 若已解锁则立刻重载进内存，进入下方正常撤销集合；
+        // - 若仍被占用而无法判定归属，则按 (task_id, target_token_id, verify_token_match=true)
+        //   记入持久化账本，确保解锁或跨重启后按真实归属精准补偿，绝不漏掉启动漏载任务。
+        match self.reload_unloaded_disk_tasks(token) {
+            Ok(unreadable) if !unreadable.is_empty() => {
+                let mut deferred = Vec::with_capacity(unreadable.len());
+                for (id, err) in unreadable {
+                    errors.push(format!("failed to reload unloaded task {id}: {err}"));
+                    deferred.push(PendingTaskRevocation {
+                        task_id: id,
+                        token_id: token.unwrap_or_default().to_owned(),
+                        reason: reason.to_owned(),
+                        event_kind: event_kind.to_owned(),
+                        verify_token_match: true,
+                        max_rotation_epoch,
+                    });
+                }
+                if let Err(err) = self.record_pending_revocations(deferred) {
+                    errors.push(format!(
+                        "failed to record deferred unloaded task revocation(s): {err}"
+                    ));
+                }
+            }
+            Ok(_) => {}
+            Err(err) => errors.push(err),
+        }
+
+        let (mut targets, resolved_keys, load_errors) = self.collect_pending_revocations_for(token);
+        for err in load_errors {
+            errors.push(format!("failed to reload pending revocation task {err}"));
+        }
+        if let Err(err) = self.clear_pending_revocation_keys(&resolved_keys, &[]) {
+            errors.push(format!(
+                "failed to clear resolved pending revocations: {err}"
+            ));
+        }
+
+        let mut seen: std::collections::HashSet<String> =
+            targets.iter().map(|t| t.task_id.clone()).collect();
+        {
+            let st = self.state.lock().unwrap();
+            let mut extra: Vec<PendingTaskRevocation> = st
+                .tasks
+                .values()
+                .filter(|t| {
+                    token.is_none_or(|id| t.token_id == id)
+                        && t.status.is_active()
+                        && max_rotation_epoch
+                            .is_none_or(|max_epoch| t.token_rotation_epoch < max_epoch)
+                        && !seen.contains(&t.task_id)
+                })
+                .map(|t| PendingTaskRevocation {
+                    task_id: t.task_id.clone(),
+                    token_id: t.token_id.clone(),
+                    reason: reason.to_owned(),
+                    event_kind: event_kind.to_owned(),
+                    verify_token_match: false,
+                    max_rotation_epoch,
+                })
+                .collect();
+            extra.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+            for entry in extra {
+                seen.insert(entry.task_id.clone());
+                targets.push(entry);
+            }
+        }
+
+        let cancelled = if targets.is_empty() {
+            0
+        } else {
+            match self.revoke_target_list(targets) {
+                Ok(count) => count,
+                Err(err) => {
+                    errors.push(err.message().to_owned());
+                    0
+                }
+            }
+        };
+
+        if let Some(err) = Self::combine_revocation_errors(errors) {
+            Err(err)
+        } else {
+            Ok(cancelled)
+        }
+    }
+
+    fn revoke_target_list(&self, targets: Vec<PendingTaskRevocation>) -> Result<usize, TaskError> {
+        let mut deduped: HashMap<String, PendingTaskRevocation> = HashMap::new();
+        for entry in targets {
+            deduped.entry(entry.task_id.clone()).or_insert(entry);
+        }
+        let ordered: Vec<PendingTaskRevocation> = {
+            let st = self.state.lock().unwrap();
+            let (mut roots, mut children): (
+                Vec<PendingTaskRevocation>,
+                Vec<PendingTaskRevocation>,
+            ) = deduped
+                .into_values()
+                .filter(|e| {
+                    st.tasks
+                        .get(&e.task_id)
+                        .is_some_and(|t| t.status.is_active())
+                })
+                .partition(|e| {
+                    st.tasks[&e.task_id]
+                        .spec
+                        .depends_on
+                        .iter()
+                        .all(|p| st.tasks.get(p).is_none_or(|t| t.status.is_terminal()))
+                });
+            roots.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+            children.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+            roots.extend(children);
+            roots
+        };
+        let count = ordered.len();
+        if count == 0 {
+            return Ok(0);
+        }
+        let all_ids: Vec<String> = ordered.iter().map(|e| e.task_id.clone()).collect();
+
+        // Fast path: cancel all affected tasks atomically in a single flush.
+        let batch_err = {
+            let mut st = self.state.lock().unwrap();
+            let now = now_iso();
+            let (roots, children): (Vec<_>, Vec<_>) = ordered.iter().cloned().partition(|e| {
+                st.tasks.get(&e.task_id).is_some_and(|t| {
+                    t.spec
+                        .depends_on
+                        .iter()
+                        .all(|p| st.tasks.get(p).is_none_or(|dep| dep.status.is_terminal()))
+                })
+            });
+            // Capture the causal block in the audit timeline. Revocation still
+            // cancels every affected task atomically, including blocked children.
+            for group in [roots, children] {
+                for entry in group {
+                    let Some(t) = st.tasks.get_mut(&entry.task_id) else {
+                        continue;
+                    };
+                    if !t.status.is_active() {
+                        continue;
+                    }
+                    t.status = AgentTaskStatus::Cancelled;
+                    t.approval_expires_at_ms = None;
+                    t.terminal_reason = Some(entry.reason.clone());
+                    t.updated_at = now.clone();
+                    self.push_event(
+                        t,
+                        &entry.event_kind,
+                        "system:token_revoke",
+                        Some(t.status),
+                        Some(entry.reason),
+                    );
+                }
+                self.reconcile_dependents_locked(&mut st);
+            }
+            self.finish(st).err()
+        };
+
+        let Some(first_err) = batch_err else {
+            self.clear_pending_revocation_keys(&[], &all_ids)
+                .map_err(|e| {
+                    TaskError::Internal(format!(
+                        "cancelled {count} task(s), but failed to clear pending-revocations ledger: {e}"
+                    ))
+                })?;
+            return Ok(count);
+        };
+
+        // Degraded path: flush rolled back the whole batch because one or more task
+        // files could not be replaced. Persist each target task strictly in isolation
+        // (without pulling sibling/descendant targets into the same transaction via
+        // dependency propagation) so a locked child/grandchild never rolls back a
+        // writable ancestor, then record failed targets in pending-revocations.json.
+        let target_set: std::collections::HashSet<String> = all_ids.iter().cloned().collect();
+        let mut succeeded_ids = Vec::new();
+        let mut failed_entries = Vec::new();
+        let mut last_err = first_err;
+        for entry in ordered {
+            let mut st = self.state.lock().unwrap();
+            let Some(t) = st.tasks.get_mut(&entry.task_id) else {
+                continue;
+            };
+            if !t.status.is_active() {
+                succeeded_ids.push(entry.task_id);
+                continue;
+            }
+            let now = now_iso();
+            t.status = AgentTaskStatus::Cancelled;
+            t.approval_expires_at_ms = None;
+            t.terminal_reason = Some(entry.reason.clone());
+            t.updated_at = now;
+            self.push_event(
+                t,
+                &entry.event_kind,
+                "system:token_revoke",
+                Some(t.status),
+                Some(entry.reason.clone()),
+            );
+            match self.finish_without_reconcile(st) {
+                Ok(()) => succeeded_ids.push(entry.task_id),
+                Err(err) => {
+                    failed_entries.push(entry);
+                    last_err = err;
+                }
+            }
+        }
+
+        // Reconcile any external dependents outside this target batch without risking
+        // rollback of already-persisted cancellations above.
+        if !succeeded_ids.is_empty() {
+            let mut st = self.state.lock().unwrap();
+            let has_external_dependent = st.tasks.values().any(|t| {
+                !target_set.contains(&t.task_id)
+                    && t.status.is_active()
+                    && t.spec
+                        .depends_on
+                        .iter()
+                        .any(|dep| succeeded_ids.iter().any(|s| s == dep))
+            });
+            if has_external_dependent {
+                self.reconcile_dependents_locked(&mut st);
+                let _ = self.finish(st);
+            }
+        }
+
+        let clear_err = self
+            .clear_pending_revocation_keys(&[], &succeeded_ids)
+            .err();
+        if failed_entries.is_empty() {
+            if let Some(err) = clear_err {
+                return Err(TaskError::Internal(format!(
+                    "cancelled {count} task(s), but failed to clear pending-revocations ledger: {err}"
+                )));
+            }
+            Ok(count)
+        } else {
+            let failed_ids: Vec<String> =
+                failed_entries.iter().map(|e| e.task_id.clone()).collect();
+            let ledger_err = self.record_pending_revocations(failed_entries).err();
+            let mut notes = Vec::new();
+            if let Some(e) = clear_err {
+                notes.push(format!("failed to clear resolved ledger entries: {e}"));
+            }
+            if let Some(e) = ledger_err {
+                notes.push(format!("failed to persist pending-revocations ledger: {e}"));
+            }
+            let suffix = if notes.is_empty() {
+                String::new()
+            } else {
+                format!("; {}", notes.join("; "))
+            };
+            Err(TaskError::Internal(format!(
+                "failed to persist cancellation for {} active task(s) ({}): {last_err}{suffix}",
+                failed_ids.len(),
+                failed_ids.join(", ")
+            )))
+        }
     }
 
     // ---------- Local MCP Worker Operations ----------
@@ -3534,7 +4330,13 @@ impl AgentTaskRuntime {
     }
 
     fn bump_locked(&self, st: &mut RuntimeState) {
-        self.reconcile_dependents_locked(st);
+        self.bump_locked_inner(st, true);
+    }
+
+    fn bump_locked_inner(&self, st: &mut RuntimeState, reconcile_dependents: bool) {
+        if reconcile_dependents {
+            self.reconcile_dependents_locked(st);
+        }
         let previous = st.change_seq;
         st.pending.previous_cursor = previous;
         for task in st
@@ -3582,6 +4384,15 @@ impl AgentTaskRuntime {
 
     fn finish(&self, mut st: MutexGuard<'_, RuntimeState>) -> Result<(), TaskError> {
         self.bump_locked(&mut st);
+        self.flush(st)
+    }
+
+    /// 供降级逐条撤销路径使用：跳过依赖级联传播，避免把同批中被锁定的后代拉入当前祖先的单条落盘事务。
+    fn finish_without_reconcile(
+        &self,
+        mut st: MutexGuard<'_, RuntimeState>,
+    ) -> Result<(), TaskError> {
+        self.bump_locked_inner(&mut st, false);
         self.flush(st)
     }
 
@@ -4511,7 +5322,9 @@ mod tests {
         assert_eq!(view.status, AgentTaskStatus::Queued);
         assert_eq!(rt.list_tasks_for_mcp(None, None).len(), 1);
 
-        let cancelled = rt.revoke_token_tasks(&principal.token_id, "emergency disable");
+        let cancelled = rt
+            .revoke_token_tasks(&principal.token_id, "emergency disable")
+            .unwrap();
         assert_eq!(cancelled, 1);
 
         let after = rt
@@ -5091,7 +5904,7 @@ mod tests {
         assert!(events.windows(2).all(|pair| pair[1].seq == pair[0].seq + 1));
         let (_, on_disk, _, _) = rt.store.load_all();
         assert_eq!(on_disk[&root.task_id].messages.len(), 8);
-        assert_eq!(rt.revoke_token_tasks(&p.token_id, "disabled"), 3);
+        assert_eq!(rt.revoke_token_tasks(&p.token_id, "disabled").unwrap(), 3);
         for id in [&child.task_id, &leaf.task_id] {
             let view = rt.get_task_detail(id).unwrap();
             assert_eq!(view.status, AgentTaskStatus::Cancelled);
@@ -7832,6 +8645,7 @@ mod tests {
                 space_id: space_id.to_owned(),
                 token_id: token_id.to_owned(),
                 token_label: token_label.to_owned(),
+                token_rotation_epoch: 0,
                 spec: super::super::model::TaskSpec {
                     title: format!("Title {id}"),
                     goal: "Reverse handoff body".into(),
@@ -8126,7 +8940,11 @@ mod tests {
         assert_eq!(recent[0].task_id, "res-04");
 
         // Revocation cancels only active work for this token, preserving submitted results.
-        assert_eq!(rt.revoke_token_tasks(&p.token_id, "token disabled"), 1);
+        assert_eq!(
+            rt.revoke_token_tasks(&p.token_id, "token disabled")
+                .unwrap(),
+            1
+        );
         assert_eq!(
             rt.state.lock().unwrap().tasks["await-00"].status,
             AgentTaskStatus::Cancelled
@@ -8193,5 +9011,329 @@ mod tests {
         assert!(recent.iter().any(|r| r.task_id == sent));
         assert!(recent.iter().any(|r| r.task_id == done));
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn decide_approval_blocks_archived_and_disabled_tasks() {
+        use crate::core::agent_tokens::AgentTokenDraft;
+        use serde_json::json;
+
+        let (base, _, rt, _) = setup_test_env(AgentTaskInboxMode::StrictApproval);
+        let issued = rt
+            .access
+            .create_agent_token(AgentTokenDraft::default(), false, |_| {})
+            .unwrap();
+        let token = &issued.token.id;
+        let extra_space = rt.create_space("ArchiveGateSpace", None).unwrap();
+
+        let make_handoff = |title: &str, space: Option<&str>| {
+            let mut req_val = json!({
+                "worker_kind": "test",
+                "worker_id": "local",
+                "target_token_id": token,
+                "title": title,
+                "summary": "ready"
+            });
+            if let Some(sp) = space {
+                req_val["space"] = json!(sp);
+            }
+            rt.handoff_to_muse(serde_json::from_value(req_val).unwrap())
+                .unwrap()["task_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let task_arch = make_handoff("single archived", None);
+        let space_arch = make_handoff("space archived", Some(&extra_space.space_id));
+        let normal = make_handoff("normal pending", None);
+
+        // 1) Task-archived awaiting approval: hidden from pending list and approval blocked.
+        rt.set_task_archived(&task_arch, true).unwrap();
+        assert!(
+            rt.pending_approvals()
+                .iter()
+                .all(|p| p.task_id != task_arch)
+        );
+        assert!(matches!(
+            rt.decide_approval(&task_arch, true, "desktop", None),
+            Err(TaskError::Conflict(_))
+        ));
+
+        // 2) Space-archived awaiting approval: hidden from pending list and approval blocked.
+        rt.set_space_archived(&extra_space.space_id, true).unwrap();
+        assert!(
+            rt.pending_approvals()
+                .iter()
+                .all(|p| p.task_id != space_arch)
+        );
+        assert!(matches!(
+            rt.decide_approval(&space_arch, true, "desktop", None),
+            Err(TaskError::Conflict(_))
+        ));
+
+        // 3) Agent tasks disabled: pending list empties and approval is blocked.
+        rt.set_enabled(false);
+        assert!(rt.pending_approvals().is_empty());
+        assert!(matches!(
+            rt.decide_approval(&normal, true, "desktop", None),
+            Err(TaskError::Conflict(_))
+        ));
+        // Denying a disabled/archived task remains allowed so users can still discard it.
+        rt.decide_approval(&task_arch, false, "desktop", Some("discard"))
+            .unwrap();
+        assert_eq!(
+            rt.get_task_detail(&task_arch).unwrap().status,
+            AgentTaskStatus::Denied
+        );
+
+        // 4) Re-enabling and restoring unblocks approval cleanly.
+        rt.set_enabled(true);
+        rt.set_space_archived(&extra_space.space_id, false).unwrap();
+        assert_eq!(rt.pending_approvals().len(), 2);
+        let approved = rt
+            .decide_approval(&space_arch, true, "desktop", None)
+            .unwrap();
+        assert_eq!(approved.status, AgentTaskStatus::AwaitingMuseAck);
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn revoke_token_tasks_reconciles_and_isolates_persistence_failures() {
+        use crate::core::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+        use serde_json::json;
+
+        let (base, _, rt, _) = setup_test_env(AgentTaskInboxMode::StrictApproval);
+        let draft = |note: &str| AgentTokenDraft {
+            note: note.into(),
+            scopes: AgentTokenScopes {
+                search: true,
+                read: true,
+                write: true,
+                exec: false,
+                agent_tasks: true,
+            },
+            ..Default::default()
+        };
+        let tok_a = rt
+            .access
+            .create_agent_token(draft("Muse A"), false, |_| {})
+            .unwrap();
+        let tok_b = rt
+            .access
+            .create_agent_token(draft("Muse B"), false, |_| {})
+            .unwrap();
+
+        let make_handoff = |token_id: &str, title: &str| {
+            let req = serde_json::from_value(json!({
+                "worker_kind": "test",
+                "worker_id": "local",
+                "target_token_id": token_id,
+                "title": title,
+                "summary": "body"
+            }))
+            .unwrap();
+            rt.handoff_to_muse(req).unwrap()["task_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let a_pending = make_handoff(&tok_a.token.id, "A pending");
+        let a_awaiting = make_handoff(&tok_a.token.id, "A awaiting");
+        let a_done = make_handoff(&tok_a.token.id, "A done");
+        let b_awaiting = make_handoff(&tok_b.token.id, "B awaiting");
+
+        for id in [&a_awaiting, &a_done, &b_awaiting] {
+            rt.decide_approval(id, true, "desktop", None).unwrap();
+        }
+        rt.submit_muse_result(&tok_a.token.id, &a_done, MuseResultOutcome::Completed, "ok")
+            .unwrap();
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let locked_meta = rt.store.task_dir(&a_awaiting).join("meta.json");
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&locked_meta)
+                .unwrap();
+
+            // Batch flush fails due to a_awaiting; sibling a_pending must still be isolated & cancelled,
+            // while returning Err so callers never silently ignore the leftover active task.
+            let err = rt
+                .revoke_token_tasks(&tok_a.token.id, "token disabled")
+                .unwrap_err();
+            assert!(matches!(err, TaskError::Internal(_)));
+            assert_eq!(
+                rt.get_task_detail(&a_pending).unwrap().status,
+                AgentTaskStatus::Cancelled
+            );
+            assert_eq!(
+                rt.get_task_detail(&a_awaiting).unwrap().status,
+                AgentTaskStatus::AwaitingMuseAck
+            );
+            assert_eq!(
+                rt.get_task_detail(&b_awaiting).unwrap().status,
+                AgentTaskStatus::AwaitingMuseAck
+            );
+            drop(lock);
+        }
+
+        // Disable token A in AccessRuntime and reconcile: leftover active task cancels,
+        // while token B active task and token A historical MuseAcked result remain intact.
+        rt.access
+            .disable_agent_token_and_reconcile(&tok_a.token.id, || {})
+            .unwrap();
+        let cleaned = rt.reconcile_revoked_tokens().unwrap();
+        assert!(cleaned >= 1);
+        assert_eq!(
+            rt.get_task_detail(&a_pending).unwrap().status,
+            AgentTaskStatus::Cancelled
+        );
+        assert_eq!(
+            rt.get_task_detail(&a_awaiting).unwrap().status,
+            AgentTaskStatus::Cancelled
+        );
+        assert_eq!(
+            rt.get_task_detail(&b_awaiting).unwrap().status,
+            AgentTaskStatus::AwaitingMuseAck
+        );
+        let (_, awaiting, recent) = rt.remote_approval_views();
+        assert_eq!(awaiting.len(), 1);
+        assert_eq!(awaiting[0].task_id, b_awaiting);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].task_id, a_done);
+
+        // Idempotent second reconcile is a no-op.
+        assert_eq!(rt.reconcile_revoked_tokens().unwrap(), 0);
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn revoke_dependency_chain_isolates_locked_descendant_without_rolling_back_ancestors() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        use crate::core::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+        use serde_json::json;
+
+        for lock_target in ["child", "grand"] {
+            let (base, _, rt, _) = setup_test_env(AgentTaskInboxMode::StrictApproval);
+            let tok = rt
+                .access
+                .create_agent_token(
+                    AgentTokenDraft {
+                        note: "ChainToken".into(),
+                        scopes: AgentTokenScopes {
+                            search: true,
+                            read: true,
+                            write: true,
+                            exec: false,
+                            agent_tasks: true,
+                        },
+                        ..Default::default()
+                    },
+                    false,
+                    |_| {},
+                )
+                .unwrap();
+
+            let make_handoff = |title: &str, deps: Vec<String>| {
+                let req = serde_json::from_value(json!({
+                    "worker_kind": "test",
+                    "worker_id": "local",
+                    "target_token_id": tok.token.id,
+                    "title": title,
+                    "summary": "body",
+                    "depends_on": deps
+                }))
+                .unwrap();
+                rt.handoff_to_muse(req).unwrap()["task_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            };
+
+            let parent = make_handoff("parent", vec![]);
+            let child = make_handoff("child", vec![parent.clone()]);
+            let grand = make_handoff("grand", vec![child.clone()]);
+            let sibling = make_handoff("sibling", vec![]);
+            for id in [&parent, &child, &grand, &sibling] {
+                rt.decide_approval(id, true, "desktop", None).unwrap();
+            }
+
+            let locked_id = if lock_target == "child" {
+                &child
+            } else {
+                &grand
+            };
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(rt.store.task_dir(locked_id).join("meta.json"))
+                .unwrap();
+
+            // Locking child or grand must NOT roll back writable ancestors (parent) or siblings.
+            assert!(
+                rt.revoke_token_tasks(&tok.token.id, "token revoked")
+                    .is_err()
+            );
+            assert_eq!(
+                rt.get_task_detail(&parent).unwrap().status,
+                AgentTaskStatus::Cancelled,
+                "parent must be cancelled even when {lock_target} is locked"
+            );
+            assert_eq!(
+                rt.get_task_detail(&sibling).unwrap().status,
+                AgentTaskStatus::Cancelled
+            );
+            if lock_target == "child" {
+                assert_eq!(
+                    rt.get_task_detail(&child).unwrap().status,
+                    AgentTaskStatus::WaitingDependencies
+                );
+                assert_eq!(
+                    rt.get_task_detail(&grand).unwrap().status,
+                    AgentTaskStatus::Cancelled
+                );
+            } else {
+                assert_eq!(
+                    rt.get_task_detail(&child).unwrap().status,
+                    AgentTaskStatus::Cancelled
+                );
+                assert_eq!(
+                    rt.get_task_detail(&grand).unwrap().status,
+                    AgentTaskStatus::WaitingDependencies
+                );
+            }
+            drop(lock);
+
+            // Retrying reconciliation after unlock cancels only the previously locked node
+            // and leaves contiguous event sequences with a single revocation event per task.
+            assert_eq!(rt.reconcile_revoked_token(&tok.token.id).unwrap(), 1);
+            for id in [&parent, &child, &grand, &sibling] {
+                let detail = rt.get_task_detail(id).unwrap();
+                assert_eq!(detail.status, AgentTaskStatus::Cancelled);
+                let events = rt.store.read_events(id);
+                assert_eq!(events.last().unwrap().seq, detail.event_seq);
+                for (idx, ev) in events.iter().enumerate() {
+                    assert_eq!(ev.seq, (idx + 1) as u64);
+                }
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| e.kind == "revoked_by_token")
+                        .count(),
+                    1
+                );
+            }
+            assert!(rt.store.load_pending_revocations().unwrap().is_empty());
+
+            let _ = std::fs::remove_dir_all(base);
+        }
     }
 }

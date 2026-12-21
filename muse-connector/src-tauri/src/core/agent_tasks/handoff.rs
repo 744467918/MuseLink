@@ -293,6 +293,7 @@ impl AgentTaskRuntime {
                 TaskError::Internal(e)
             }
         })?;
+        let target_rotation_epoch = self.access.token_rotation_epoch(&target.token_id);
         let mut st = self.current_state();
         validate(&st)?;
         let direction = TaskDirection::AgentToMuse;
@@ -343,6 +344,7 @@ impl AgentTaskRuntime {
             space_id,
             token_id: target.token_id.clone(),
             token_label: target.label.clone(),
+            token_rotation_epoch: target_rotation_epoch,
             direction,
             from: Some(TaskEndpoint::agent(Some(&worker))),
             to: Some(TaskEndpoint::Muse {

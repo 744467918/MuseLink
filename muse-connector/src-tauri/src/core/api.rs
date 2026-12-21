@@ -7711,7 +7711,8 @@ mod tests {
                 },
                 false,
                 move || {
-                    rt_for_revoke.revoke_token_tasks(&tid_for_revoke, "agent_tasks scope disabled");
+                    let _ = rt_for_revoke
+                        .revoke_token_tasks(&tid_for_revoke, "agent_tasks scope disabled");
                 },
             )
             .unwrap();
