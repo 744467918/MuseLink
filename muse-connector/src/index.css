@@ -41,10 +41,15 @@
   --danger-border: #7f2e34;
   --danger-foreground: #fecaca;
   --warning-foreground: #fde68a;
+  --status-improve: #a78bfa;
+  --improve-surface: #2e1f47;
+  --improve-foreground: #ddd6fe;
   --checkbox-info: #1d70d7;
   --checkbox-danger: #ef4444;
   --scrollbar-thumb: var(--border);
   --scrollbar-thumb-hover: var(--input);
+  --scrollbar-thumb-strong: #5c5c64;
+  --scrollbar-thumb-strong-hover: #85858f;
   --radius: 0.625rem;
   --chart-1: #ededed;
   --chart-2: #999999;
@@ -89,6 +94,9 @@
   --color-danger-border: var(--danger-border);
   --color-danger-foreground: var(--danger-foreground);
   --color-warning-foreground: var(--warning-foreground);
+  --color-status-improve: var(--status-improve);
+  --color-improve-surface: var(--improve-surface);
+  --color-improve-foreground: var(--improve-foreground);
   --color-checkbox-info: var(--checkbox-info);
   --color-checkbox-danger: var(--checkbox-danger);
   --text-caption: 0.8125rem;
@@ -98,6 +106,8 @@
   --text-base--line-height: 1.5;
   --color-scrollbar-thumb: var(--scrollbar-thumb);
   --color-scrollbar-thumb-hover: var(--scrollbar-thumb-hover);
+  --color-scrollbar-thumb-strong: var(--scrollbar-thumb-strong);
+  --color-scrollbar-thumb-strong-hover: var(--scrollbar-thumb-strong-hover);
   --color-chart-1: var(--chart-1);
   --color-chart-2: var(--chart-2);
   --color-chart-3: var(--chart-3);
