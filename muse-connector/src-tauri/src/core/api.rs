@@ -7283,6 +7283,12 @@ mod tests {
         let handoff = e.handoff("result").await;
         let id = handoff["task_id"].as_str().unwrap();
         let path = format!("/{id}/muse-result");
+        // 远程审批台据此提示用户提醒 Muse：签收前列出，签收后消失。
+        let tasks = e.env.state.agent_tasks().unwrap();
+        let notices = tasks.awaiting_muse_handoffs();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].task_id, id);
+        assert_eq!(notices[0].title, "Private handoff");
         let pending = e.http(a, "?direction=agent_to_muse", None, 200).await;
         let hint = pending["tasks"][0]["respond_hint"].as_str().unwrap();
         assert!(hint.contains(&format!("POST /agent/v1/agent-tasks/{id}/muse-result")));
@@ -7293,6 +7299,7 @@ mod tests {
             .await;
         assert_eq!(acked["status"], "muse_acked");
         assert!(acked.get("muse_result").is_none());
+        assert!(tasks.awaiting_muse_handoffs().is_empty());
         let listed = e.http(a, "?direction=agent_to_muse", None, 200).await;
         assert_eq!(
             listed["tasks"][0]["available_actions"],
@@ -7343,6 +7350,17 @@ mod tests {
         assert_eq!(submitted["muse_result"]["summary"], "Done: see notes.md");
         assert_eq!(poll["muse_result"], submitted["muse_result"]);
         assert!(poll.get("respond_hint").is_none());
+        // 远程审批台据此提示用户 Muse 已交回结果。
+        let results = tasks.recent_muse_results();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].task_id, id);
+        assert_eq!(results[0].title, "Private handoff");
+        assert_eq!(
+            serde_json::to_value(results[0].outcome).unwrap(),
+            "completed"
+        );
+        assert_eq!(results[0].summary, "Done: see notes.md");
+        assert!(!results[0].summary_truncated);
         // 同一结果重试幂等；不同内容拒绝覆盖。
         assert_eq!(
             e.http(a, &path, Some(json!({"summary":"Done: see notes.md"})), 200)

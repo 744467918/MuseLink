@@ -182,6 +182,12 @@
       taskNotifyTitle: "MuseLink 协作任务待确认",
       taskToastApproved: "已放行该协作任务至本地任务箱。",
       taskToastDenied: "已拒绝该协作任务。",
+      handoffNoticeTitle: "等待 Muse 查收的反向交接",
+      handoffNoticeSub: "Muse 只有在对话中被提醒或正在等待时才会处理。如未在等待，请复制下面的提醒发到 Muse 的对话中。",
+      handoffNoticeText: "MuseLink 收到了反向交接「{0}」（task_id: {1}）。请用 GET /agent/v1/agent-tasks/{1} 读取正文并处理，完成后用 POST /agent/v1/agent-tasks/{1}/muse-result 交回结果。",
+      handoffNoticeCopy: "复制提醒",
+      handoffNoticeCopied: "提醒已复制，可粘贴到 Muse 的对话中。",
+      handoffNoticeDismiss: "关闭",
       tags: {
         sensitive_path: "涉及敏感目录",
         unsandboxed: "跳出写受限沙箱",
@@ -397,6 +403,12 @@
       taskNotifyTitle: "MuseLink Task Confirmation Needed",
       taskToastApproved: "Task approved into the local inbox.",
       taskToastDenied: "Task denied.",
+      handoffNoticeTitle: "Reverse handoffs waiting for Muse",
+      handoffNoticeSub: "Muse only picks up a handoff when reminded in chat or while it is waiting for handoffs. If it is not waiting, copy this reminder into your chat with Muse.",
+      handoffNoticeText: "A reverse handoff \"{0}\" (task_id: {1}) has arrived in MuseLink. Read it with GET /agent/v1/agent-tasks/{1}, do the work, and return the result with POST /agent/v1/agent-tasks/{1}/muse-result.",
+      handoffNoticeCopy: "Copy reminder",
+      handoffNoticeCopied: "Reminder copied. Paste it into your chat with Muse.",
+      handoffNoticeDismiss: "Close",
       tags: {
         sensitive_path: "Sensitive Path",
         unsandboxed: "Unsandboxed",
@@ -612,6 +624,12 @@
       taskNotifyTitle: "MuseLink 連携タスクの確認が必要です",
       taskToastApproved: "連携タスクをローカル受信箱へ承認しました。",
       taskToastDenied: "連携タスクを拒否しました。",
+      handoffNoticeTitle: "Muse の受領待ちの逆引き継ぎ",
+      handoffNoticeSub: "Muse は、会話で声をかけられたときか待ち受け中にだけ処理します。待ち受けていなければ、この一言をコピーして Muse との会話に送ってください。",
+      handoffNoticeText: "MuseLink に逆引き継ぎ「{0}」（task_id: {1}）が届いています。GET /agent/v1/agent-tasks/{1} で本文を読んで対応し、終わったら POST /agent/v1/agent-tasks/{1}/muse-result で結果を返してください。",
+      handoffNoticeCopy: "一言をコピー",
+      handoffNoticeCopied: "一言をコピーしました。Muse との会話に貼り付けてください。",
+      handoffNoticeDismiss: "閉じる",
       tags: {
         sensitive_path: "機密ディレクトリ",
         unsandboxed: "非サンドボックス",
@@ -827,6 +845,12 @@
       taskNotifyTitle: "MuseLink 협업 작업 확인 필요",
       taskToastApproved: "협업 작업을 로컬 작업함에 승인했습니다.",
       taskToastDenied: "협업 작업을 거부했습니다.",
+      handoffNoticeTitle: "Muse 수령 대기 중인 역방향 인계",
+      handoffNoticeSub: "Muse는 대화에서 알려 주거나 대기 중일 때만 처리합니다. 대기 중이 아니라면 아래 알림 문구를 복사해 Muse와의 대화에 보내 주세요.",
+      handoffNoticeText: "MuseLink에 역방향 인계 「{0}」(task_id: {1})가 도착했습니다. GET /agent/v1/agent-tasks/{1}로 본문을 읽고 처리한 뒤, POST /agent/v1/agent-tasks/{1}/muse-result로 결과를 돌려주세요.",
+      handoffNoticeCopy: "알림 복사",
+      handoffNoticeCopied: "알림 문구를 복사했습니다. Muse와의 대화에 붙여 넣으세요.",
+      handoffNoticeDismiss: "닫기",
       tags: {
         sensitive_path: "민감 디렉터리",
         unsandboxed: "비샌드박스",
@@ -880,6 +904,7 @@
 
   let lang = localStorage.getItem("ml_approval_lang") || detectBrowserLang();
   let appState = null;
+  const dismissedHandoffNotices = new Set();
   let timeAnchor = null;
   function serverTime() {
     return timeAnchor
@@ -1190,6 +1215,7 @@
     $("pair-submit-btn").textContent = d.pairSubmit;
     $("pair-security-note").textContent = d.pairNote;
     $("task-pending-sub").textContent = d.taskPendingSub;
+    renderHandoffNotice();
     $("pending-sub").textContent = d.pendingSub;
     $("recent-title").textContent = d.recentTitle;
     $("recent-sub").textContent = d.recentSub;
@@ -2121,6 +2147,7 @@
     $("notify-btn").classList.remove("hidden");
 
     renderBanner();
+    renderHandoffNotice();
     renderPendingTasks();
     renderPending();
     renderTimedGrants();
@@ -2147,6 +2174,73 @@
       }
       showToast(errorMessage(err.code));
     }
+  }
+
+  function noticeTextFor(item) {
+    return t()
+      .handoffNoticeText.split("{0}")
+      .join(item.title || item.task_id)
+      .split("{1}")
+      .join(item.task_id);
+  }
+
+  function renderHandoffNotice() {
+    const section = $("handoff-notice");
+    const container = $("handoff-notice-list");
+    if (!section || !container) return;
+    const list = ((appState && appState.awaiting_muse_handoffs) || []).filter(
+      (item) => item && item.task_id && !dismissedHandoffNotices.has(item.task_id),
+    );
+    container.textContent = "";
+    if (list.length === 0) {
+      section.classList.add("hidden");
+      return;
+    }
+    const d = t();
+    $("handoff-notice-title").textContent = d.handoffNoticeTitle;
+    $("handoff-notice-sub").textContent = d.handoffNoticeSub;
+    for (const item of list) {
+      const text = noticeTextFor(item);
+      const row = document.createElement("div");
+      row.className = "stack-sm";
+      const box = document.createElement("div");
+      box.className = "cmd-box";
+      const pre = document.createElement("pre");
+      pre.className = "cmd-text";
+      pre.textContent = text;
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "icon-btn";
+      copyBtn.title = d.handoffNoticeCopy;
+      copyBtn.setAttribute("aria-label", d.handoffNoticeCopy);
+      copyBtn.append(createCopyIcon());
+      copyBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(text);
+          copyBtn.textContent = "";
+          copyBtn.append(createCheckIcon());
+          showToast(t().handoffNoticeCopied);
+          setTimeout(() => {
+            copyBtn.textContent = "";
+            copyBtn.append(createCopyIcon());
+          }, 1800);
+        } catch (_) {
+          showToast(t().copyFailed);
+        }
+      });
+      box.append(pre, copyBtn);
+      const dismiss = document.createElement("button");
+      dismiss.type = "button";
+      dismiss.className = "btn btn-ghost btn-sm";
+      dismiss.textContent = d.handoffNoticeDismiss;
+      dismiss.addEventListener("click", () => {
+        dismissedHandoffNotices.add(item.task_id);
+        renderHandoffNotice();
+      });
+      row.append(box, dismiss);
+      container.append(row);
+    }
+    section.classList.remove("hidden");
   }
 
   async function handleDecideTask(taskId, decision, pin, cardEl) {

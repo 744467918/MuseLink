@@ -43,6 +43,7 @@ import { HandoffSection } from "@/components/tasks/handoff-section";
 import { MarkdownView } from "@/components/tasks/markdown-view";
 import {
   buildAgentPickupPrompt,
+  buildMuseHandoffNotice,
   buildRejectionFeedbackPrompt,
   buildTroubleshootPrompt,
   canRequeueTask,
@@ -158,6 +159,7 @@ export function TaskDetail({
   const { language, t, diagnostic } = useLanguage();
   const trash = trashCopy(t, platform);
   const [pickupCopied, setPickupCopied] = useState(false);
+  const [noticeCopied, setNoticeCopied] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [troubleshootOpen, setTroubleshootOpen] = useState(false);
   const [troubleshootCopied, setTroubleshootCopied] = useState(false);
@@ -329,6 +331,17 @@ export function TaskDetail({
   const inheritedTask = task.inherited_from_task_id
     ? taskById.get(task.inherited_from_task_id) ?? null
     : null;
+
+  const copyMuseNotice = async () => {
+    try {
+      await navigator.clipboard.writeText(buildMuseHandoffNotice(language, task));
+      setNoticeCopied(true);
+      toast.success(t("提醒已复制，可粘贴到 {0} 的对话中", museLabel));
+      window.setTimeout(() => setNoticeCopied(false), 2200);
+    } catch {
+      toast.error(t("复制失败，请手动选中复制。"));
+    }
+  };
 
   const copyPickupPrompt = async () => {
     try {
@@ -1572,8 +1585,19 @@ export function TaskDetail({
       ) : null}
 
       {task.status === "awaiting_muse_ack" ? (
-        <div className="rounded-lg border border-border bg-card p-3 text-xs text-muted-foreground">
-          {t("已送达 {0} 收件箱，等待对方拉取并签收。", museLabel)}
+        <div className="flex flex-col gap-2 rounded-lg border border-border bg-card p-3 text-xs text-muted-foreground">
+          <span>{t("已送达 {0} 收件箱，等待对方拉取并签收。", museLabel)}</span>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>{t("如 {0} 未在等待，可复制提醒发到对话中。", museLabel)}</span>
+            <Button size="sm" variant="outline" onClick={() => void copyMuseNotice()}>
+              {noticeCopied ? (
+                <Check data-icon="inline-start" className="size-3.5" />
+              ) : (
+                <Copy data-icon="inline-start" className="size-3.5" />
+              )}
+              {noticeCopied ? t("已复制") : t("复制给 {0} 的提醒", museLabel)}
+            </Button>
+          </div>
         </div>
       ) : null}
 

@@ -392,6 +392,14 @@ fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice
             .agent_tasks()
             .map(|t| t.pending_approvals())
             .unwrap_or_default(),
+        "awaiting_muse_handoffs": state
+            .agent_tasks()
+            .map(|t| t.awaiting_muse_handoffs())
+            .unwrap_or_default(),
+        "recent_muse_results": state
+            .agent_tasks()
+            .map(|t| t.recent_muse_results())
+            .unwrap_or_default(),
         "timed_grants": views.timed_grants,
         "sessions": views.sessions,
         "tokens": tokens,
