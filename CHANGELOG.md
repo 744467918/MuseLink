@@ -6,14 +6,14 @@
 
 ## [Unreleased]
 
-### 新增与优化
+### 新增功能
 - **全新左右分栏更新日志弹窗与渐进滚动加载**：应用内「更新日志」改版为左侧按月分组版本导航 + 右侧无描边语义分类标签（安全 / 新增 / 优化 / 修复 / 发布）与纵向时间线版式；支持首屏渐进渲染与触底自动加载、点击旧版本自动扩容定位及滚动联动高亮，保留按版本「展开详情 / 收起详情」（二级技术细节居中落于次级时间线上）；检测到可更新版本时自动显示绿色「最新版本」徽标、可点击或滑动消除的侧栏提示圆点与右下角「立即更新」按钮，已是最新版时自动隐藏多余底栏。
   - 在 `src/components/changelog-dialog.tsx`、`src/index.css` 与四语文案 `src/lib/messages.ts` 中新增紫色优化标签语义 token（`--status-improve`、`--improve-surface`、`--improve-foreground`）与高对比度滚动条 token（`--scrollbar-thumb-strong`、`--scrollbar-thumb-strong-hover`）；以 `IntersectionObserver` 加 `scroll` 回退实现前端渐进渲染与 ScrollSpy，未读新版本状态持久化至 `localStorage`，窄屏自动切换为版本下拉选择器，单版本 `mode="release"` 保持紧凑单栏。
 - **完善任务交接备忘、反复交接上限保护与协作界面体验**：协作任务现支持记录已验证的无效方案、代码库外的操作记录、待验证项与下一步建议，跨多次 Agent 接力时前序记录不再被覆盖丢失；Agent 反复交接达到上限时自动暂停并仅由桌面端人工确认放行，放行时完整保留上任交接快照与人工补充备注；同时新增任务短编号（`#1`）、过期换人弹窗版本校验、可拖拽调整宽度的任务空间侧栏、空默认空间自动沉底，以及更清晰的矢量画布点阵与锚点缩放。
   - 在 `core/agent_tasks/model.rs`、`store.rs`、`collaboration.rs`、`runtime.rs` 与 `handoff.rs` 中将任务级有界累积记录（`failed_attempts` 上限 10 条按方案去重并记录超限淘汰计数 `failed_attempts_dropped`、`side_effects` 上限 12 条按大小写敏感目标去重且超限时优先保留 `reversible == false` 项并累计淘汰警示计数、`handoff_count` / `max_handoffs` 默认 4 次在非桌面自动转手时触发熔断转 `EscalatedToUser`，仅允许桌面端 `desktop:local` 手动放行且不篡改返工上限）与最新滚动交接快照（`PreviousAttempt` 扩展 `user_note`、`next_step`、`unverified`、`pointers`、`head_commit`、`auto_drafted`，放行时整组同步 Git 证据且独立保存人工备注）分离，并在 `short-code-seq.json` 原子持久化单调递增短任务码（前后端与协议统一为 `#N` 并兼容解析历史 `T-N`，`u64::MAX` 防重号）。
   - 复用现有 `muselink_release_task` 与 `muselink_submit_result` MCP 工具扩展可选结构化参数（保持工具数量不变，前置严格校验数组上限、清洗后非空及 200 字标识长度，超限直接报错而不推进状态），在 `claim_task` 的 `boundary_notice` 中补充报告前对照 Git 核实、查验历史记录与超限淘汰警示；服务端 `requeue_agent_task` 新增 `expected_change_seq` 乐观并发校验且先过校验再停止 CLI；桌面端 `task-detail.tsx`、`task-sidebar.tsx`、`task-canvas.tsx`、`task-meta.ts`、`pages/tasks.tsx`、`index.css`、`i18n.tsx` 及四语文案同步落地默认折叠的「交接备忘」（标注 Agent 自报并仅对不可逆项警示）、过期换人弹窗同步提醒、按需触发并点名具体工具的独立窗口停止提醒、侧栏与详情抽屉 `#4D4D52` 语义分隔线拖拽、16px SVG 矢量点阵与鼠标/中心锚点缩放。
 
-### 优化与修复
+### 修复
 - **加固协作任务落盘回滚、原地接力 Diff 基线与归档空间/活跃配额一致性**：修复任务元数据写入失败时内存状态与事件序号可能不同步的问题，确保原地模式下跨 Agent 接力修改同一文件不再从最终审阅 Diff 清单漏项，并统一已归档空间与活跃任务容量上限在派单、恢复、放行及自动派发中的判定口径。
   - 在 `core/agent_tasks/runtime.rs` 与 `store.rs` 中以已提交镜像（`committed_*`）和逆序补偿日志实现 `flush` 全有或全无事务落盘（跨任务 `meta.json`、`events.jsonl`、`spaces.json` 与 `idempotency-index.json` 任一写入失败均完整回滚磁盘与内存态，watch 通知与回调移至释放状态锁后执行，启动恢复同步校对 `events.jsonl` 最大序号防重号）；在 `claim_task` 与 `git_ops.rs::resolve_handoff_baseline` 中为原地及同目录外部工作区接力保留任务初始 Git 基线（历史改写时仍保留初始脏文件过滤集），并在 `collect_git_evidence` 中补齐 `rev-parse HEAD` 与 `git log` 失败时的完整性标记。
   - 统一 `RuntimeState::is_effectively_archived` 与 `ensure_active_capacity_for`：显式向已归档空间派单直接拒绝、自动派发候选与托盘计数同步复用可见性过滤，归档待领任务或整空间即释放活跃名额，从升级态放行或恢复已归档任务/空间时同样受 `max_active_tasks` / `max_inbox_handoffs` 约束。

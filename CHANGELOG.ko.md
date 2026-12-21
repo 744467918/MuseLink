@@ -6,14 +6,14 @@
 
 ## [Unreleased]
 
-### 추가 및 개선
+### 추가됨
 - **2단 분할 변경 로그 대화 상자 및 점진적 스크롤 로딩 개편**: 앱 내 「변경 로그」를 월별 그룹 버전 사이드바와 테두리 없는 시맨틱 분류 배지(보안 / 추가 / 개선 / 수정 / 릴리스)·세로 타임라인 레이아웃으로 개편했습니다. 초기 배치 렌더링과 하단 도달 시 자동 추가 로딩, 이전 버전 클릭 시 자동 확장 이동 및 스크롤 연동 강조를 지원하며 버전별 「세부 정보 펼치기 / 세부 정보 접기」(하위 기술 항목도 보조 타임라인 선 위에 정렬)를 유지합니다. 업데이트 가능한 새 버전이 있으면 초록색 「최신 버전」 배지, 클릭 또는 스크롤 시 사라지는 사이드바 알림 점, 우측 하단 「지금 업데이트」 버튼을 표시하고 최신 상태에서는 불필요한 하단 바를 숨깁니다.
   - `src/index.css`에 보라색 개선 배지 토큰(`--status-improve`, `--improve-surface`, `--improve-foreground`)과 시인성이 높은 스크롤바 토큰(`--scrollbar-thumb-strong`, `--scrollbar-thumb-strong-hover`)을 추가하고, `src/components/changelog-dialog.tsx`에 `IntersectionObserver`+스크롤 임계값 폴백 기반 점진적 렌더링, `localStorage` 기반 읽음 상태 영속화, 좁은 화면용 버전 선택 드롭다운, 단일 버전 `mode="release"` 레이아웃을 구현했으며 `src/lib/messages.ts`의 4개 언어 문구를 동기화했습니다.
 - **구조화된 인계 메모, 반복 인계 상한 보호 및 협업 화면 사용성 개선**: 협업 작업에서 검증된 무효 방안, 저장소 외부 작업 기록, 미검증 항목, 다음 단계를 남길 수 있으며 여러 차례 Agent가 바뀌어도 이전 기록이 덮어씌워지지 않습니다. 반복 인계가 상한에 도달하면 자동 인계를 멈추고 데스크톱 수동 확인으로만 재개할 수 있으며(직전 인계 스냅샷과 수동 인계 메모를 모두 보존), 짧은 작업 번호(`#1`), 오래된 전환 대화 상자 충돌 검증, 너비 조절 가능한 작업 스페이스 사이드바, 빈 기본 스페이스 하단 자동 정렬, 선명한 벡터 도트 그리드와 커서/중앙 기준 줌도 함께 개선했습니다.
   - `core/agent_tasks/{model,store,collaboration,runtime,handoff}.rs`에서 작업 단위 유계 누적 기록(`failed_attempts` 최대 10건 중복 병합 및 초과 생략 카운터 `failed_attempts_dropped`, `side_effects` 최대 12건 대소문자 구분 대상 중복 판별·`reversible == false` 우선 보존·생략 경고 카운터, `handoff_count` / `max_handoffs` 기본 4회 도달 시 `EscalatedToUser`로 전환하고 `desktop:local`만 수동 재개 가능·재작업 상한 유지)과 최신 스냅샷 `PreviousAttempt`(`user_note`·`next_step`·`unverified`·`pointers`·`head_commit`·`auto_drafted`, 재개 시 Git 증거 일괄 갱신 및 수동 메모 분리 저장)를 분리하고, 단조 증가 짧은 작업 코드를 `short-code-seq.json`에 원자적으로 영속화(API·MCP·UI 전반을 `#N`으로 통일하고 기존 `T-N` 파싱 호환, `u64::MAX` 중복 방지)했습니다.
   - 기존 `muselink_release_task` 및 `muselink_submit_result` MCP 도구에 선택 필드를 확장(도구 개수를 유지하면서 배열 상한·제어 문자 제거 후 비어 있음 여부·200자 식별자 상한을 사전 검증하고 초과 시 상태를 변경하지 않고 명시적 오류 반환)하고 `claim_task`의 `boundary_notice`에 보고 전 Git 상태 검증과 생략 경고를 추가했습니다. `requeue_agent_task`에 `expected_change_seq` 낙관적 동시성 검증과 검증 후 CLI 중지 순서를 적용했으며, `task-detail.tsx`·`task-sidebar.tsx`·`task-canvas.tsx`·`task-meta.ts`·`pages/tasks.tsx`·`index.css`·`i18n.tsx`와 4개 언어 UI에 기본 접힘 「인계 메모」(Agent 자체 보고 명시 및 비가역 작업만 경고), 전환 대화 상자의 최신 상태 동기화, 감지된 도구명을 포함한 별도 창 중지 안내, `#4D4D52` 리사이즈 테두리, 16px SVG 벡터 도트 그리드와 기준점 줌을 반영했습니다.
 
-### 개선 및 수정
+### 수정
 - **작업 저장 롤백, 제자리(In-place) 인계 Diff 기준선 및 보관 스페이스·활성 상한 일관성 강화**: 작업 메타데이터 쓰기가 실패할 때 메모리 상태와 이벤트 순번이 어긋나던 문제를 수정하고, 제자리 모드에서 여러 Agent가 같은 파일을 이어 수정해도 최종 검토 Diff 목록에서 누락되지 않도록 개선했습니다. 또한 보관된 스페이스 가시성과 활성 작업 상한 판정을 등록·보관·복원·재개·자동 실행 전반에 걸쳐 통일했습니다.
   - `core/agent_tasks/{runtime,store}.rs`의 `flush`에 커밋 스냅샷(`committed_*`)과 역순 보상 로그 기반 전체 롤백을 구현해 다중 작업 `meta.json`·`events.jsonl`·`spaces.json`·`idempotency-index.json` 중 어느 하나라도 실패하면 디스크와 메모리를 모두 복원(watch 알림과 콜백은 상태 락 해제 후 실행하고 시작 복구 시 `events.jsonl` 최대 순번과 동기화)했습니다. `claim_task`와 `git_ops.rs::resolve_handoff_baseline`에서 제자리·동일 디렉터리 외부 워크트리 인계 시 초기 Git 기준선을 유지(히스토리 재작성 후에도 초기 기존 변경 필터 보존)하고, `collect_git_evidence`에서 `rev-parse HEAD` 및 `git log` 실패도 불완전 수집으로 표시하도록 보강했습니다.
   - `RuntimeState::is_effectively_archived`와 `ensure_active_capacity_for`를 공통화해 보관된 스페이스를 명시한 작업 등록을 차단하고 자동 실행 후보·트레이 집계에서 제외했으며, 대기 작업이나 스페이스를 보관하면 활성 정원이 즉시 반환되고 에스컬레이션 재개·보관 복원 시에도 `max_active_tasks` / `max_inbox_handoffs` 상한을 일관 적용합니다.
