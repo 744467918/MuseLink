@@ -4360,8 +4360,20 @@ impl ServiceController {
         }
         let access = self.access.clone();
         let agent_tasks = self.agent_tasks.clone();
+        let logs = self.logs.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = agent_tasks.flush_pending_revocations();
+            if let Err(err) = agent_tasks.flush_pending_revocations() {
+                logs.runtime_entry(
+                    "warning",
+                    &msgf(
+                        "关闭服务前未能保存待补偿撤销账本，将在下次启动时继续对账：{}",
+                        "Could not save pending task revocations before shutdown; reconciliation will retry on next startup: {}",
+                        "サービス終了前に未処理のタスク取り消し記録を保存できませんでした。次回起動時に再度整合します: {}",
+                        "서비스 종료 전에 보류 중인 작업 취소 기록을 저장하지 못했습니다. 다음 시작 시 다시 정합합니다: {}",
+                        &[&err],
+                    ),
+                );
+            }
             access.clear_pending_secrets();
             access.flush_token_metadata();
             access.shutdown_index();
@@ -4386,8 +4398,20 @@ impl ServiceController {
         }
         let access = self.access.clone();
         let agent_tasks = self.agent_tasks.clone();
+        let logs = self.logs.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = agent_tasks.flush_pending_revocations();
+            if let Err(err) = agent_tasks.flush_pending_revocations() {
+                logs.runtime_entry(
+                    "warning",
+                    &msgf(
+                        "更新暂停前未能保存待补偿撤销账本，将在下次启动时继续对账：{}",
+                        "Could not save pending task revocations before suspending for update; reconciliation will retry on next startup: {}",
+                        "アップデート一時停止前に未処理のタスク取り消し記録を保存できませんでした。次回起動時に再度整合します: {}",
+                        "업데이트 일시 중지 전에 보류 중인 작업 취소 기록을 저장하지 못했습니다. 다음 시작 시 다시 정합합니다: {}",
+                        &[&err],
+                    ),
+                );
+            }
             access.suspend_index_for_update();
         })
         .await;
