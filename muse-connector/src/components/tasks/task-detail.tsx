@@ -165,16 +165,30 @@ export function TaskDetail({
   const [cliMenuOpen, setCliMenuOpen] = useState(false);
   const [summaryExpanded, setSummaryExpanded] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [selectedClarification, setSelectedClarification] = useState<{
+    questionId: string;
+    optionIndex: number;
+    label: string;
+  } | null>(null);
   const prevTaskStateRef = useRef<{ taskId: string; status: string } | null>(null);
   const dialogListRef = useRef<HTMLDivElement | null>(null);
   const taskIdForReset = task?.task_id ?? "";
   const currentTaskStatus = task?.status ?? "";
+  const unansweredClarificationKey =
+    task?.clarifications
+      .filter((q) => !q.answer)
+      .map((q) => q.id)
+      .join(",") ?? "";
   const dialogItemCount =
     (task?.clarifications.length ?? 0) + (task?.messages?.length ?? 0);
 
   useEffect(() => {
     setSummaryExpanded(false);
   }, [taskIdForReset, task?.latest_result?.revision]);
+
+  useEffect(() => {
+    setSelectedClarification(null);
+  }, [taskIdForReset, currentTaskStatus, unansweredClarificationKey]);
 
   useEffect(() => {
     const prev = prevTaskStateRef.current;
@@ -290,7 +304,6 @@ export function TaskDetail({
     task.worker?.worker_name ??
     task.worker?.worker_kind ??
     (reverse ? t("本机 Agent") : showWaitingPickup ? t("等待接取") : "");
-  const isUnverifiedWorker = Boolean(task.worker && !task.worker.identity_verified);
   const questionSenderLabel =
     task.worker?.worker_name ??
     task.worker?.worker_kind ??
@@ -777,27 +790,103 @@ export function TaskDetail({
             {t("{0} 提问：", questionSenderLabel)}
             {q.question}
           </span>
-          {!q.answer && q.options && q.options.length > 0 ? (
-            <div className="flex flex-col gap-1.5 pt-0.5">
-              {orderClarificationOptions(q.options, q.recommended_index).map((opt, idx) => (
-                <Button
-                  key={idx}
-                  size="sm"
-                  variant="outline"
-                  disabled={busy}
-                  className="h-auto min-h-7 w-full max-w-full justify-between gap-2 whitespace-normal px-2.5 py-1.5 text-left text-xs leading-snug"
-                  onClick={() => onReply(task.task_id, "answer", opt.label)}
-                >
-                  <span className="min-w-0 flex-1 break-words">{opt.label}</span>
-                  {opt.showRecommendedBadge ? (
-                    <span className="shrink-0 rounded bg-muted px-1.5 py-px text-[10px] font-medium text-muted-foreground">
-                      {t("推荐")}
-                    </span>
+          {!q.answer && q.options && q.options.length > 0 ? (() => {
+            const orderedOptions = orderClarificationOptions(q.options, q.recommended_index);
+            const activeSelection =
+              selectedClarification &&
+              selectedClarification.questionId === q.id &&
+              orderedOptions[selectedClarification.optionIndex]?.label ===
+                selectedClarification.label
+                ? selectedClarification
+                : null;
+            return (
+              <div className="flex flex-col gap-2 pt-0.5">
+                <div role="radiogroup" aria-label={q.question} className="flex flex-col gap-1.5">
+                  {orderedOptions.map((opt, idx) => {
+                    const isSelected = activeSelection?.optionIndex === idx;
+                    return (
+                      <button
+                        key={idx}
+                        type="button"
+                        role="radio"
+                        aria-checked={isSelected}
+                        disabled={busy}
+                        onClick={() =>
+                          setSelectedClarification((prev) =>
+                            prev && prev.questionId === q.id && prev.optionIndex === idx
+                              ? null
+                              : { questionId: q.id, optionIndex: idx, label: opt.label },
+                          )
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape") {
+                            setSelectedClarification(null);
+                          }
+                        }}
+                        className={cn(
+                          "flex min-h-8 w-full max-w-full cursor-pointer items-start justify-between gap-2.5 rounded-md border px-2.5 py-2 text-left text-xs leading-snug transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50",
+                          isSelected
+                            ? "border-foreground/55 bg-accent/80 text-foreground"
+                            : "border-border bg-background/50 text-foreground/90 hover:border-foreground/25 hover:bg-accent/40 hover:text-foreground",
+                        )}
+                      >
+                        <span className="flex min-w-0 flex-1 items-start gap-2">
+                          <span
+                            aria-hidden="true"
+                            className={cn(
+                              "mt-[2px] flex size-3.5 shrink-0 items-center justify-center rounded-full border transition-colors",
+                              isSelected
+                                ? "border-foreground bg-foreground"
+                                : "border-muted-foreground/45 bg-transparent",
+                            )}
+                          >
+                            {isSelected ? (
+                              <span className="size-1.5 rounded-full bg-background" />
+                            ) : null}
+                          </span>
+                          <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
+                            {opt.label}
+                          </span>
+                        </span>
+                        {opt.showRecommendedBadge ? (
+                          <span className="shrink-0 rounded bg-muted px-1.5 py-px text-[10px] font-medium text-muted-foreground">
+                            {t("推荐")}
+                          </span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <span className="text-[11px] leading-snug text-muted-foreground">
+                    {t("选择一项后确认发送，或使用下方输入框自行回复")}
+                  </span>
+                  {activeSelection ? (
+                    <div className="ml-auto flex shrink-0 items-center gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={busy}
+                        className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+                        onClick={() => setSelectedClarification(null)}
+                      >
+                        {t("取消")}
+                      </Button>
+                      <Button
+                        size="sm"
+                        disabled={busy}
+                        className="h-7 gap-1.5 px-2.5 text-xs"
+                        onClick={() => onReply(task.task_id, "answer", activeSelection.label)}
+                      >
+                        <Send data-icon="inline-start" className="size-3" />
+                        {t("确认发送")}
+                      </Button>
+                    </div>
                   ) : null}
-                </Button>
-              ))}
-            </div>
-          ) : null}
+                </div>
+              </div>
+            );
+          })() : null}
           {q.answer ? (
             <span className="text-muted-foreground">
               {formatAnswerPrefix(q.answered_by)}
@@ -1233,7 +1322,13 @@ export function TaskDetail({
         <div className="flex items-center gap-2">
           <Input
             value={replyText}
-            onChange={(e) => onReplyTextChange(e.target.value)}
+            onChange={(e) => {
+              const next = e.target.value;
+              if (next.trim().length > 0 && selectedClarification) {
+                setSelectedClarification(null);
+              }
+              onReplyTextChange(next);
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey && replyText.trim() && !busy) {
                 e.preventDefault();
@@ -2059,15 +2154,6 @@ export function TaskDetail({
                 <Badge variant={meta.variant} className="w-fit px-2 py-0.5 text-[10px] leading-4">
                   {meta.label}
                 </Badge>
-                {shortCodeLabel ? (
-                  <Badge
-                    variant="outline"
-                    title={t("任务编号 {0}", shortCodeLabel)}
-                    className="px-1.5 py-0.5 font-mono text-[11px] leading-4 tabular-nums"
-                  >
-                    {shortCodeLabel}
-                  </Badge>
-                ) : null}
                 {(task.handoff_count ?? 0) > 0 ? (
                   <Badge
                     variant={
@@ -2085,14 +2171,22 @@ export function TaskDetail({
                   </Badge>
                 ) : null}
               </div>
-              <h3 className="text-sm leading-5 font-bold text-foreground">{task.spec.title}</h3>
-              <p title={subtitleTitle} className="flex items-center gap-1.5 font-mono text-[11px] leading-snug text-muted-foreground">
-                <span className="min-w-0 truncate">{subtitleText}</span>
-                {isUnverifiedWorker ? (
-                  <span className="shrink-0 font-sans text-[10px] opacity-75">
-                    · {t("自报，未验证")}
+              <h3 className="break-words text-sm leading-5 font-bold text-foreground [overflow-wrap:anywhere]">
+                {shortCodeLabel ? (
+                  <span
+                    title={t("任务编号 {0}", shortCodeLabel)}
+                    className="mr-1.5 font-mono font-medium text-muted-foreground tabular-nums"
+                  >
+                    {shortCodeLabel}
                   </span>
                 ) : null}
+                {task.spec.title}
+              </h3>
+              <p
+                title={subtitleTitle}
+                className="truncate font-mono text-[11px] leading-snug text-muted-foreground"
+              >
+                {subtitleText}
               </p>
             </div>
             {bodyContent}
@@ -2180,21 +2274,20 @@ export function TaskDetail({
         <div className="mx-auto flex w-full max-w-[636px] items-start justify-between gap-3">
           <div className="flex min-w-0 flex-1 flex-col gap-1">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="min-w-0 text-[15px] leading-6 font-semibold text-foreground">
+              <h2 className="min-w-0 break-words text-[15px] leading-6 font-semibold text-foreground [overflow-wrap:anywhere]">
+                {shortCodeLabel ? (
+                  <span
+                    title={t("任务编号 {0}", shortCodeLabel)}
+                    className="mr-1.5 font-mono font-medium text-muted-foreground tabular-nums"
+                  >
+                    {shortCodeLabel}
+                  </span>
+                ) : null}
                 {task.spec.title}
               </h2>
               <Badge variant={meta.variant} className="px-2 py-0.5 text-[10px] leading-4">
                 {meta.label}
               </Badge>
-              {shortCodeLabel ? (
-                <Badge
-                  variant="outline"
-                  title={t("任务编号 {0}", shortCodeLabel)}
-                  className="px-1.5 py-0.5 font-mono text-[11px] leading-4 tabular-nums"
-                >
-                  {shortCodeLabel}
-                </Badge>
-              ) : null}
               {(task.handoff_count ?? 0) > 0 ? (
                 <Badge
                   variant={
@@ -2212,13 +2305,11 @@ export function TaskDetail({
                 </Badge>
               ) : null}
             </div>
-            <p title={subtitleTitle} className="flex items-center gap-1.5 font-mono text-xs leading-snug text-muted-foreground">
-              <span className="min-w-0 truncate">{subtitleText}</span>
-              {isUnverifiedWorker ? (
-                <span className="shrink-0 font-sans text-[11px] opacity-75">
-                  · {t("自报，未验证")}
-                </span>
-              ) : null}
+            <p
+              title={subtitleTitle}
+              className="truncate font-mono text-xs leading-snug text-muted-foreground"
+            >
+              {subtitleText}
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">

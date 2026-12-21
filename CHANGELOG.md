@@ -13,6 +13,10 @@
   - 在 `core/agent_tasks/model.rs`、`store.rs`、`collaboration.rs`、`runtime.rs` 与 `handoff.rs` 中将任务级有界累积记录（`failed_attempts` 上限 10 条按方案去重并记录超限淘汰计数 `failed_attempts_dropped`、`side_effects` 上限 12 条按大小写敏感目标去重且超限时优先保留 `reversible == false` 项并累计淘汰警示计数、`handoff_count` / `max_handoffs` 默认 4 次在非桌面自动转手时触发熔断转 `EscalatedToUser`，仅允许桌面端 `desktop:local` 手动放行且不篡改返工上限）与最新滚动交接快照（`PreviousAttempt` 扩展 `user_note`、`next_step`、`unverified`、`pointers`、`head_commit`、`auto_drafted`，放行时整组同步 Git 证据且独立保存人工备注）分离，并在 `short-code-seq.json` 原子持久化单调递增短任务码（前后端与协议统一为 `#N` 并兼容解析历史 `T-N`，`u64::MAX` 防重号）。
   - 复用现有 `muselink_release_task` 与 `muselink_submit_result` MCP 工具扩展可选结构化参数（保持工具数量不变，前置严格校验数组上限、清洗后非空及 200 字标识长度，超限直接报错而不推进状态），在 `claim_task` 的 `boundary_notice` 中补充报告前对照 Git 核实、查验历史记录与超限淘汰警示；服务端 `requeue_agent_task` 新增 `expected_change_seq` 乐观并发校验且先过校验再停止 CLI；桌面端 `task-detail.tsx`、`task-sidebar.tsx`、`task-canvas.tsx`、`task-meta.ts`、`pages/tasks.tsx`、`index.css`、`i18n.tsx` 及四语文案同步落地默认折叠的「交接备忘」（标注 Agent 自报并仅对不可逆项警示）、过期换人弹窗同步提醒、按需触发并点名具体工具的独立窗口停止提醒、侧栏与详情抽屉 `#4D4D52` 语义分隔线拖拽、16px SVG 矢量点阵与鼠标/中心锚点缩放。
 
+### 优化
+- **优化协作任务详情头部展示与确认提问防误触交互**：任务详情（列表视图与画布抽屉）现将短任务编号（如 `#5`）直接前置显示于标题开头，与左侧任务列表和画布卡片保持一致，并移除副标题末尾常驻的「自报，未验证」后缀（悬停提示与协议字段仍完整保留）；Agent 发起的确认提问预设选项改为「单选高亮 + 确认发送」两步确认，避免单击误触发状态变更，同时提示也可在页面下方输入框自行回复。
+  - 在 `src/components/tasks/task-detail.tsx` 中统一列表详情 `<h2>` 与画布抽屉 `<h3>` 的内联短编号前缀与长标题折行，清理 `src/lib/messages.ts` 冗余词条并同步更新四语 `README*.md` 中的安全边界表述；确认提问选项改用 `role="radiogroup"` / `role="radio"` 单选态（支持再次点击取消、按 `Esc` 取消、切换任务/状态/未答列表自动重置，在底部输入框键入内容时自动清除冲突选中态，提交失败时保留选中项便于重试）。
+
 ### 修复
 - **加固协作任务落盘回滚、原地接力 Diff 基线与归档空间/活跃配额一致性**：修复任务元数据写入失败时内存状态与事件序号可能不同步的问题，确保原地模式下跨 Agent 接力修改同一文件不再从最终审阅 Diff 清单漏项，并统一已归档空间与活跃任务容量上限在派单、恢复、放行及自动派发中的判定口径。
   - 在 `core/agent_tasks/runtime.rs` 与 `store.rs` 中以已提交镜像（`committed_*`）和逆序补偿日志实现 `flush` 全有或全无事务落盘（跨任务 `meta.json`、`events.jsonl`、`spaces.json` 与 `idempotency-index.json` 任一写入失败均完整回滚磁盘与内存态，watch 通知与回调移至释放状态锁后执行，启动恢复同步校对 `events.jsonl` 最大序号防重号）；在 `claim_task` 与 `git_ops.rs::resolve_handoff_baseline` 中为原地及同目录外部工作区接力保留任务初始 Git 基线（历史改写时仍保留初始脏文件过滤集），并在 `collect_git_evidence` 中补齐 `rev-parse HEAD` 与 `git log` 失败时的完整性标记。
