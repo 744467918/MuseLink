@@ -1387,32 +1387,54 @@ mod tests {
         let (rt, _) = RemoteApprovalRuntime::open(&home, true, RemoteApprovalMode::RemotePreferred);
         rt.set_pin("4821").unwrap();
 
-        // 24 simultaneous guesses, the last one correct. Before the attempts
-        // were serialized all of them passed the lockout check together, so
-        // the correct guess succeeded although the limit is 5 failures.
-        let attempts = 24usize;
-        let barrier = Arc::new(std::sync::Barrier::new(attempts));
+        // 23 simultaneous wrong guesses plus a correct guess fired right after
+        // PIN_FAIL_LIMIT wrong guesses complete. Before attempts were
+        // serialized all of them passed the lockout check together, so the
+        // correct guess succeeded although the limit is 5 failures. Using a
+        // condvar instead of a fixed sleep avoids debug-mode hash_pin timing
+        // flakes on busy CI runners (where <5 hashes in 300ms would let the
+        // correct guess arrive early and reset pin_failures to 0).
+        let wrong_attempts = 23usize;
+        let attempts = wrong_attempts + 1;
+        let barrier = Arc::new(std::sync::Barrier::new(wrong_attempts));
+        let done_wrong = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
         let order = Arc::new(Mutex::new(Vec::new()));
-        let handles: Vec<_> = (0..attempts)
+        let mut handles: Vec<_> = (0..wrong_attempts)
             .map(|i| {
                 let rt = Arc::clone(&rt);
                 let barrier = Arc::clone(&barrier);
+                let done_wrong = Arc::clone(&done_wrong);
                 let order = Arc::clone(&order);
                 std::thread::spawn(move || {
                     barrier.wait();
-                    // Give the wrong guesses a head start so the correct one
-                    // is certain to arrive after the fifth failure.
-                    let guess = if i + 1 == attempts {
-                        std::thread::sleep(Duration::from_millis(300));
-                        "4821".to_owned()
-                    } else {
-                        format!("{:04}", 1000 + i)
-                    };
+                    let guess = format!("{:04}", 1000 + i);
                     let result = rt.verify_pin_if_configured(Some(&guess));
                     order.lock().unwrap().push((guess, result));
+                    let (lock, cvar) = &*done_wrong;
+                    let mut count = lock.lock().unwrap();
+                    *count += 1;
+                    if *count >= PIN_FAIL_LIMIT as usize {
+                        cvar.notify_all();
+                    }
                 })
             })
             .collect();
+        {
+            let rt = Arc::clone(&rt);
+            let done_wrong = Arc::clone(&done_wrong);
+            let order = Arc::clone(&order);
+            handles.push(std::thread::spawn(move || {
+                let (lock, cvar) = &*done_wrong;
+                let mut count = lock.lock().unwrap();
+                while *count < PIN_FAIL_LIMIT as usize {
+                    count = cvar.wait(count).unwrap();
+                }
+                drop(count);
+                let guess = "4821".to_owned();
+                let result = rt.verify_pin_if_configured(Some(&guess));
+                order.lock().unwrap().push((guess, result));
+            }));
+        }
         for handle in handles {
             handle.join().unwrap();
         }
