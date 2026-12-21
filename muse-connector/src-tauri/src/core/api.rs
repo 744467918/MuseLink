@@ -7288,6 +7288,13 @@ mod tests {
         let notices = tasks.awaiting_muse_handoffs();
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].task_id, id);
+        assert_eq!(notices[0].token_id, e.a.token.id);
+        assert!(
+            notices[0]
+                .short_code
+                .as_deref()
+                .is_some_and(|c| c.starts_with('#'))
+        );
         assert_eq!(notices[0].title, "Private handoff");
         let pending = e.http(a, "?direction=agent_to_muse", None, 200).await;
         let hint = pending["tasks"][0]["respond_hint"].as_str().unwrap();
@@ -7354,6 +7361,13 @@ mod tests {
         let results = tasks.recent_muse_results();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].task_id, id);
+        assert_eq!(results[0].token_id, e.a.token.id);
+        assert!(
+            results[0]
+                .short_code
+                .as_deref()
+                .is_some_and(|c| c.starts_with('#'))
+        );
         assert_eq!(results[0].title, "Private handoff");
         assert_eq!(
             serde_json::to_value(results[0].outcome).unwrap(),
@@ -7714,5 +7728,156 @@ mod tests {
 
         // Subsequent fresh request from the still-valid token without `agent_tasks` scope returns 403.
         e.http(&a, &format!("/{task_id}"), None, 403).await;
+    }
+
+    #[tokio::test]
+    async fn approval_state_serializes_muse_handoff_notices_only_when_authenticated() {
+        let e = CollaborationEnv::new();
+        let (remote, err) = RemoteApprovalRuntime::open(
+            &e.env.dir.join("remote-approval"),
+            true,
+            crate::core::remote_approval::RemoteApprovalMode::Both,
+        );
+        assert!(err.is_none());
+        e.env.state.attach_remote_approval(remote.clone());
+        let app = router(e.env.state.clone());
+
+        let handoff = e.handoff("state-serialization").await;
+        let task_id = handoff["task_id"].as_str().unwrap().to_owned();
+
+        // Unauthenticated GET /approval/api/state must omit both notice lists.
+        let unauth_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/approval/api/state")
+                    .header("host", "127.0.0.1:18790")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::OK);
+        let unauth_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(unauth_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unauth_json["authenticated"], false);
+        assert!(unauth_json.get("awaiting_muse_handoffs").is_none());
+        assert!(unauth_json.get("recent_muse_results").is_none());
+
+        // Pair a remote device and obtain its session cookie.
+        let issued = remote.create_pairing_code("Test Phone").unwrap();
+        let pair_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/approval/api/pair")
+                    .header("host", "127.0.0.1:18790")
+                    .header("origin", "http://127.0.0.1:18790")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"code": issued.code, "label": "Test Phone"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pair_resp.status(), StatusCode::OK);
+        let cookie_header = pair_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        // Authenticated GET /approval/api/state exposes awaiting_muse_handoffs with token_id & short_code.
+        let authed_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/approval/api/state")
+                    .header("host", "127.0.0.1:18790")
+                    .header(header::COOKIE, &cookie_header)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed_resp.status(), StatusCode::OK);
+        let authed_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(authed_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(authed_json["authenticated"], true);
+        let awaiting = authed_json["awaiting_muse_handoffs"].as_array().unwrap();
+        assert_eq!(awaiting.len(), 1);
+        assert_eq!(awaiting[0]["task_id"], task_id);
+        assert_eq!(awaiting[0]["token_id"], e.a.token.id);
+        assert!(
+            awaiting[0]["short_code"]
+                .as_str()
+                .is_some_and(|c| c.starts_with('#'))
+        );
+        assert!(
+            authed_json["recent_muse_results"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Once Muse returns a result, it leaves awaiting_muse_handoffs and appears in recent_muse_results.
+        e.http(
+            &e.a.secret,
+            &format!("/{task_id}/muse-result"),
+            Some(json!({"summary": "All done", "outcome": "completed"})),
+            200,
+        )
+        .await;
+        let after_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/approval/api/state")
+                    .header("host", "127.0.0.1:18790")
+                    .header(header::COOKIE, &cookie_header)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_resp.status(), StatusCode::OK);
+        let after_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(after_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            after_json["awaiting_muse_handoffs"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let recent = after_json["recent_muse_results"].as_array().unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0]["task_id"], task_id);
+        assert_eq!(recent[0]["token_id"], e.a.token.id);
+        assert!(
+            recent[0]["short_code"]
+                .as_str()
+                .is_some_and(|c| c.starts_with('#'))
+        );
+        assert_eq!(recent[0]["outcome"], "completed");
+        assert_eq!(recent[0]["summary"], "All done");
+        assert_eq!(recent[0]["summary_truncated"], false);
     }
 }

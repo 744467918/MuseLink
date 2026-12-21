@@ -174,7 +174,10 @@ export function TaskDetail({
   } | null>(null);
   const prevTaskStateRef = useRef<{ taskId: string; status: string } | null>(null);
   const dialogListRef = useRef<HTMLDivElement | null>(null);
+  const noticeCopiedTimerRef = useRef<number | null>(null);
   const taskIdForReset = task?.task_id ?? "";
+  const activeTaskIdRef = useRef(taskIdForReset);
+  activeTaskIdRef.current = taskIdForReset;
   const currentTaskStatus = task?.status ?? "";
   const unansweredClarificationKey =
     task?.clarifications
@@ -187,6 +190,20 @@ export function TaskDetail({
   useEffect(() => {
     setSummaryExpanded(false);
   }, [taskIdForReset, task?.latest_result?.revision]);
+
+  useEffect(() => {
+    setNoticeCopied(false);
+    if (noticeCopiedTimerRef.current !== null) {
+      window.clearTimeout(noticeCopiedTimerRef.current);
+      noticeCopiedTimerRef.current = null;
+    }
+    return () => {
+      if (noticeCopiedTimerRef.current !== null) {
+        window.clearTimeout(noticeCopiedTimerRef.current);
+        noticeCopiedTimerRef.current = null;
+      }
+    };
+  }, [taskIdForReset]);
 
   useEffect(() => {
     setSelectedClarification(null);
@@ -333,11 +350,21 @@ export function TaskDetail({
     : null;
 
   const copyMuseNotice = async () => {
+    const copiedTaskId = task.task_id;
     try {
       await navigator.clipboard.writeText(buildMuseHandoffNotice(language, task));
-      setNoticeCopied(true);
       toast.success(t("提醒已复制，可粘贴到 {0} 的对话中", museLabel));
-      window.setTimeout(() => setNoticeCopied(false), 2200);
+      if (activeTaskIdRef.current !== copiedTaskId) {
+        return;
+      }
+      setNoticeCopied(true);
+      if (noticeCopiedTimerRef.current !== null) {
+        window.clearTimeout(noticeCopiedTimerRef.current);
+      }
+      noticeCopiedTimerRef.current = window.setTimeout(() => {
+        setNoticeCopied(false);
+        noticeCopiedTimerRef.current = null;
+      }, 2200);
     } catch {
       toast.error(t("复制失败，请手动选中复制。"));
     }
@@ -1589,7 +1616,12 @@ export function TaskDetail({
           <span>{t("已送达 {0} 收件箱，等待对方拉取并签收。", museLabel)}</span>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span>{t("如 {0} 未在等待，可复制提醒发到对话中。", museLabel)}</span>
-            <Button size="sm" variant="outline" onClick={() => void copyMuseNotice()}>
+            <Button
+              size="sm"
+              variant="outline"
+              className="shrink-0"
+              onClick={() => void copyMuseNotice()}
+            >
               {noticeCopied ? (
                 <Check data-icon="inline-start" className="size-3.5" />
               ) : (

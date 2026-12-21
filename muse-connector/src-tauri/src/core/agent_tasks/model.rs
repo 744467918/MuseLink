@@ -999,6 +999,8 @@ pub struct TaskApprovalView {
 #[derive(Debug, Clone, Serialize)]
 pub struct MuseHandoffNoticeView {
     pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_code: Option<String>,
     pub title: String,
     pub token_id: String,
     pub token_label: String,
@@ -1010,7 +1012,10 @@ pub struct MuseHandoffNoticeView {
 #[derive(Debug, Clone, Serialize)]
 pub struct MuseResultNoticeView {
     pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_code: Option<String>,
     pub title: String,
+    pub token_id: String,
     pub token_label: String,
     pub outcome: MuseResultOutcome,
     pub summary: String,

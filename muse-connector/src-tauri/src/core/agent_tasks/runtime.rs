@@ -27,6 +27,10 @@ use tokio::sync::watch;
 const RECENT_MUSE_RESULT_HOURS: i64 = 24;
 /// 状态提示中 Muse 结果摘要的最大字节数（完整内容通过任务详情读取）。
 const MUSE_RESULT_NOTICE_BYTES: usize = 600;
+/// `/approval/api/state` 最多返回的待 Muse 签收反向交接条目数（保留最新条目）。
+const MAX_AWAITING_MUSE_HANDOFFS: usize = 32;
+/// `/approval/api/state` 最多返回的近期 Muse 结果条目数（保留最新条目）。
+const MAX_RECENT_MUSE_RESULTS: usize = 30;
 
 use super::super::access::{ERR_NOT_AUTHORIZED, ERR_PROTECTED, Operation};
 use super::super::access_runtime::AccessRuntime;
@@ -838,9 +842,30 @@ impl AgentTaskRuntime {
         (queued, needs_attention)
     }
 
+    /// 一次性在单次状态锁下采样远程审批台所需的全部只读任务视图，保证
+    /// `pending_task_approvals`、`awaiting_muse_handoffs` 与 `recent_muse_results` 彼此原子一致，
+    /// 不会在同一响应帧中出现同一 `task_id` 同时位于待签收与近期结果列表的瞬态重叠。
+    pub fn remote_approval_views(
+        &self,
+    ) -> (
+        Vec<TaskApprovalView>,
+        Vec<MuseHandoffNoticeView>,
+        Vec<MuseResultNoticeView>,
+    ) {
+        let st = self.current_state();
+        let now = chrono::Utc::now();
+        let pending = Self::collect_pending_approvals(&st, now.timestamp_millis());
+        let awaiting = Self::collect_awaiting_muse_handoffs(&st);
+        let recent = Self::collect_recent_muse_results(&st, now);
+        (pending, awaiting, recent)
+    }
+
     pub fn pending_approvals(&self) -> Vec<TaskApprovalView> {
         let st = self.current_state();
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        Self::collect_pending_approvals(&st, chrono::Utc::now().timestamp_millis())
+    }
+
+    fn collect_pending_approvals(st: &RuntimeState, now_ms: i64) -> Vec<TaskApprovalView> {
         let mut list: Vec<TaskApprovalView> = st
             .tasks
             .values()
@@ -851,59 +876,122 @@ impl AgentTaskRuntime {
         list
     }
 
-    /// 已确认发送、仍在等待 Muse 签收的反向交接，按创建时间排序。
+    /// 已确认发送、仍在等待 Muse 签收且未归档（含所属空间未归档）的反向交接。
+    /// 协作任务未启用时返回空；按创建时间升序返回，超出上限时丢弃最旧条目、保留最新条目，防止 `/approval/api/state` 载荷膨胀。
     pub fn awaiting_muse_handoffs(&self) -> Vec<MuseHandoffNoticeView> {
         let st = self.current_state();
-        let mut list: Vec<MuseHandoffNoticeView> = st
+        Self::collect_awaiting_muse_handoffs(&st)
+    }
+
+    fn collect_awaiting_muse_handoffs(st: &RuntimeState) -> Vec<MuseHandoffNoticeView> {
+        if !st.enabled {
+            return Vec::new();
+        }
+        let mut keyed: Vec<(
+            Option<chrono::DateTime<chrono::Utc>>,
+            u64,
+            MuseHandoffNoticeView,
+        )> = st
             .tasks
             .values()
             .filter(|t| {
-                !t.archived
+                !st.is_effectively_archived(t)
                     && t.direction == TaskDirection::AgentToMuse
                     && t.status == AgentTaskStatus::AwaitingMuseAck
             })
-            .map(|t| MuseHandoffNoticeView {
-                task_id: t.task_id.clone(),
-                title: t.spec.title.clone(),
-                token_id: t.token_id.clone(),
-                token_label: t.token_label.clone(),
-                to: t.effective_to(),
-                created_at: t.created_at.clone(),
+            .map(|t| {
+                let parsed = chrono::DateTime::parse_from_rfc3339(&t.created_at)
+                    .ok()
+                    .map(|dt| dt.with_timezone(&chrono::Utc));
+                (
+                    parsed,
+                    t.last_change_seq,
+                    MuseHandoffNoticeView {
+                        task_id: t.task_id.clone(),
+                        short_code: t.short_code.clone(),
+                        title: t.spec.title.clone(),
+                        token_id: t.token_id.clone(),
+                        token_label: t.token_label.clone(),
+                        to: t.effective_to(),
+                        created_at: t.created_at.clone(),
+                    },
+                )
             })
             .collect();
-        list.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-        list
+        keyed.sort_by(|(a_dt, a_seq, a), (b_dt, b_seq, b)| {
+            a_dt.cmp(b_dt)
+                .then_with(|| a_seq.cmp(b_seq))
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.task_id.cmp(&b.task_id))
+        });
+        if keyed.len() > MAX_AWAITING_MUSE_HANDOFFS {
+            let drop_count = keyed.len() - MAX_AWAITING_MUSE_HANDOFFS;
+            keyed.drain(..drop_count);
+        }
+        keyed.into_iter().map(|(_, _, view)| view).collect()
     }
 
-    /// 最近 24 小时内 Muse 交回结果、未归档的反向交接，按交回时间排序；摘要截断为提示用的短文本。
+    /// 最近 24 小时内 Muse 交回结果且未归档（含所属空间未归档）的反向交接。
+    /// 协作任务未启用时返回空；按交回时间升序返回，超出上限时丢弃最旧条目、保留最新条目，摘要截断为提示用的短文本。
     pub fn recent_muse_results(&self) -> Vec<MuseResultNoticeView> {
         let st = self.current_state();
-        let since = chrono::Utc::now() - chrono::Duration::hours(RECENT_MUSE_RESULT_HOURS);
-        let mut list: Vec<MuseResultNoticeView> = st
+        Self::collect_recent_muse_results(&st, chrono::Utc::now())
+    }
+
+    fn collect_recent_muse_results(
+        st: &RuntimeState,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<MuseResultNoticeView> {
+        if !st.enabled {
+            return Vec::new();
+        }
+        let since = now - chrono::Duration::hours(RECENT_MUSE_RESULT_HOURS);
+        let mut keyed: Vec<(chrono::DateTime<chrono::Utc>, u64, MuseResultNoticeView)> = st
             .tasks
             .values()
-            .filter(|t| !t.archived && t.direction == TaskDirection::AgentToMuse)
+            .filter(|t| {
+                !st.is_effectively_archived(t)
+                    && t.direction == TaskDirection::AgentToMuse
+                    && t.status == AgentTaskStatus::MuseAcked
+            })
             .filter_map(|t| {
                 let result = t.muse_result.as_ref()?;
-                let at = chrono::DateTime::parse_from_rfc3339(&result.submitted_at).ok()?;
-                if at.with_timezone(&chrono::Utc) < since {
+                let at = chrono::DateTime::parse_from_rfc3339(&result.submitted_at)
+                    .ok()?
+                    .with_timezone(&chrono::Utc);
+                if at < since {
                     return None;
                 }
                 let (summary, summary_truncated) =
                     super::model::truncate_utf8_bytes(&result.summary, MUSE_RESULT_NOTICE_BYTES);
-                Some(MuseResultNoticeView {
-                    task_id: t.task_id.clone(),
-                    title: t.spec.title.clone(),
-                    token_label: t.token_label.clone(),
-                    outcome: result.outcome,
-                    summary,
-                    summary_truncated,
-                    submitted_at: result.submitted_at.clone(),
-                })
+                Some((
+                    at,
+                    t.last_change_seq,
+                    MuseResultNoticeView {
+                        task_id: t.task_id.clone(),
+                        short_code: t.short_code.clone(),
+                        title: t.spec.title.clone(),
+                        token_id: t.token_id.clone(),
+                        token_label: t.token_label.clone(),
+                        outcome: result.outcome,
+                        summary,
+                        summary_truncated,
+                        submitted_at: result.submitted_at.clone(),
+                    },
+                ))
             })
             .collect();
-        list.sort_by(|a, b| a.submitted_at.cmp(&b.submitted_at));
-        list
+        keyed.sort_by(|(a_dt, a_seq, a), (b_dt, b_seq, b)| {
+            a_dt.cmp(b_dt)
+                .then_with(|| a_seq.cmp(b_seq))
+                .then_with(|| a.submitted_at.cmp(&b.submitted_at))
+                .then_with(|| a.task_id.cmp(&b.task_id))
+        });
+        if keyed.len() > MAX_RECENT_MUSE_RESULTS {
+            let drop_count = keyed.len() - MAX_RECENT_MUSE_RESULTS;
+            keyed.drain(..drop_count);
+        }
+        keyed.into_iter().map(|(_, _, view)| view).collect()
     }
 
     /// 轻量只读筛选等待自动派发本机 CLI 的排队任务：不执行任何 Git 子进程或磁盘体积统计。
@@ -7689,6 +7777,421 @@ mod tests {
             );
         }
 
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn awaiting_muse_handoffs_and_recent_muse_results_enforce_caps_window_and_archival() {
+        let (base, _project, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let now = chrono::Utc::now();
+
+        let make_reverse = |id: &str,
+                            short_code: &str,
+                            space_id: &str,
+                            token_id: &str,
+                            token_label: &str,
+                            created_at: chrono::DateTime<chrono::Utc>,
+                            status: AgentTaskStatus,
+                            muse_result: Option<MuseResult>,
+                            archived: bool| {
+            let created_iso = created_at.to_rfc3339();
+            TaskRecord {
+                previous_attempt: None,
+                short_code: Some(short_code.to_owned()),
+                failed_attempts: Vec::new(),
+                failed_attempts_dropped: 0,
+                side_effects: Vec::new(),
+                side_effects_dropped: 0,
+                irreversible_side_effects_dropped: 0,
+                handoff_count: 0,
+                max_handoffs: DEFAULT_MAX_HANDOFFS,
+                host_restarted_stale: false,
+                pending_events: Vec::new(),
+                dependency_override: false,
+                direction: TaskDirection::AgentToMuse,
+                from: Some(TaskEndpoint::Agent {
+                    worker_kind: Some("test".into()),
+                    worker_id: Some("local-worker".into()),
+                    label: Some("Local Agent".into()),
+                }),
+                to: Some(TaskEndpoint::Muse {
+                    token_id: token_id.to_owned(),
+                    label: token_label.to_owned(),
+                }),
+                messages: Vec::new(),
+                last_change_seq: 1,
+                muse_ack_note: None,
+                muse_acked_at: if status == AgentTaskStatus::MuseAcked {
+                    Some(created_iso.clone())
+                } else {
+                    None
+                },
+                muse_result,
+                inherited_from_task_id: None,
+                task_id: id.to_owned(),
+                space_id: space_id.to_owned(),
+                token_id: token_id.to_owned(),
+                token_label: token_label.to_owned(),
+                spec: super::super::model::TaskSpec {
+                    title: format!("Title {id}"),
+                    goal: "Reverse handoff body".into(),
+                    root: String::new(),
+                    cwd: String::new(),
+                    acceptance_criteria: Vec::new(),
+                    out_of_scope: Vec::new(),
+                    scope_paths: Vec::new(),
+                    context_refs: Vec::new(),
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: None,
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: Vec::new(),
+                    timeout_sec: 1800,
+                    max_revisions: 1,
+                    idempotency_key: format!("idem-{id}"),
+                },
+                spec_hash: "hash".into(),
+                status,
+                workspace_mode: WorkspaceMode::Inplace,
+                source_cwd: PathBuf::new(),
+                effective_cwd: PathBuf::new(),
+                managed_worktree: None,
+                worker: None,
+                revision: 1,
+                event_seq: 1,
+                approval_expires_at_ms: None,
+                approved_by: Some("desktop:local".into()),
+                plan: None,
+                clarifications: Vec::new(),
+                revisions: Vec::new(),
+                latest_result: None,
+                terminal_reason: None,
+                archived,
+                archived_at: archived.then(|| created_iso.clone()),
+                created_at: created_iso.clone(),
+                updated_at: created_iso,
+            }
+        };
+
+        let archived_space = rt.create_space("ArchivedHandoffSpace", None).unwrap();
+        rt.set_space_archived(&archived_space.space_id, true)
+            .unwrap();
+
+        // 1) awaiting_muse_handoffs: cap (32), drop oldest while keeping ascending order,
+        //    include short_code/token_id, exclude task-archived & space-archived & non-awaiting.
+        {
+            let mut st = rt.state.lock().unwrap();
+            for i in 0..(MAX_AWAITING_MUSE_HANDOFFS + 5) {
+                let id = format!("await-{i:02}");
+                let tok_id = if i % 2 == 0 {
+                    p.token_id.as_str()
+                } else {
+                    "tok_b"
+                };
+                let tok_label = if i % 2 == 0 { "Muse A" } else { "Muse B" };
+                let rec = make_reverse(
+                    &id,
+                    &format!("#{}", i + 1),
+                    DEFAULT_SPACE_ID,
+                    tok_id,
+                    tok_label,
+                    now - chrono::Duration::minutes((40 - i) as i64),
+                    AgentTaskStatus::AwaitingMuseAck,
+                    None,
+                    false,
+                );
+                st.tasks.insert(id, rec);
+            }
+            // Task-archived & space-archived awaiting handoffs must be excluded.
+            st.tasks.insert(
+                "await-archived-task".into(),
+                make_reverse(
+                    "await-archived-task",
+                    "#900",
+                    DEFAULT_SPACE_ID,
+                    &p.token_id,
+                    "Muse A",
+                    now,
+                    AgentTaskStatus::AwaitingMuseAck,
+                    None,
+                    true,
+                ),
+            );
+            st.tasks.insert(
+                "await-archived-space".into(),
+                make_reverse(
+                    "await-archived-space",
+                    "#901",
+                    &archived_space.space_id,
+                    &p.token_id,
+                    "Muse A",
+                    now,
+                    AgentTaskStatus::AwaitingMuseAck,
+                    None,
+                    false,
+                ),
+            );
+        }
+
+        let awaiting = rt.awaiting_muse_handoffs();
+        assert_eq!(awaiting.len(), MAX_AWAITING_MUSE_HANDOFFS);
+        assert_eq!(awaiting.first().unwrap().task_id, "await-05");
+        assert_eq!(awaiting.first().unwrap().short_code.as_deref(), Some("#6"));
+        assert_eq!(awaiting.first().unwrap().token_id, "tok_b");
+        assert_eq!(
+            awaiting.last().unwrap().task_id,
+            format!("await-{:02}", MAX_AWAITING_MUSE_HANDOFFS + 4)
+        );
+        assert!(
+            awaiting
+                .iter()
+                .all(|n| n.task_id != "await-archived-task" && n.task_id != "await-archived-space")
+        );
+
+        // 2) recent_muse_results: cap (30), drop oldest while keeping ascending order,
+        //    24h window cutoff, UTF-8 600-byte truncation, completed + failed, token_id + short_code,
+        //    and exclusion of task-archived & space-archived records.
+        let long_cjk = "中文摘要测试😀".repeat(60); // > 600 bytes multi-byte UTF-8
+        assert!(long_cjk.len() > MUSE_RESULT_NOTICE_BYTES);
+
+        {
+            let mut st = rt.state.lock().unwrap();
+            // Keep one pending handoff per token for the disable and revocation checks.
+            st.tasks
+                .retain(|id, _| matches!(id.as_str(), "await-00" | "await-01"));
+
+            for i in 0..(MAX_RECENT_MUSE_RESULTS + 4) {
+                let id = format!("res-{i:02}");
+                let submitted_at = (now - chrono::Duration::minutes((40 - i) as i64)).to_rfc3339();
+                let is_last = i == MAX_RECENT_MUSE_RESULTS + 3;
+                let (outcome, summary) = if is_last {
+                    (MuseResultOutcome::Failed, long_cjk.clone())
+                } else {
+                    (MuseResultOutcome::Completed, format!("Short summary {i}"))
+                };
+                let tok_id = if is_last {
+                    "tok_muse_b"
+                } else {
+                    p.token_id.as_str()
+                };
+                let tok_label = if is_last { "Muse B" } else { "Muse A" };
+                let rec = make_reverse(
+                    &id,
+                    &format!("#{}", 100 + i),
+                    DEFAULT_SPACE_ID,
+                    tok_id,
+                    tok_label,
+                    now - chrono::Duration::hours(1),
+                    AgentTaskStatus::MuseAcked,
+                    Some(MuseResult {
+                        outcome,
+                        summary,
+                        submitted_by: tok_label.to_owned(),
+                        submitted_at,
+                    }),
+                    false,
+                );
+                st.tasks.insert(id, rec);
+            }
+
+            // Older than 24h window -> excluded.
+            st.tasks.insert(
+                "res-expired".into(),
+                make_reverse(
+                    "res-expired",
+                    "#800",
+                    DEFAULT_SPACE_ID,
+                    &p.token_id,
+                    "Muse A",
+                    now - chrono::Duration::hours(26),
+                    AgentTaskStatus::MuseAcked,
+                    Some(MuseResult {
+                        outcome: MuseResultOutcome::Completed,
+                        summary: "too old".into(),
+                        submitted_by: "Muse A".into(),
+                        submitted_at: (now
+                            - chrono::Duration::hours(24)
+                            - chrono::Duration::minutes(1))
+                        .to_rfc3339(),
+                    }),
+                    false,
+                ),
+            );
+            // Archived task -> excluded.
+            st.tasks.insert(
+                "res-archived-task".into(),
+                make_reverse(
+                    "res-archived-task",
+                    "#801",
+                    DEFAULT_SPACE_ID,
+                    &p.token_id,
+                    "Muse A",
+                    now,
+                    AgentTaskStatus::MuseAcked,
+                    Some(MuseResult {
+                        outcome: MuseResultOutcome::Completed,
+                        summary: "archived task".into(),
+                        submitted_by: "Muse A".into(),
+                        submitted_at: now.to_rfc3339(),
+                    }),
+                    true,
+                ),
+            );
+            // Task inside archived space -> excluded.
+            st.tasks.insert(
+                "res-archived-space".into(),
+                make_reverse(
+                    "res-archived-space",
+                    "#802",
+                    &archived_space.space_id,
+                    &p.token_id,
+                    "Muse A",
+                    now,
+                    AgentTaskStatus::MuseAcked,
+                    Some(MuseResult {
+                        outcome: MuseResultOutcome::Completed,
+                        summary: "archived space".into(),
+                        submitted_by: "Muse A".into(),
+                        submitted_at: now.to_rfc3339(),
+                    }),
+                    false,
+                ),
+            );
+        }
+
+        let results = rt.recent_muse_results();
+        assert_eq!(results.len(), MAX_RECENT_MUSE_RESULTS);
+        // Oldest 4 (res-00..res-03) dropped; ascending order preserved.
+        assert_eq!(results.first().unwrap().task_id, "res-04");
+        assert_eq!(results.first().unwrap().token_id, p.token_id);
+        assert_eq!(results.first().unwrap().short_code.as_deref(), Some("#104"));
+        assert!(!results.first().unwrap().summary_truncated);
+        assert_eq!(
+            serde_json::to_value(results.first().unwrap().outcome).unwrap(),
+            "completed"
+        );
+
+        let latest = results.last().unwrap();
+        assert_eq!(
+            latest.task_id,
+            format!("res-{:02}", MAX_RECENT_MUSE_RESULTS + 3)
+        );
+        assert_eq!(latest.token_id, "tok_muse_b");
+        assert_eq!(latest.token_label, "Muse B");
+        assert_eq!(
+            latest.short_code.as_deref(),
+            Some(format!("#{}", 100 + MAX_RECENT_MUSE_RESULTS + 3).as_str())
+        );
+        assert_eq!(serde_json::to_value(latest.outcome).unwrap(), "failed");
+        assert!(latest.summary_truncated);
+        assert!(latest.summary.len() <= MUSE_RESULT_NOTICE_BYTES);
+        assert!(latest.summary.starts_with("中文摘要测试😀"));
+
+        assert!(results.iter().all(|r| {
+            r.task_id != "res-expired"
+                && r.task_id != "res-archived-task"
+                && r.task_id != "res-archived-space"
+        }));
+
+        // 3) Disabling agent tasks immediately hides both notice lists even if records exist.
+        assert_eq!(rt.awaiting_muse_handoffs().len(), 2);
+        rt.set_enabled(false);
+        assert!(rt.awaiting_muse_handoffs().is_empty());
+        assert!(rt.recent_muse_results().is_empty());
+        rt.set_enabled(true);
+        assert_eq!(rt.awaiting_muse_handoffs().len(), 2);
+        assert_eq!(rt.recent_muse_results().len(), MAX_RECENT_MUSE_RESULTS);
+
+        // Below the cap, eviction cannot mask a missing time-window filter.
+        {
+            let mut st = rt.state.lock().unwrap();
+            st.tasks.retain(|id, _| {
+                matches!(
+                    id.as_str(),
+                    "await-00" | "await-01" | "res-04" | "res-05" | "res-expired"
+                )
+            });
+            let inside = now - chrono::Duration::hours(24) + chrono::Duration::minutes(1);
+            for (id, at) in [
+                ("res-04", inside.to_rfc3339()),
+                ("res-05", "invalid".into()),
+            ] {
+                let task = st.tasks.get_mut(id).unwrap();
+                task.muse_result.as_mut().unwrap().submitted_at = at;
+            }
+        }
+        let recent = rt.recent_muse_results();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].task_id, "res-04");
+
+        // Revocation cancels only active work for this token, preserving submitted results.
+        assert_eq!(rt.revoke_token_tasks(&p.token_id, "token disabled"), 1);
+        assert_eq!(
+            rt.state.lock().unwrap().tasks["await-00"].status,
+            AgentTaskStatus::Cancelled
+        );
+        let pending = rt.awaiting_muse_handoffs();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].task_id, "await-01");
+        let history = rt.recent_muse_results();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].task_id, "res-04");
+        assert_eq!(history[0].token_id, p.token_id);
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn remote_approval_views_keep_handoff_states_disjoint_without_notifying_on_read() {
+        use crate::core::agent_tokens::AgentTokenDraft;
+        use serde_json::json;
+
+        let (base, _, rt, _) = setup_test_env(AgentTaskInboxMode::StrictApproval);
+        let issued = rt
+            .access
+            .create_agent_token(AgentTokenDraft::default(), false, |_| {})
+            .unwrap();
+        let token = &issued.token.id;
+        let handoff = |title: &str| {
+            let req = serde_json::from_value(json!({
+                "worker_kind": "test", "worker_id": "local", "target_token_id": token,
+                "title": title, "summary": "ready"
+            }))
+            .unwrap();
+            rt.handoff_to_muse(req).unwrap()["task_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let waiting = handoff("pending approval");
+        let sent = handoff("sent");
+        let done = handoff("done");
+        for id in [&sent, &done] {
+            rt.decide_approval(id, true, "desktop", None).unwrap();
+        }
+        rt.submit_muse_result(token, &done, MuseResultOutcome::Completed, "first")
+            .unwrap();
+
+        let events = rt.subscribe();
+        let (pending, awaiting, recent) = rt.remote_approval_views();
+        assert!(!events.has_changed().unwrap());
+        assert_eq!((pending.len(), awaiting.len(), recent.len()), (1, 1, 1));
+        assert_eq!(pending[0].task_id, waiting);
+        assert_eq!(awaiting[0].task_id, sent);
+        assert_eq!(recent[0].task_id, done);
+        // The approval countdown can tick between separate reads.
+        assert_eq!(pending[0].task_id, rt.pending_approvals()[0].task_id);
+        assert_eq!(json!(awaiting), json!(rt.awaiting_muse_handoffs()));
+        assert_eq!(json!(recent), json!(rt.recent_muse_results()));
+
+        rt.submit_muse_result(token, &sent, MuseResultOutcome::Completed, "second")
+            .unwrap();
+        assert!(events.has_changed().unwrap());
+        let (pending, awaiting, recent) = rt.remote_approval_views();
+        assert_eq!((pending.len(), awaiting.len(), recent.len()), (1, 0, 2));
+        assert!(recent.iter().any(|r| r.task_id == sent));
+        assert!(recent.iter().any(|r| r.task_id == done));
         let _ = std::fs::remove_dir_all(base);
     }
 }

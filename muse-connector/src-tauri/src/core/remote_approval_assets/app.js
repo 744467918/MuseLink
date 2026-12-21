@@ -181,10 +181,11 @@
       taskBoundaryCount: "边界 {0} 条",
       taskNotifyTitle: "MuseLink 协作任务待确认",
       taskToastApproved: "已放行该协作任务至本地任务箱。",
+      taskToastApprovedSend: "已确认发送该反向交接。",
       taskToastDenied: "已拒绝该协作任务。",
       handoffNoticeTitle: "等待 Muse 查收的反向交接",
       handoffNoticeSub: "Muse 只有在对话中被提醒或正在等待时才会处理。如未在等待，请复制下面的提醒发到 Muse 的对话中。",
-      handoffNoticeText: "MuseLink 收到了反向交接「{0}」（task_id: {1}）。请用 GET /agent/v1/agent-tasks/{1} 读取正文并处理，完成后用 POST /agent/v1/agent-tasks/{1}/muse-result 交回结果。",
+      handoffNoticeText: "MuseLink 收到了反向交接{2}「{0}」（task_id: {1}）。请用 GET /agent/v1/agent-tasks/{1} 读取正文并处理，完成后用 POST /agent/v1/agent-tasks/{1}/muse-result 交回结果。",
       handoffNoticeCopy: "复制提醒",
       handoffNoticeCopied: "提醒已复制，可粘贴到 Muse 的对话中。",
       handoffNoticeDismiss: "关闭",
@@ -402,10 +403,11 @@
       taskBoundaryCount: "{0} boundaries",
       taskNotifyTitle: "MuseLink Task Confirmation Needed",
       taskToastApproved: "Task approved into the local inbox.",
+      taskToastApprovedSend: "Reverse handoff approved for delivery.",
       taskToastDenied: "Task denied.",
       handoffNoticeTitle: "Reverse handoffs waiting for Muse",
       handoffNoticeSub: "Muse only picks up a handoff when reminded in chat or while it is waiting for handoffs. If it is not waiting, copy this reminder into your chat with Muse.",
-      handoffNoticeText: "A reverse handoff \"{0}\" (task_id: {1}) has arrived in MuseLink. Read it with GET /agent/v1/agent-tasks/{1}, do the work, and return the result with POST /agent/v1/agent-tasks/{1}/muse-result.",
+      handoffNoticeText: "A reverse handoff{2} \"{0}\" (task_id: {1}) has arrived in MuseLink. Read it with GET /agent/v1/agent-tasks/{1}, do the work, and return the result with POST /agent/v1/agent-tasks/{1}/muse-result.",
       handoffNoticeCopy: "Copy reminder",
       handoffNoticeCopied: "Reminder copied. Paste it into your chat with Muse.",
       handoffNoticeDismiss: "Close",
@@ -623,10 +625,11 @@
       taskBoundaryCount: "境界 {0} 件",
       taskNotifyTitle: "MuseLink 連携タスクの確認が必要です",
       taskToastApproved: "連携タスクをローカル受信箱へ承認しました。",
+      taskToastApprovedSend: "この逆引き継ぎの送信を承認しました。",
       taskToastDenied: "連携タスクを拒否しました。",
       handoffNoticeTitle: "Muse の受領待ちの逆引き継ぎ",
       handoffNoticeSub: "Muse は、会話で声をかけられたときか待ち受け中にだけ処理します。待ち受けていなければ、この一言をコピーして Muse との会話に送ってください。",
-      handoffNoticeText: "MuseLink に逆引き継ぎ「{0}」（task_id: {1}）が届いています。GET /agent/v1/agent-tasks/{1} で本文を読んで対応し、終わったら POST /agent/v1/agent-tasks/{1}/muse-result で結果を返してください。",
+      handoffNoticeText: "MuseLink に逆引き継ぎ{2}「{0}」（task_id: {1}）が届いています。GET /agent/v1/agent-tasks/{1} で本文を読んで対応し、終わったら POST /agent/v1/agent-tasks/{1}/muse-result で結果を返してください。",
       handoffNoticeCopy: "一言をコピー",
       handoffNoticeCopied: "一言をコピーしました。Muse との会話に貼り付けてください。",
       handoffNoticeDismiss: "閉じる",
@@ -844,10 +847,11 @@
       taskBoundaryCount: "경계 {0}개",
       taskNotifyTitle: "MuseLink 협업 작업 확인 필요",
       taskToastApproved: "협업 작업을 로컬 작업함에 승인했습니다.",
+      taskToastApprovedSend: "이 역방향 인계 전송을 승인했습니다.",
       taskToastDenied: "협업 작업을 거부했습니다.",
       handoffNoticeTitle: "Muse 수령 대기 중인 역방향 인계",
       handoffNoticeSub: "Muse는 대화에서 알려 주거나 대기 중일 때만 처리합니다. 대기 중이 아니라면 아래 알림 문구를 복사해 Muse와의 대화에 보내 주세요.",
-      handoffNoticeText: "MuseLink에 역방향 인계 「{0}」(task_id: {1})가 도착했습니다. GET /agent/v1/agent-tasks/{1}로 본문을 읽고 처리한 뒤, POST /agent/v1/agent-tasks/{1}/muse-result로 결과를 돌려주세요.",
+      handoffNoticeText: "MuseLink에 역방향 인계{2} 「{0}」(task_id: {1})가 도착했습니다. GET /agent/v1/agent-tasks/{1}로 본문을 읽고 처리한 뒤, POST /agent/v1/agent-tasks/{1}/muse-result로 결과를 돌려주세요.",
       handoffNoticeCopy: "알림 복사",
       handoffNoticeCopied: "알림 문구를 복사했습니다. Muse와의 대화에 붙여 넣으세요.",
       handoffNoticeDismiss: "닫기",
@@ -905,6 +909,7 @@
   let lang = localStorage.getItem("ml_approval_lang") || detectBrowserLang();
   let appState = null;
   const dismissedHandoffNotices = new Set();
+  let lastHandoffNoticeSig = "";
   let timeAnchor = null;
   function serverTime() {
     return timeAnchor
@@ -1457,7 +1462,7 @@
       denyBtn.type = "button";
       denyBtn.className = "btn btn-outline";
       denyBtn.textContent = d.btnDeny;
-      denyBtn.addEventListener("click", () => handleDecideTask(item.task_id, "deny", null, card));
+      denyBtn.addEventListener("click", () => handleDecideTask(item.task_id, "deny", null, card, isReverseHandoff));
       actions.append(denyBtn);
 
       const approveBtn = document.createElement("button");
@@ -1465,7 +1470,7 @@
       approveBtn.className = "btn btn-primary";
       approveBtn.textContent = isReverseHandoff ? d.taskBtnApproveSend : d.taskBtnApprove;
       approveBtn.addEventListener("click", () =>
-        handleDecideTask(item.task_id, "approve", pinInput ? pinInput.value : null, card)
+        handleDecideTask(item.task_id, "approve", pinInput ? pinInput.value : null, card, isReverseHandoff)
       );
       actions.append(approveBtn);
 
@@ -2069,6 +2074,8 @@
         captureRevision = 0;
         session++;
         knownPendingIds.clear(); knownTaskPendingIds.clear();
+        dismissedHandoffNotices.clear();
+        lastHandoffNoticeSig = "";
       } else if (
         next.seq < currentSeq
         || (next.seq === currentSeq && nextRevision < captureRevision)
@@ -2099,6 +2106,8 @@
       recentPage = 1;
       sessionsPage = 1;
       knownPendingIds.clear(); knownTaskPendingIds.clear();
+      dismissedHandoffNotices.clear();
+      lastHandoffNoticeSig = "";
       stopPolling();
       closeTimedModal();
       setConnBadge("offline");
@@ -2111,6 +2120,7 @@
       $("logout-btn").classList.add("hidden");
       $("notify-btn").classList.add("hidden");
       $("timed-banner").classList.add("hidden");
+      renderHandoffNotice();
       return;
     }
 
@@ -2138,6 +2148,17 @@
       }
     }
     knownTaskPendingIds = new Set(nextTaskPending.map((i) => i.task_id));
+
+    const activeHandoffIds = new Set(
+      (next.awaiting_muse_handoffs || [])
+        .map((item) => item && item.task_id)
+        .filter(Boolean),
+    );
+    for (const id of Array.from(dismissedHandoffNotices)) {
+      if (!activeHandoffIds.has(id)) {
+        dismissedHandoffNotices.delete(id);
+      }
+    }
 
     $("pair-view").classList.add("hidden");
     $("console-view").classList.remove("hidden");
@@ -2176,12 +2197,47 @@
     }
   }
 
+  function formatShortCode(code) {
+    const trimmed = typeof code === "string" ? code.trim() : "";
+    if (!trimmed) return "";
+    const legacy = /^T-(\d+)$/i.exec(trimmed);
+    if (legacy) return `#${legacy[1]}`;
+    return trimmed;
+  }
+
+  async function copyTextToClipboard(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    try {
+      ta.focus();
+      ta.select();
+      if (!document.execCommand("copy")) {
+        throw new Error("execCommand copy failed");
+      }
+    } finally {
+      ta.remove();
+    }
+  }
+
   function noticeTextFor(item) {
-    return t()
-      .handoffNoticeText.split("{0}")
-      .join(item.title || item.task_id)
-      .split("{1}")
-      .join(item.task_id);
+    const shortCode = formatShortCode(item.short_code);
+    const codeSegment = shortCode ? ` ${shortCode}` : "";
+    const rawTitle = typeof item.title === "string" ? item.title.replace(/\s+/g, " ").trim() : "";
+    const title = rawTitle || item.task_id;
+    return t().handoffNoticeText.replace(/\{([012])\}/g, (_, k) => {
+      if (k === "0") return title;
+      if (k === "1") return item.task_id;
+      return codeSegment;
+    });
   }
 
   function renderHandoffNotice() {
@@ -2191,44 +2247,54 @@
     const list = ((appState && appState.awaiting_muse_handoffs) || []).filter(
       (item) => item && item.task_id && !dismissedHandoffNotices.has(item.task_id),
     );
-    container.textContent = "";
     if (list.length === 0) {
+      if (lastHandoffNoticeSig !== "" || container.childNodes.length > 0) {
+        container.textContent = "";
+      }
+      lastHandoffNoticeSig = "";
       section.classList.add("hidden");
       return;
     }
+    const sig = JSON.stringify([
+      lang,
+      list.map((item) => [
+        item.task_id,
+        item.title || "",
+        formatShortCode(item.short_code),
+        item.token_label || (item.to && item.to.label) || "Muse",
+      ]),
+    ]);
+    if (sig === lastHandoffNoticeSig && !section.classList.contains("hidden")) {
+      return;
+    }
+    lastHandoffNoticeSig = sig;
+    container.textContent = "";
     const d = t();
     $("handoff-notice-title").textContent = d.handoffNoticeTitle;
     $("handoff-notice-sub").textContent = d.handoffNoticeSub;
     for (const item of list) {
       const text = noticeTextFor(item);
       const row = document.createElement("div");
-      row.className = "stack-sm";
-      const box = document.createElement("div");
-      box.className = "cmd-box";
-      const pre = document.createElement("pre");
-      pre.className = "cmd-text";
-      pre.textContent = text;
-      const copyBtn = document.createElement("button");
-      copyBtn.type = "button";
-      copyBtn.className = "icon-btn";
-      copyBtn.title = d.handoffNoticeCopy;
-      copyBtn.setAttribute("aria-label", d.handoffNoticeCopy);
-      copyBtn.append(createCopyIcon());
-      copyBtn.addEventListener("click", async () => {
-        try {
-          await navigator.clipboard.writeText(text);
-          copyBtn.textContent = "";
-          copyBtn.append(createCheckIcon());
-          showToast(t().handoffNoticeCopied);
-          setTimeout(() => {
-            copyBtn.textContent = "";
-            copyBtn.append(createCopyIcon());
-          }, 1800);
-        } catch (_) {
-          showToast(t().copyFailed);
-        }
-      });
-      box.append(pre, copyBtn);
+      row.className = "handoff-notice-item";
+
+      const head = document.createElement("div");
+      head.className = "handoff-notice-head";
+      const meta = document.createElement("div");
+      meta.className = "handoff-notice-meta";
+      const targetLabel = item.token_label || (item.to && item.to.label) || "Muse";
+      const targetBadge = document.createElement("span");
+      targetBadge.className = "pill handoff-notice-target";
+      targetBadge.textContent = targetLabel;
+      meta.append(targetBadge);
+
+      const shortCode = formatShortCode(item.short_code);
+      if (shortCode) {
+        const codeBadge = document.createElement("span");
+        codeBadge.className = "pill handoff-notice-code";
+        codeBadge.textContent = shortCode;
+        meta.append(codeBadge);
+      }
+
       const dismiss = document.createElement("button");
       dismiss.type = "button";
       dismiss.className = "btn btn-ghost btn-sm";
@@ -2237,13 +2303,47 @@
         dismissedHandoffNotices.add(item.task_id);
         renderHandoffNotice();
       });
-      row.append(box, dismiss);
+      head.append(meta, dismiss);
+
+      const box = document.createElement("div");
+      box.className = "cmd-box";
+      const pre = document.createElement("pre");
+      pre.className = "cmd-text handoff-notice-text";
+      pre.textContent = text;
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "icon-btn";
+      copyBtn.title = d.handoffNoticeCopy;
+      copyBtn.setAttribute("aria-label", d.handoffNoticeCopy);
+      copyBtn.append(createCopyIcon());
+      let copyResetTimer = null;
+      copyBtn.addEventListener("click", async () => {
+        const copySession = session;
+        try {
+          await copyTextToClipboard(text);
+          if (session !== copySession) return;
+          copyBtn.textContent = "";
+          copyBtn.append(createCheckIcon());
+          showToast(t().handoffNoticeCopied);
+          if (copyResetTimer !== null) clearTimeout(copyResetTimer);
+          copyResetTimer = setTimeout(() => {
+            copyResetTimer = null;
+            copyBtn.textContent = "";
+            copyBtn.append(createCopyIcon());
+          }, 1800);
+        } catch (_) {
+          if (session !== copySession) return;
+          showToast(t().copyFailed);
+        }
+      });
+      box.append(pre, copyBtn);
+      row.append(head, box);
       container.append(row);
     }
     section.classList.remove("hidden");
   }
 
-  async function handleDecideTask(taskId, decision, pin, cardEl) {
+  async function handleDecideTask(taskId, decision, pin, cardEl, isReverse) {
     const buttons = cardEl.querySelectorAll("button");
     buttons.forEach((b) => (b.disabled = true));
     try {
@@ -2252,7 +2352,13 @@
         pin: pin || undefined,
       });
       if (res.state) applyState(res.state);
-      showToast(decision === "approve" ? t().taskToastApproved : t().taskToastDenied);
+      showToast(
+        decision === "approve"
+          ? isReverse
+            ? t().taskToastApprovedSend
+            : t().taskToastApproved
+          : t().taskToastDenied,
+      );
     } catch (err) {
       buttons.forEach((b) => (b.disabled = false));
       if (err && err.data && err.data.state) {
