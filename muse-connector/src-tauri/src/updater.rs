@@ -23,7 +23,6 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
-use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_updater::{Error as UpdaterError, Update, UpdaterExt};
 
 pub const RELEASES_PAGE_URL: &str = "https://github.com/Aenvo/MuseLink/releases/latest";
@@ -815,13 +814,15 @@ fn send_update_notification(
     can_install_in_app: bool,
 ) {
     let (title, body) = update_notification_copy(language, version, can_install_in_app);
-    let _ = app
-        .notification()
-        .builder()
-        .id(UPDATE_NOTIFICATION_ID)
-        .title(title)
-        .body(body)
-        .show();
+    crate::notifications::send(
+        app,
+        crate::notifications::NotificationPayload {
+            id: UPDATE_NOTIFICATION_ID,
+            title,
+            body,
+            action: crate::notifications::NotificationAction::OpenUpdatePrompt,
+        },
+    );
 }
 
 pub fn open_update_prompt(app: &AppHandle) {

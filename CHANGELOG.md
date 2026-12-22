@@ -21,6 +21,8 @@
   - 在 `agent-connection.tsx` 中将未限目录令牌的全局范围摘要直接替换为实际文件夹数或 `整机磁盘`；在 `file-access-panel.tsx` 补齐首次保存整机磁盘时的 `confirm` 确认，并在 `service.rs::save_file_access_edit` 中记录授权模式与范围变更运行日志（切入或扩大至整机磁盘记 `warn`）；在 `remote_approval_assets/app.js`、`roots.tsx`、`local-mcp-card.tsx`、`App.tsx` 与四语 `messages.ts` 同步对齐远程审批副标题、空态监听提示与「允许 Muse 自动执行命令」命名。
 - **补充文件访问 403 拒绝时的 PC 端内部诊断日志**（关联排查 [#67](https://github.com/Aenvo/MuseLink/issues/67)）：保持对外 HTTP 响应仍为统一 `403 "file access denied"`（不向远端暴露路径存在性）的同时，现在会在 PC 本地日志中记录拒绝原因码、是否收到查询串及截断后的 `root`/`path` 摘要，方便快速定位跨会话或编码异常引发的 403 问题。
   - 在 `core/api.rs::resolve_file_request` 中接入 `log_file_access_denied`，经仅本机可见的 `RuntimeLogCategory::Internal` 通道记录 `endpoint`、`op`、`reason`（`unknown_root` / `not_authorized` / `protected_path` / `reparse_point` / `legacy_policy`）、`has_query`、`token_id` 与安全截断后的 `root`/`path`，确保不通过 `/agent/v1/logs` 回传给远端 Agent，并补充回归单测验证。
+- **为桌面系统通知补齐 MuseLink 应用图标展示**：Windows 下的协作任务入箱与新版本提醒现通过原生 WinRT Toast 在通知左侧展示 MuseLink 图标，并在顶栏统一显示 MuseLink 名称与小图标（兼容安装版与便携版，点击通知仍直达对应界面）；Linux 端同步传入本地 PNG 图标路径。
+  - 新增 `src-tauri/src/notifications.rs` 统一封装三端系统通知：复用锁文件内已有的 `tauri-winrt-notification` 发送带 `appLogoOverride`（`icons/128x128.png` 落盘至应用数据目录）与 `on_activated` 点击回调的原生 Toast，启动时向 `HKCU\Software\Classes\AppUserModelId` 注册生产/开发隔离的 `DisplayName` 与 `IconUri`（无需管理员权限），异常时自动回退至 `tauri-plugin-notification`；同步收口 `lib.rs` 与 `updater.rs` 的全部通知入口并补充单元测试。
 
 ### 修复
 - **修复托管 CLI 在隔离副本创建前以主仓库启动导致的权限隔离失效，并新增主仓库意外改动检测**：现在在拉起 Claude Code、Codex 或 Antigravity 前会先幂等预创建本次任务的独立 Git 副本，使工具从启动起即在独立副本内执行与受限编辑，避免将写边界锁定在原项目主仓库；同时将 Claude 一键接入命令更新为用户级 `--scope user`，并在交付验收时额外比对原仓库是否出现意外写入并弹出警示，一并修复英文/韩文运行权限下拉文字截断与右下角通知提示遮挡底部操作按钮的问题。

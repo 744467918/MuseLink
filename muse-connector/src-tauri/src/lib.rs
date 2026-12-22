@@ -4,6 +4,7 @@ mod clipboard;
 pub mod core;
 mod legacy;
 mod log_history;
+mod notifications;
 pub mod profile;
 pub mod service;
 mod tray;
@@ -47,25 +48,15 @@ fn send_macos_prompt_notification(
             "승인 대기 중인 명령이 있습니다. 클릭하여 MuseLink에서 확인하세요.",
         )
     };
-    let _ = app
-        .notification()
-        .builder()
-        .id(id)
-        .title(language.product_name())
-        .body(body)
-        .show();
-}
-
-#[cfg(target_os = "macos")]
-fn focus_main_from_notification(app: &tauri::AppHandle) {
-    let handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        // 若此前处于全屏 Space，先清除 CanJoinAllSpaces 让 macOS 在激活时自动切回主窗口所在桌面
-        if let Some(window) = handle.get_webview_window("main") {
-            let _ = window.set_visible_on_all_workspaces(false);
-        }
-        let _ = tray::open_main(&handle);
-    });
+    notifications::send(
+        app,
+        notifications::NotificationPayload {
+            id,
+            title: language.product_name().to_owned(),
+            body: body.to_owned(),
+            action: notifications::NotificationAction::FocusMain,
+        },
+    );
 }
 
 #[tauri::command]
@@ -2960,6 +2951,7 @@ pub fn run() {
             _ => {}
         })
         .setup(move |app| {
+            notifications::init(&startup.profile);
             app.manage(startup.clone());
             app.manage(updater::UpdaterRuntime::default());
             let last_notified_task_id: Arc<std::sync::Mutex<Option<String>>> =
@@ -2978,25 +2970,27 @@ pub fn run() {
                         notif_id,
                         Some(APPROVAL_NOTIFICATION_ID | SWITCH_NOTIFICATION_ID)
                     ) {
-                        #[cfg(target_os = "macos")]
-                        focus_main_from_notification(&handle);
-                        #[cfg(not(target_os = "macos"))]
-                        tray::show_main(&handle);
+                        notifications::dispatch_action(
+                            &handle,
+                            &notifications::NotificationAction::FocusMain,
+                        );
                         return;
                     }
                     if notif_id == Some(AGENT_TASK_NOTIFICATION_ID) {
-                        #[cfg(target_os = "macos")]
-                        focus_main_from_notification(&handle);
-                        #[cfg(not(target_os = "macos"))]
-                        tray::show_main(&handle);
                         let target_task = last_task_id.lock().ok().and_then(|g| g.clone());
-                        if let Some(window) = handle.get_webview_window("main") {
-                            let _ = window.emit("navigate-to-tasks", target_task);
-                        }
+                        notifications::dispatch_action(
+                            &handle,
+                            &notifications::NotificationAction::OpenTasks {
+                                task_id: target_task,
+                            },
+                        );
                         return;
                     }
                     if notif_id == Some(updater::UPDATE_NOTIFICATION_ID) {
-                        updater::open_update_prompt(&handle);
+                        notifications::dispatch_action(
+                            &handle,
+                            &notifications::NotificationAction::OpenUpdatePrompt,
+                        );
                         return;
                     }
                     if performed.action_id() == "tap" {
@@ -3008,21 +3002,23 @@ pub fn run() {
                                 || svc.agent_tasks().attention_counts().1 > 0
                         });
                         if has_prompt {
-                            #[cfg(target_os = "macos")]
-                            focus_main_from_notification(&handle);
-                            #[cfg(not(target_os = "macos"))]
-                            tray::show_main(&handle);
+                            notifications::dispatch_action(
+                                &handle,
+                                &notifications::NotificationAction::FocusMain,
+                            );
                         } else if has_task_prompt {
-                            #[cfg(target_os = "macos")]
-                            focus_main_from_notification(&handle);
-                            #[cfg(not(target_os = "macos"))]
-                            tray::show_main(&handle);
                             let target_task = last_task_id.lock().ok().and_then(|g| g.clone());
-                            if let Some(window) = handle.get_webview_window("main") {
-                                let _ = window.emit("navigate-to-tasks", target_task);
-                            }
+                            notifications::dispatch_action(
+                                &handle,
+                                &notifications::NotificationAction::OpenTasks {
+                                    task_id: target_task,
+                                },
+                            );
                         } else {
-                            updater::open_update_prompt(&handle);
+                            notifications::dispatch_action(
+                                &handle,
+                                &notifications::NotificationAction::OpenUpdatePrompt,
+                            );
                         }
                     }
                 }
@@ -3285,23 +3281,25 @@ pub fn run() {
                             *guard = Some(approval.task_id.clone());
                         }
                         let lang = notify_ctrl.desktop_state().language;
-                        let body = format!(
-                            "{}: {}",
-                            lang.text(
+                        let title = lang
+                            .text(
                                 "新的 Agent 任务等待入箱审批",
                                 "New Agent task waiting for approval",
                                 "新しいエージェントタスクが承認待ちです",
                                 "새 에이전트 작업이 승인 대기 중입니다",
-                            ),
-                            approval.title
+                            )
+                            .to_owned();
+                        notifications::send(
+                            &notify_handle,
+                            notifications::NotificationPayload {
+                                id: AGENT_TASK_NOTIFICATION_ID,
+                                title,
+                                body: approval.title.clone(),
+                                action: notifications::NotificationAction::OpenTasks {
+                                    task_id: Some(approval.task_id.clone()),
+                                },
+                            },
                         );
-                        let _ = notify_handle
-                            .notification()
-                            .builder()
-                            .id(AGENT_TASK_NOTIFICATION_ID)
-                            .title(lang.product_name())
-                            .body(body)
-                            .show();
                     }));
             }
             startup.spawn_supervisor();
