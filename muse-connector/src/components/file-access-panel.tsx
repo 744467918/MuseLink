@@ -539,13 +539,27 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, networkAliases, p
     });
   };
 
-  const save = async () => {
-    if (autoSave || !canSave) return;
+  const executeInitialSave = async () => {
     setError(null);
     const edit = { expected_mode: saved?.mode ?? null, enable_all_operations: enableAllOperations };
     const result = await bridge.run(t("正在保存文件授权"), "save_file_access", { policy, edit }, t("文件授权已保存"), false);
     if (!result.ok) setError(result.error);
     else if (guided) onSaved();
+    return result.ok;
+  };
+
+  const save = async () => {
+    if (autoSave || !canSave) return;
+    if (mode === "full") {
+      confirm({
+        title: t("确认使用整机磁盘授权？"),
+        description: t("保存后，Muse 可搜索、读取和写入所选本机磁盘中当前系统账户可访问的文件。确认后将立即生效。"),
+        action: t("确认保存"),
+        execute: executeInitialSave,
+      });
+      return;
+    }
+    await executeInitialSave();
   };
 
   return (

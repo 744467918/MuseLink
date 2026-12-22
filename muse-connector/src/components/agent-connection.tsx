@@ -88,6 +88,12 @@ function formatTime(iso: string, language: string) {
   }
 }
 
+function formatDiskAlias(alias: string) {
+  if (alias === "root") return "/";
+  if (alias.startsWith("drive-")) return alias.slice("drive-".length).toUpperCase() + ":";
+  return alias;
+}
+
 function defaultScopesFromPolicy(snapshot: Snapshot): AgentTokenScopes {
   const policy = snapshot.file_access;
   const canRead = !!policy && policy.read !== "off";
@@ -185,6 +191,18 @@ export default function AgentConnection({
   const [treeError, setTreeError] = useState<string | null>(null);
 
   const policy = snapshot.file_access;
+  const globalFullDisk = policy?.mode === "full";
+  const globalDiskSummary = globalFullDisk && policy?.disks && policy.disks.length > 0
+    ? policy.disks.map(formatDiskAlias).join(", ")
+    : null;
+  const globalFolderCount = policy?.mode === "folders" ? Object.keys(policy.roots).length : 0;
+  const globalScopeLabel = globalFullDisk
+    ? globalDiskSummary
+      ? t("整机磁盘（{0}）", globalDiskSummary)
+      : t("整机磁盘")
+    : globalFolderCount > 0
+      ? t("全局 · {0} 个文件夹", globalFolderCount)
+      : t("跟随全局范围");
   const tokens = snapshot.agent_tokens ?? [];
   const hasPermission = hasFileGrant(policy) && !snapshot.setup_error;
   const ready = hasPermission && snapshot.agent_ready;
@@ -851,10 +869,10 @@ export default function AgentConnection({
                               {caps.length > 0 ? caps.join(" · ") : t("无可用操作")}
                             </span>
                             <span>·</span>
-                            <span>
+                            <span className={!token.roots && globalFullDisk ? "font-medium text-status-warning" : undefined}>
                               {token.roots
                                 ? t("限定 {0} 个目录", token.roots.length)
-                                : t("跟随全局范围")}
+                                : globalScopeLabel}
                             </span>
                             <span>·</span>
                             <span className="tabular-nums">

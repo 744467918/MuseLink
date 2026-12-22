@@ -284,12 +284,14 @@ export function LocalMcpPage({
   snapshot,
   confirm,
   onManageTokens,
+  onOpenRemoteApproval,
 }: {
   bridge: BridgeModel;
   snapshot: Snapshot;
   confirm: (value: Confirmation) => void;
   onManageTokens?: () => void;
   onOpenTasks?: () => void;
+  onOpenRemoteApproval?: () => void;
 }) {
   const { language, t, diagnostic } = useLanguage();
   const tasksSnap = snapshot.agent_tasks;
@@ -869,7 +871,16 @@ export function LocalMcpPage({
                       {t("任务确认方式")}
                     </label>
                     <p className="text-xs leading-[18px] text-muted-foreground">
-                      {t("控制 Muse 派发的新任务是否先经本机确认；设为直接接收后，任务将直接进入待接取队列并提醒。")}
+                      {t("控制 Muse 派发的新任务是否先经确认（桌面端或手机远程审批页均可放行）；设为直接接收后将直接进入待接取队列。")}
+                      {inboxMode === "strict_approval" && !snapshot.remote_approval.enabled && onOpenRemoteApproval ? (
+                        <button
+                          type="button"
+                          onClick={onOpenRemoteApproval}
+                          className="ml-1.5 inline cursor-pointer font-medium text-link-accent hover:underline"
+                        >
+                          {t("开启手机远程审批 →")}
+                        </button>
+                      ) : null}
                     </p>
                   </div>
                   <Select

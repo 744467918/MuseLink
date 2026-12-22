@@ -252,14 +252,14 @@ export default function Roots({
                       <div className="flex min-w-0 flex-1 flex-col gap-1.5">
                         <div className="flex flex-wrap items-center gap-2">
                           <label htmlFor="auto-exec-switch" className="text-sm font-medium text-foreground">
-                            {t("允许 Muse 自动执行")}
+                            {t("允许 Muse 自动执行命令")}
                           </label>
                           <Badge variant="outline" className="border-status-warning text-status-warning">
                             {t("无需审批")}
                           </Badge>
                         </div>
                         <p className="text-caption text-muted-foreground">
-                          {t("开启后，指定 Muse 可在限定时间内按档位完成命令执行，无需审批（到期自动收回）")}
+                          {t("开启后，指定 Muse 可在限定时间内按档位自动执行受控命令，无需审批（到期自动收回，不影响协作任务）")}
                         </p>
                       </div>
                       <Switch

@@ -1544,6 +1544,13 @@ impl ServiceController {
             })
             .await?;
         }
+        let prev_mode = saved.as_ref().map(|p| p.mode);
+        let prev_disks = saved.as_ref().and_then(|p| p.disks.clone());
+        let next_mode = policy.mode;
+        let next_roots_count = policy.roots.len();
+        let next_network_count = policy.network_roots.len();
+        let next_disks = policy.disks.clone();
+
         let access = self.access.clone();
         let exec = self.exec.clone();
         tokio::task::spawn_blocking(move || {
@@ -1559,6 +1566,41 @@ impl ServiceController {
                 "파일 권한 저장이 완료되지 않았습니다",
             )
         })??;
+        let prev_label = match prev_mode {
+            Some(ScopeMode::Full) => "full",
+            Some(ScopeMode::Folders) => "folders",
+            None => "none",
+        };
+        let disk_expanded = next_mode == ScopeMode::Full
+            && prev_mode == Some(ScopeMode::Full)
+            && match (&prev_disks, &next_disks) {
+                (Some(_), None) => true,
+                (Some(old), Some(new)) => new.iter().any(|d| !old.contains(d)),
+                _ => false,
+            };
+        let log_level = if next_mode == ScopeMode::Full
+            && (prev_mode != Some(ScopeMode::Full) || disk_expanded)
+        {
+            "warn"
+        } else {
+            "info"
+        };
+        let log_detail = match next_mode {
+            ScopeMode::Full => {
+                let disks_label = match &next_disks {
+                    None => "all".to_owned(),
+                    Some(list) => list.iter().cloned().collect::<Vec<_>>().join(","),
+                };
+                format!(
+                    "File access scope updated: mode=full (prev={prev_label}), disks={disks_label}, network_folders={next_network_count}"
+                )
+            }
+            ScopeMode::Folders => format!(
+                "File access scope updated: mode=folders (prev={prev_label}), folders={next_roots_count}"
+            ),
+        };
+        self.logs
+            .runtime_event(RuntimeLogCategory::Service, log_level, &log_detail);
         self.reset_agent_public_result();
         if self.initialized.load(Ordering::Relaxed)
             || initialization_files_absent(&self.profile)
@@ -12248,6 +12290,63 @@ mod tests {
         assert_eq!(
             recorded_path, expected_worktree,
             "managed CLI must launch directly inside the pre-prepared isolated worktree"
+        );
+
+        ctrl.shutdown().await;
+        drop(ctrl);
+        let _ = std::fs::remove_dir_all(&profile.home);
+    }
+
+    #[tokio::test]
+    async fn save_file_access_logs_scope_changes_with_warn_for_full_disk() {
+        let mut profile = profile();
+        profile.onboarding_qa = true;
+        let work_dir = profile.home.join("files/work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let ctrl = ServiceController::open_inner(profile.clone(), Some(0));
+        ctrl.save_file_access(AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [("work".into(), work_dir.clone())].into(),
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        ctrl.save_file_access_edit(
+            AccessPolicy {
+                mode: ScopeMode::Full,
+                roots: [("work".into(), work_dir.clone())].into(),
+                search: GrantScope::AllLocal,
+                read: GrantScope::AllLocal,
+                write: GrantScope::AllLocal,
+                ..Default::default()
+            },
+            Some(FileAccessEdit {
+                expected_mode: Some(ScopeMode::Folders),
+                enable_all_operations: true,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let entries = ctrl.logs.recent(None, 50).entries;
+        assert!(
+            entries.iter().any(|e| {
+                e.text.contains("\"level\":\"info\"")
+                    && e.text.contains("mode=folders (prev=none), folders=1")
+            }),
+            "expected info runtime log for folder scope save"
+        );
+        assert!(
+            entries.iter().any(|e| {
+                e.text.contains("\"level\":\"warn\"")
+                    && e.text.contains("mode=full (prev=folders), disks=all")
+            }),
+            "expected warn runtime log for full-disk escalation"
         );
 
         ctrl.shutdown().await;

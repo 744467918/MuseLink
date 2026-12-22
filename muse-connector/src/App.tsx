@@ -1311,6 +1311,7 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
                           confirm={confirm}
                           onManageTokens={() => navigate("connection", "muse-agent-connection")}
                           onOpenTasks={() => navigate("tasks")}
+                          onOpenRemoteApproval={() => navigate("cross_device")}
                         />
                       ) : null}
                       {visited.has("connection") ? (
