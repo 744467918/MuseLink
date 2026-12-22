@@ -7,9 +7,9 @@
 ## [Unreleased]
 
 ### 新增功能
-- **新增四档令牌治理、零写权限项目助理角色与焦点决策摘要卡**：新建或编辑 Muse 令牌时现支持按「只读观察 / 项目助理 / 受控协作 / 全能开发」四档快捷预设配置，并为协作令牌细化三种服务端强约束角色（`assistant_only` 零文件写权限即可巡检并提建议、`dispatch_only` 可派单与答复但审批/验收锁定由本机确认、`full_collab` 完整协作）及单令牌「强制逐单审批入箱」开关；任务详情在入箱确认、方案审阅、交付验收与熔断放行四个决策节点置顶展示精简结构化决策摘要卡，同时统一高风险命令审批徽标语义配色与文案。
+- **新增只读协作令牌、单令牌本机审批锁与按异常聚焦的任务详情布局**：关闭文件写入权但开启协作的 Muse 令牌现会自动进入零写权「只读协作」模式（可看进度与提建议，禁止派单/审批/验收/取消），具备写入权的协作令牌可一键勾选「审批与验收仅限本机确认」将入箱、方案批准与最终验收锁定在桌面端；任务详情全面收窄为「核心对象优先 + 只报异常不报平安 + 次级明细折叠」的清爽层次，同时统一高风险命令审批徽标语义配色与文案。
   - 令牌角色与后端强约束：`core/agent_tokens.rs`、`core/access_runtime.rs`、`core/agent_tasks/runtime.rs` 与 `core/api.rs` 新增 `AgentTaskRole`（`assistant_only` / `dispatch_only` / `full_collab`，存量令牌默认向后兼容为 `full_collab`）与 `require_task_approval`（只收紧不放宽，强制覆盖全局直接入箱策略），在 `/agent/v1/roots` 透出 `agent_task_role` 并于 `/agent/v1/agent-tasks*` 逐接口返回 HTTP 403 硬拦截越权动作；`agent-setup.ts` 四语接入简报同步按角色生成定制说明。
-  - 桌面治理界面：`agent-connection.tsx` 新增四档快捷预设、协作角色选择、单令牌逐单审批开关与列表角色徽标（并保护启停切换不重置角色配置）；`task-detail.tsx` 在 4 个决策态顶部渲染结构化决策摘要卡（含隔离模式、方案闸门、范围预检、独立核验告警、不可逆副作用与熔断放行影响）；`approval-dialog.tsx` 修正高风险徽标使用语义 `danger` 变体并优化说明标题。
+  - 桌面治理界面：`agent-connection.tsx` 由读写开关自动推导只读协作并提供单一「审批与验收仅限本机确认」开关（保护启停切换不重置角色配置）；`task-detail.tsx` 在计划文件内联标出敏感/越界路径、在验收区突出异常告警并默认折叠「Agent 自报」与非焦点「任务目标与范围」、将助理意见后置至核心对象下方并默认折叠无异议意见、合并前置与子任务为「关联任务」；`approval-dialog.tsx` 修正高风险徽标使用语义 `danger` 变体并优化说明标题。
 - **完善助理机制最小闭环：子任务权限封顶、助理结构化意见、澄清选项结构化答复与托管 CLI 有界自动续跑**：拆分子任务现强制继承并收窄父任务的目录、范围、门控与配额上限，桌面端支持父子任务双向跳转；Muse 助理可通过 `advise` 动作在不改变任务状态的前提下发表结构化参考意见与对照条款（有发言权、无否决权，最终决策仍归主人），澄清提问答复同步记录选项索引；当本机托管 CLI 在审批、澄清或返工节点正常退出并收到用户放行后，支持单任务最多 3 轮有界自动续跑，验收与核验区同步展示最近接手时的仓库/引用变更提醒与空间对齐条款。
   - 子任务权限封顶与父子导航：`core/agent_tasks/{model,collaboration,runtime}.rs` 对携带 `parent_task_id` 的任务强制执行同空间、目录不越界、`scope_paths` 继承或严格收窄、合并父级 `out_of_scope`、不弱化 `require_plan_review`、超时/返工/交接上限不高于父任务，以及嵌套深度 ≤ 3 与单父任务活跃子任务 ≤ 4 的硬约束，并在 `claim_task` 注入 `SUBTASK PRIVILEGE CAP` 提示；`task-detail.tsx` 新增「父任务」与「子任务」折叠导航区块。
   - 助理非否决意见与结构化答复：`model.rs`、`runtime.rs`、`inspection.rs` 与桌面端 `task-detail.tsx` / `task-meta.ts` / `pages/tasks.tsx` 新增 `POST /agent/v1/agent-tasks/{task_id}/reply` 的 `action: "advise"`（含 `stance`、`summary`、`referenced_guardrails`、`suggested_options`，单任务最多保留 8 条、推送 `assistant_advised` 决策事件且永不修改主状态，点击建议选项仅回填输入框不自动执行决策）及 `action: "answer"` 的 `selected_option_index` 校验与持久化。

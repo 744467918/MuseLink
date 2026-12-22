@@ -57,13 +57,10 @@ type EditorState = {
   note: string;
   enabled: boolean;
   scopes: AgentTokenScopes;
-  agentTaskRole: AgentTaskRole;
-  requireTaskApproval: boolean;
+  desktopDecisionOnly: boolean;
   rootMode: "global" | "selected";
   selectedRoots: string[];
 };
-
-type TokenPresetId = "readonly" | "assistant" | "controlled" | "full";
 
 type RevealState = {
   mode: "created" | "rotated";
@@ -411,15 +408,13 @@ export default function AgentConnection({
     const ensured = defaults.search || defaults.read || defaults.write || defaults.exec
       ? defaults
       : { search: true, read: true, write: false, exec: false, agent_tasks: false };
-    const defaultRole: AgentTaskRole = globalAllows.agent_tasks_write ? "full_collab" : "assistant_only";
     setEditor({
       mode: "create",
       token: null,
       note: "",
       enabled: true,
       scopes: ensured,
-      agentTaskRole: defaultRole,
-      requireTaskApproval: false,
+      desktopDecisionOnly: false,
       rootMode: "global",
       selectedRoots: [],
     });
@@ -427,89 +422,17 @@ export default function AgentConnection({
 
   const openEditDialog = (token: AgentTokenView) => {
     setEditorError(null);
-    const role: AgentTaskRole = token.agent_task_role ?? "full_collab";
     setEditor({
       mode: "edit",
       token,
       note: token.note,
       enabled: token.enabled,
       scopes: { ...token.scopes, agent_tasks: Boolean(token.scopes.agent_tasks) },
-      agentTaskRole: role,
-      requireTaskApproval: Boolean(token.require_task_approval),
+      desktopDecisionOnly:
+        token.agent_task_role === "dispatch_only" || Boolean(token.require_task_approval),
       rootMode: token.roots ? "selected" : "global",
       selectedRoots: token.roots ? [...token.roots] : [],
     });
-  };
-
-  const applyTokenPreset = (preset: TokenPresetId) => {
-    setEditor((prev) => {
-      if (!prev) return null;
-      if (preset === "readonly") {
-        return {
-          ...prev,
-          scopes: {
-            search: globalAllows.search,
-            read: globalAllows.read,
-            write: false,
-            exec: false,
-            agent_tasks: false,
-          },
-          agentTaskRole: "full_collab",
-          requireTaskApproval: false,
-        };
-      }
-      if (preset === "assistant") {
-        return {
-          ...prev,
-          scopes: {
-            search: globalAllows.search,
-            read: globalAllows.read,
-            write: false,
-            exec: false,
-            agent_tasks: globalAllows.agent_tasks_read,
-          },
-          agentTaskRole: "assistant_only",
-          requireTaskApproval: false,
-        };
-      }
-      if (preset === "controlled") {
-        return {
-          ...prev,
-          scopes: {
-            search: globalAllows.search,
-            read: globalAllows.read,
-            write: globalAllows.write,
-            exec: false,
-            agent_tasks: globalAllows.agent_tasks_write,
-          },
-          agentTaskRole: globalAllows.agent_tasks_write ? "dispatch_only" : "assistant_only",
-          requireTaskApproval: false,
-        };
-      }
-      return {
-        ...prev,
-        scopes: {
-          search: globalAllows.search,
-          read: globalAllows.read,
-          write: globalAllows.write,
-          exec: globalAllows.exec,
-          agent_tasks: globalAllows.agent_tasks_write,
-        },
-        agentTaskRole: globalAllows.agent_tasks_write ? "full_collab" : "assistant_only",
-        requireTaskApproval: false,
-      };
-    });
-  };
-
-  const activePreset = (ed: EditorState): TokenPresetId | null => {
-    const s = ed.scopes;
-    if (!s.write && !s.exec && !s.agent_tasks && (s.search || s.read)) return "readonly";
-    if (!s.write && !s.exec && s.agent_tasks && ed.agentTaskRole === "assistant_only") return "assistant";
-    if (s.write && !s.exec && s.agent_tasks && ed.agentTaskRole === "dispatch_only") return "controlled";
-    if (s.write && s.agent_tasks && ed.agentTaskRole === "full_collab" && Boolean(s.exec) === globalAllows.exec) {
-      return "full";
-    }
-    return null;
   };
 
   const toggleExpandNode = async (node: AuthorizedFolderNode) => {
@@ -579,9 +502,11 @@ export default function AgentConnection({
     const requestedWrite = globalAllows.write ? editor.scopes.write : false;
     const requestedRead = globalAllows.read ? editor.scopes.read : false;
     const resolvedRole: AgentTaskRole =
-      editor.agentTaskRole === "assistant_only" || !requestedWrite || !globalAllows.agent_tasks_write
+      !requestedWrite || !globalAllows.agent_tasks_write
         ? "assistant_only"
-        : editor.agentTaskRole;
+        : editor.desktopDecisionOnly
+          ? "dispatch_only"
+          : "full_collab";
     const agentTasksAllowed =
       resolvedRole === "assistant_only"
         ? globalAllows.agent_tasks_read && requestedRead
@@ -598,11 +523,9 @@ export default function AgentConnection({
     };
     const submittedRole: AgentTaskRole = effectiveSubmittedScopes.agent_tasks
       ? resolvedRole
-      : editor.agentTaskRole;
+      : "full_collab";
     const submittedRequireApproval =
-      effectiveSubmittedScopes.agent_tasks && submittedRole !== "assistant_only"
-        ? editor.requireTaskApproval
-        : false;
+      effectiveSubmittedScopes.agent_tasks && submittedRole === "dispatch_only";
     if (
       !effectiveSubmittedScopes.search &&
       !effectiveSubmittedScopes.read &&
@@ -891,7 +814,18 @@ export default function AgentConnection({
                   if (token.effective_read) caps.push(t("读取"));
                   if (token.effective_write) caps.push(t("写入"));
                   if (token.effective_exec) caps.push(t("命令"));
-                  if (token.effective_agent_tasks && snapshot.agent_tasks?.enabled) caps.push(t("协作"));
+                  if (token.effective_agent_tasks && snapshot.agent_tasks?.enabled) {
+                    if (token.agent_task_role === "assistant_only") {
+                      caps.push(t("只读协作"));
+                    } else if (
+                      token.agent_task_role === "dispatch_only" ||
+                      token.require_task_approval
+                    ) {
+                      caps.push(t("协作（本机确认）"));
+                    } else {
+                      caps.push(t("协作"));
+                    }
+                  }
 
                   const copyInstrButton = (
                     <Button
@@ -941,14 +875,6 @@ export default function AgentConnection({
                             ) : null}
                             {token.note ? (
                               <Badge variant="secondary">{token.note}</Badge>
-                            ) : null}
-                            {token.effective_agent_tasks && snapshot.agent_tasks?.enabled && token.agent_task_role === "assistant_only" ? (
-                              <Badge variant="outline">{t("项目助理")}</Badge>
-                            ) : token.effective_agent_tasks && snapshot.agent_tasks?.enabled && token.agent_task_role === "dispatch_only" ? (
-                              <Badge variant="outline">{t("受控协作")}</Badge>
-                            ) : null}
-                            {token.effective_agent_tasks && snapshot.agent_tasks?.enabled && token.require_task_approval && token.agent_task_role !== "assistant_only" ? (
-                              <Badge variant="outline">{t("逐单审批")}</Badge>
                             ) : null}
                             <code className="font-mono text-caption text-muted-foreground">{token.token_hint}</code>
                             {!token.enabled ? (
@@ -1115,62 +1041,6 @@ export default function AgentConnection({
               </Field>
 
               <div className="flex flex-col gap-2">
-                <span className="text-sm font-medium text-foreground">{t("快捷权限档位")}</span>
-                <div className="grid grid-cols-2 gap-2">
-                  {([
-                    {
-                      id: "readonly" as const,
-                      title: t("只读观察"),
-                      desc: t("仅搜索与读取，不改文件"),
-                      disabled: !globalAllows.search && !globalAllows.read,
-                    },
-                    {
-                      id: "assistant" as const,
-                      title: t("项目助理"),
-                      desc: t("零写权限，看进度与提建议"),
-                      disabled: !globalAllows.agent_tasks_read,
-                    },
-                    {
-                      id: "controlled" as const,
-                      title: t("受控协作"),
-                      desc: t("可派单与答复，审方案/验收由你拍板"),
-                      disabled: !globalAllows.agent_tasks_write,
-                    },
-                    {
-                      id: "full" as const,
-                      title: t("全能开发"),
-                      desc: t("完整协作与沙箱命令，高风险仍需审批"),
-                      disabled: !globalAllows.agent_tasks_write,
-                    },
-                  ]).map((preset) => {
-                    const isCurrent = activePreset(editor) === preset.id;
-                    return (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        disabled={preset.disabled}
-                        onClick={() => applyTokenPreset(preset.id)}
-                        className={cn(
-                          "flex flex-col gap-0.5 rounded-md border px-3 py-2 text-left transition-colors",
-                          preset.disabled
-                            ? "cursor-not-allowed opacity-50"
-                            : "cursor-pointer hover:bg-accent/50",
-                          isCurrent
-                            ? "border-primary bg-primary/8"
-                            : "border-border bg-transparent",
-                        )}
-                      >
-                        <span className="text-xs font-medium text-foreground">{preset.title}</span>
-                        <span className="text-[11px] leading-[15px] text-muted-foreground">
-                          {preset.desc}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="flex flex-col gap-2">
                 <span className="text-sm font-medium text-foreground">{t("允许的操作（受控全局权限）")}</span>
                 <div className="grid grid-cols-2 gap-2.5">
                   {([
@@ -1200,18 +1070,8 @@ export default function AgentConnection({
                             setEditor((prev) => {
                               if (!prev) return null;
                               const nextScopes = { ...prev.scopes, [key]: checked };
-                              let nextRole = prev.agentTaskRole;
-                              let nextRequireApproval = prev.requireTaskApproval;
-                              if (key === "agent_tasks" && checked) {
-                                if (globalAllows.read) nextScopes.read = true;
-                                if (!nextScopes.write || !globalAllows.agent_tasks_write) {
-                                  nextRole = "assistant_only";
-                                  nextRequireApproval = false;
-                                }
-                              }
-                              if (key === "write" && !checked && nextScopes.agent_tasks && nextRole !== "assistant_only") {
-                                nextRole = "assistant_only";
-                                nextRequireApproval = false;
+                              if (key === "agent_tasks" && checked && globalAllows.read) {
+                                nextScopes.read = true;
                               }
                               if (key === "read" && !checked && nextScopes.agent_tasks) {
                                 nextScopes.agent_tasks = false;
@@ -1219,8 +1079,6 @@ export default function AgentConnection({
                               return {
                                 ...prev,
                                 scopes: nextScopes,
-                                agentTaskRole: nextRole,
-                                requireTaskApproval: nextRequireApproval,
                               };
                             });
                           }}
@@ -1245,67 +1103,28 @@ export default function AgentConnection({
                 </div>
 
                 {globalAllows.agent_tasks_read && editor.scopes.agent_tasks ? (
-                  <div className="flex flex-col gap-3 rounded-md border bg-muted/25 p-3">
-                    <Field className="gap-1.5">
-                      <FieldLabel htmlFor="token-collab-role">{t("协作角色")}</FieldLabel>
-                      <Select
-                        value={editor.agentTaskRole}
-                        onValueChange={(value) => {
-                          const role = value as AgentTaskRole;
-                          setEditor((prev) => {
-                            if (!prev) return null;
-                            const nextScopes = { ...prev.scopes };
-                            if (role !== "assistant_only") {
-                              if (globalAllows.read) nextScopes.read = true;
-                              if (globalAllows.write) nextScopes.write = true;
-                            }
-                            return {
-                              ...prev,
-                              scopes: nextScopes,
-                              agentTaskRole: role,
-                              requireTaskApproval: role === "assistant_only" ? false : prev.requireTaskApproval,
-                            };
-                          });
-                        }}
-                      >
-                        <SelectTrigger id="token-collab-role" className="w-full">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectGroup>
-                            <SelectItem value="assistant_only">
-                              {t("项目助理 · 仅查看、巡检与提建议（无需写权限）")}
-                            </SelectItem>
-                            <SelectItem value="dispatch_only" disabled={!globalAllows.agent_tasks_write}>
-                              {t("受控派单 · 可派单与答复，审方案与验收需本机确认")}
-                            </SelectItem>
-                            <SelectItem value="full_collab" disabled={!globalAllows.agent_tasks_write}>
-                              {t("完整协作 · 可派单、审方案、验收与更换执行者")}
-                            </SelectItem>
-                          </SelectGroup>
-                        </SelectContent>
-                      </Select>
-                    </Field>
-
-                    {editor.agentTaskRole !== "assistant_only" ? (
-                      <label className="flex cursor-pointer items-center justify-between gap-3 rounded-md border bg-background/60 px-3 py-2 text-sm">
-                        <div className="flex min-w-0 flex-col gap-0.5">
-                          <span className="text-xs font-medium text-foreground">
-                            {t("强制此令牌派单逐单审批入箱")}
-                          </span>
-                          <span className="text-[11px] text-muted-foreground">
-                            {t("即使全局设为直接入箱，此令牌发来的任务仍需你逐单确认。")}
-                          </span>
-                        </div>
-                        <Switch
-                          checked={editor.requireTaskApproval}
-                          onCheckedChange={(checked) =>
-                            setEditor((prev) => (prev ? { ...prev, requireTaskApproval: checked } : null))
-                          }
-                        />
-                      </label>
-                    ) : null}
-                  </div>
+                  !editor.scopes.write || !globalAllows.agent_tasks_write ? (
+                    <p className="text-caption text-muted-foreground">
+                      {t("未开启写入权限：此令牌仅可查看任务进度与提供建议，无法派单或审批。")}
+                    </p>
+                  ) : (
+                    <label className="flex cursor-pointer items-center justify-between gap-3 rounded-md border bg-muted/25 px-3 py-2 text-sm">
+                      <div className="flex min-w-0 flex-col gap-0.5">
+                        <span className="text-xs font-medium text-foreground">
+                          {t("审批与验收仅限本机确认")}
+                        </span>
+                        <span className="text-[11px] text-muted-foreground">
+                          {t("允许此 Muse 派单与回复，但入箱审批、方案批准与最终验收需在本机确认。")}
+                        </span>
+                      </div>
+                      <Switch
+                        checked={editor.desktopDecisionOnly}
+                        onCheckedChange={(checked) =>
+                          setEditor((prev) => (prev ? { ...prev, desktopDecisionOnly: checked } : null))
+                        }
+                      />
+                    </label>
+                  )
                 ) : null}
               </div>
 
