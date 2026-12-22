@@ -6,6 +6,8 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+## [v0.7.3] - 2026-12-22
+
 ### Added
 - **Headless managed auto-launch and governance for Antigravity CLI (`agy`)** ([#66](https://github.com/Aenvo/MuseLink/issues/66), suggested by [@LeafBanks](https://github.com/LeafBanks)): Antigravity (`agy`) can now be chosen as the default execution tool under **Connect Agent** or launched directly from task details via **Run now**, with a one-click `agy mcp add` setup command and first-run sign-in hint; managed runs use your own local CLI account and quota while MuseLink handles task confirmation, isolated worktrees, timeout cleanup, and Git-evidence review.
   - Added `LocalCliTool::Antigravity` in `core/cli_adapters.rs` and `core/cli_runner.rs` with cross-platform auto-detection (including `%LOCALAPPDATA%\agy\bin` on Windows and `~/.local/bin` on Unix), an offline `agy --version` read-only probe (never triggering OAuth browser popups), piped-`stdin` handoff prompts, pinned `--mode=accept-edits`, session-only `--settings {"permissions":{"allow":["mcp(muselink/*)"]}}` (scoping approval strictly to local `muselink` MCP without modifying user `settings.json` or passing `--dangerously-skip-permissions`), and explicit `--print-timeout`; extended `post_exit_check` to catch headless `soft-deny` exit-0 runs (both unclaimed and claimed-without-submission stalls) as well as unauthenticated `agy` runs.

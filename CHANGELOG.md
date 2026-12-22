@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [v0.7.3] - 2026-12-22
+
 ### 新增功能
 - **支持 Antigravity CLI（`agy`）无头托管自动执行与专属治理**（[#66](https://github.com/Aenvo/MuseLink/issues/66)，感谢 [@LeafBanks](https://github.com/LeafBanks) 建议）：现在可在「连接 Agent」页将 Antigravity（`agy`）设为默认执行工具或在任务详情中点击「立即执行」，任务确认后即可自动拉起 `agy` 在独立副本内承接任务，并提供一键 `agy mcp add` 绑定命令与首次登录提示；托管执行使用你本机 CLI 账号与额度，MuseLink 负责确认入箱、隔离副本、超时清理与 Git 证据验收。
   - 在 `core/cli_adapters.rs` 与 `core/cli_runner.rs` 中新增 `LocalCliTool::Antigravity` 适配器：跨平台自动探测（Windows 覆盖 `%LOCALAPPDATA%\agy\bin`，Unix 覆盖 `~/.local/bin` 等目录）、离线 `agy --version` 只读探针（避免触发 OAuth 浏览器弹窗）、通过 `stdin` 传递精简提货单并显式绑定 `--mode=accept-edits`、会话级临时 `--settings {"permissions":{"allow":["mcp(muselink/*)"]}}`（仅放行本地 `muselink` MCP，不改写用户 `settings.json`，绝不默认传 `--dangerously-skip-permissions`）与显式 `--print-timeout`；在 `post_exit_check` 中同步识别未认领与已认领滞留下的无头权限软拒绝（`soft-deny` 退出码 `0`）以及未登录提示，避免静默误报成功。

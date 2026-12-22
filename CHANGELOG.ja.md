@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [v0.7.3] - 2026-12-22
+
 ### 新機能
 - **Antigravity CLI（`agy`）のヘッドレス自動実行と専用ガバナンスに対応**（[#66](https://github.com/Aenvo/MuseLink/issues/66) · [@LeafBanks](https://github.com/LeafBanks) 提案）：「Agent に接続」画面で Antigravity（`agy`）を既定の実行ツールに設定したり、タスク詳細から「今すぐ実行」で自動起動したりできるようになりました。ワンクリックの `agy mcp add` 登録コマンドと初回ログイン案内も備え、実行はローカル CLI 側のアカウントと利用枠を使用しつつ、MuseLink がタスク承認・独立コピー隔離・タイムアウト回収・Git 証跡検収を担います。
   - `core/cli_adapters.rs` と `core/cli_runner.rs` に `LocalCliTool::Antigravity` を追加。Windows の `%LOCALAPPDATA%\agy\bin` や Unix の `~/.local/bin` からの自動検出、OAuth ブラウザ起動を誘発しないオフライン `agy --version` 読み取り専用プローブ、`stdin` パイプ経由の引き継ぎ指示、`--mode=accept-edits`・セッション限定の `--settings {"permissions":{"allow":["mcp(muselink/*)"]}}`（ユーザー設定を書き換えず `--dangerously-skip-permissions` も既定無効）・明示的 `--print-timeout` を実装し、`post_exit_check` で未受領および受領済み滞留時のヘッドレス権限ソフト拒否（終了コード `0`）と未ログイン状態を正確に検知します。

@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [v0.7.3] - 2026-12-22
+
 ### 추가됨
 - **Antigravity CLI(`agy`) 헤드리스 자동 실행 및 전용 거버넌스 지원** ([#66](https://github.com/Aenvo/MuseLink/issues/66), [@LeafBanks](https://github.com/LeafBanks) 제안): 이제 **Agent 연결** 페이지에서 Antigravity(`agy`)를 기본 실행 도구로 지정하거나 작업 상세에서 **지금 실행**으로 자동 기동할 수 있으며, 원클릭 `agy mcp add` 등록 명령과 최초 로그인 안내를 제공합니다. 실행은 로컬 CLI의 계정과 할당량을 사용하며 MuseLink는 작업 승인, 독립 복사본 격리, 시간 초과 회수 및 Git 증거 검수를 담당합니다.
   - `core/cli_adapters.rs`와 `core/cli_runner.rs`에 `LocalCliTool::Antigravity`를 추가해 Windows `%LOCALAPPDATA%\agy\bin` 및 Unix `~/.local/bin` 자동 감지, OAuth 브라우저 창을 띄우지 않는 오프라인 `agy --version` 읽기 전용 프로브, `stdin` 파이프 작업 지시 전달, `--mode=accept-edits`·세션 한정 `--settings {"permissions":{"allow":["mcp(muselink/*)"]}}`(사용자 `settings.json`을 수정하지 않으며 `--dangerously-skip-permissions`는 기본 비활성)·명시적 `--print-timeout`을 구현했고, `post_exit_check`에서 미수령 및 수령 후 정체 시의 헤드리스 권한 소프트 거부(종료 코드 `0`)와 미로그인 상태를 정확히 판별합니다.
