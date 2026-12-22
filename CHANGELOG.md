@@ -6,9 +6,11 @@
 
 ## [Unreleased]
 
+## [v0.7.2] - 2026-12-22
+
 ### 新增功能
 - **确认反向交接后可一键复制给 Muse 的提醒**（[#64](https://github.com/Aenvo/MuseLink/pull/64)，感谢 [@sukesan666](https://github.com/sukesan666)）：Muse 只会在对话中被提醒或正在等待时处理交接；现在确认发送后，桌面端任务详情与远程审批台都会提供一段写明短编号、`task_id`、读取与交回结果方式的提醒，复制后粘贴到 Muse 的对话即可。
-  - 桌面端在 `awaiting_muse_ack` 状态的说明下方新增「复制给 Muse 的提醒」按钮（`task-meta.ts` 的 `buildMuseHandoffNotice`）；远程审批台的 `/approval/api/state` 新增 `awaiting_muse_handoffs`（已确认发送、等待 Muse 签收且未归档含空间归档的反向交接，含 `short_code` 与 `token_id`，最多保留最新 32 条），审批台据此按目标 Muse 展示可复制、可关闭的提醒卡片，在哪一端确认都会出现，Muse 签收后自动消失，登出或切换运行会话时自动重置关闭状态；MuseDisplay 等配对客户端也可读取。提醒文案随界面语言提供中、英、日、韩四语，不含令牌或域名。
+  - 桌面端在 `awaiting_muse_ack` 状态的说明下方新增「复制给 Muse 的提醒」按钮（`task-meta.ts` 的 `buildMuseHandoffNotice`）；远程审批台的 `/approval/api/state` 新增 `awaiting_muse_handoffs`（已确认发送、等待 Muse 签收且未归档含空间归档的反向交接，含 `short_code` 与 `token_id`，最多保留最新 32 条），审批台据此按目标 Muse 展示可复制、可关闭的提醒卡片，在哪一端确认都会出现，同一设备与运行会话内刷新页面仍保持关闭状态，Muse 签收后自动消失并清理记录，登出解绑或切换运行会话时自动重置关闭状态；MuseDisplay 等配对客户端也可读取。提醒文案随界面语言提供中、英、日、韩四语，不含令牌或域名。
   - `/approval/api/state` 另新增 `recent_muse_results`：最近 24 小时内 Muse 已交回结果、未归档（含空间归档）的反向交接（含 `task_id`、`short_code`、`token_id`、标题、`completed` / `failed`、UTF-8 安全截断至 600 字节的摘要与交回时间，最多保留最新 30 条并按时间升序返回），供 MuseDisplay 等配对客户端准确路由并提示用户结果已返回；完整结果仍通过任务详情读取。
 - **全新左右分栏更新日志弹窗与渐进滚动加载**：应用内「更新日志」改版为左侧按月分组版本导航 + 右侧无描边语义分类标签（安全 / 新增 / 优化 / 修复 / 发布）与纵向时间线版式；支持首屏渐进渲染与触底自动加载、点击旧版本自动扩容定位及滚动联动高亮，保留按版本「展开详情 / 收起详情」（二级技术细节居中落于次级时间线上）；检测到可更新版本时自动显示绿色「最新版本」徽标、可点击或滑动消除的侧栏提示圆点与右下角「立即更新」按钮，已是最新版时自动隐藏多余底栏。
   - 在 `src/components/changelog-dialog.tsx`、`src/index.css` 与四语文案 `src/lib/messages.ts` 中新增紫色优化标签语义 token（`--status-improve`、`--improve-surface`、`--improve-foreground`）与高对比度滚动条 token（`--scrollbar-thumb-strong`、`--scrollbar-thumb-strong-hover`）；以 `IntersectionObserver` 加 `scroll` 回退实现前端渐进渲染与 ScrollSpy，未读新版本状态持久化至 `localStorage`，窄屏自动切换为版本下拉选择器，单版本 `mode="release"` 保持紧凑单栏。

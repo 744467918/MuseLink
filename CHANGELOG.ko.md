@@ -6,9 +6,11 @@
 
 ## [Unreleased]
 
+## [v0.7.2] - 2026-12-22
+
 ### 추가됨
 - **역방향 인계 전송을 승인하면 Muse에게 보낼 알림을 복사할 수 있습니다** ([#64](https://github.com/Aenvo/MuseLink/pull/64), [@sukesan666](https://github.com/sukesan666) 기여): Muse는 대화에서 알려 주거나 대기 중일 때만 인계를 처리하므로, 전송을 승인하면 데스크톱 작업 상세와 원격 승인 콘솔에 짧은 작업 번호, `task_id`, 본문 읽기·결과 반환 방법을 담은 알림 문구가 표시됩니다. 복사해 Muse와의 대화에 붙여 넣으면 됩니다.
-  - 데스크톱은 `awaiting_muse_ack` 안내 아래에 「Muse에게 보낼 알림 복사」 버튼을 추가했습니다(`task-meta.ts`의 `buildMuseHandoffNotice`). 원격 승인 콘솔의 `/approval/api/state`에 `awaiting_muse_handoffs`(전송이 승인되어 Muse 수령을 기다리며 작업·스페이스 모두 보관되지 않은 역방향 인계, `short_code`와 `token_id` 포함, 최신 최대 32건 유지)를 추가했고, 콘솔은 대상 Muse 라벨이 표시된 복사·닫기 가능한 알림 카드를 보여 줍니다. 어디에서 승인해도 카드가 나타나며 Muse가 수령하면 자동으로 사라지고 로그아웃이나 `run_id` 전환 시 닫힘 상태도 초기화됩니다. MuseDisplay 같은 페어링된 클라이언트도 같은 목록을 읽을 수 있습니다. 문구는 화면 언어(중국어, 영어, 일본어, 한국어)를 따르며 토큰이나 도메인은 포함하지 않습니다.
+  - 데스크톱은 `awaiting_muse_ack` 안내 아래에 「Muse에게 보낼 알림 복사」 버튼을 추가했습니다(`task-meta.ts`의 `buildMuseHandoffNotice`). 원격 승인 콘솔의 `/approval/api/state`에 `awaiting_muse_handoffs`(전송이 승인되어 Muse 수령을 기다리며 작업·스페이스 모두 보관되지 않은 역방향 인계, `short_code`와 `token_id` 포함, 최신 최대 32건 유지)를 추가했고, 콘솔은 대상 Muse 라벨이 표시된 복사·닫기 가능한 알림 카드를 보여 줍니다. 어디에서 승인해도 카드가 나타나며 같은 페어링 기기·`run_id` 세션에서는 새로고침 후에도 닫힘 상태를 유지하고, Muse가 수령하면 자동으로 사라지며 기록을 정리하고, 로그아웃이나 `run_id` 전환 시 닫힘 상태도 초기화됩니다. MuseDisplay 같은 페어링된 클라이언트도 같은 목록을 읽을 수 있습니다. 문구는 화면 언어(중국어, 영어, 일본어, 한국어)를 따르며 토큰이나 도메인은 포함하지 않습니다.
   - `/approval/api/state`에 `recent_muse_results`도 추가했습니다. 최근 24시간 안에 Muse가 결과를 돌려준, 작업·스페이스 모두 보관되지 않은 역방향 인계(`task_id`, `short_code`, `token_id`, 제목, `completed` / `failed`, UTF-8 경계를 지켜 600바이트로 자른 요약, 반환 시각, 최신 최대 30건을 오름차순 유지)를 제공하여 MuseDisplay 같은 페어링된 클라이언트가 정확히 라우팅하고 결과 도착을 알려 줄 수 있습니다. 전체 결과는 기존처럼 작업 상세에서 읽습니다.
 - **2단 분할 변경 로그 대화 상자 및 점진적 스크롤 로딩 개편**: 앱 내 「변경 로그」를 월별 그룹 버전 사이드바와 테두리 없는 시맨틱 분류 배지(보안 / 추가 / 개선 / 수정 / 릴리스)·세로 타임라인 레이아웃으로 개편했습니다. 초기 배치 렌더링과 하단 도달 시 자동 추가 로딩, 이전 버전 클릭 시 자동 확장 이동 및 스크롤 연동 강조를 지원하며 버전별 「세부 정보 펼치기 / 세부 정보 접기」(하위 기술 항목도 보조 타임라인 선 위에 정렬)를 유지합니다. 업데이트 가능한 새 버전이 있으면 초록색 「최신 버전」 배지, 클릭 또는 스크롤 시 사라지는 사이드바 알림 점, 우측 하단 「지금 업데이트」 버튼을 표시하고 최신 상태에서는 불필요한 하단 바를 숨깁니다.
   - `src/index.css`에 보라색 개선 배지 토큰(`--status-improve`, `--improve-surface`, `--improve-foreground`)과 시인성이 높은 스크롤바 토큰(`--scrollbar-thumb-strong`, `--scrollbar-thumb-strong-hover`)을 추가하고, `src/components/changelog-dialog.tsx`에 `IntersectionObserver`+스크롤 임계값 폴백 기반 점진적 렌더링, `localStorage` 기반 읽음 상태 영속화, 좁은 화면용 버전 선택 드롭다운, 단일 버전 `mode="release"` 레이아웃을 구현했으며 `src/lib/messages.ts`의 4개 언어 문구를 동기화했습니다.
