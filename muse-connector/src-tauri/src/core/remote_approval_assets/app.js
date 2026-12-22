@@ -906,10 +906,92 @@
     return "en";
   }
 
+  const DISMISSED_HANDOFFS_STORAGE_KEY = "ml_approval_dismissed_handoffs";
   let lang = localStorage.getItem("ml_approval_lang") || detectBrowserLang();
   let appState = null;
   const dismissedHandoffNotices = new Set();
+  let dismissedHandoffScope = "";
   let lastHandoffNoticeSig = "";
+
+  function handoffDismissScope(state) {
+    if (!state || !state.authenticated) return "";
+    const deviceId = state.device && state.device.id ? String(state.device.id) : "";
+    const runId = state.run_id != null ? String(state.run_id) : "";
+    return `${deviceId}::${runId}`;
+  }
+
+  function clearDismissedHandoffNotices(clearStorage = true) {
+    dismissedHandoffNotices.clear();
+    dismissedHandoffScope = "";
+    lastHandoffNoticeSig = "";
+    if (clearStorage) {
+      try {
+        sessionStorage.removeItem(DISMISSED_HANDOFFS_STORAGE_KEY);
+      } catch (_) {}
+    }
+  }
+
+  function saveDismissedHandoffNotices() {
+    if (!dismissedHandoffScope) return;
+    try {
+      if (dismissedHandoffNotices.size === 0) {
+        sessionStorage.removeItem(DISMISSED_HANDOFFS_STORAGE_KEY);
+      } else {
+        sessionStorage.setItem(
+          DISMISSED_HANDOFFS_STORAGE_KEY,
+          JSON.stringify({
+            scope: dismissedHandoffScope,
+            ids: Array.from(dismissedHandoffNotices),
+          }),
+        );
+      }
+    } catch (_) {}
+  }
+
+  function syncDismissedHandoffNotices(next, activeHandoffIds) {
+    const nextScope = handoffDismissScope(next);
+    if (!nextScope) {
+      clearDismissedHandoffNotices(true);
+      return;
+    }
+    let changed = false;
+    if (dismissedHandoffScope !== nextScope) {
+      dismissedHandoffNotices.clear();
+      lastHandoffNoticeSig = "";
+      dismissedHandoffScope = nextScope;
+      try {
+        const raw = sessionStorage.getItem(DISMISSED_HANDOFFS_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && parsed.scope === nextScope && Array.isArray(parsed.ids)) {
+            for (const id of parsed.ids) {
+              if (typeof id === "string" && activeHandoffIds.has(id)) {
+                dismissedHandoffNotices.add(id);
+              } else {
+                changed = true;
+              }
+            }
+          } else {
+            sessionStorage.removeItem(DISMISSED_HANDOFFS_STORAGE_KEY);
+          }
+        }
+      } catch (_) {
+        try {
+          sessionStorage.removeItem(DISMISSED_HANDOFFS_STORAGE_KEY);
+        } catch (_) {}
+      }
+    } else {
+      for (const id of Array.from(dismissedHandoffNotices)) {
+        if (!activeHandoffIds.has(id)) {
+          dismissedHandoffNotices.delete(id);
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      saveDismissedHandoffNotices();
+    }
+  }
   let timeAnchor = null;
   function serverTime() {
     return timeAnchor
@@ -2074,8 +2156,7 @@
         captureRevision = 0;
         session++;
         knownPendingIds.clear(); knownTaskPendingIds.clear();
-        dismissedHandoffNotices.clear();
-        lastHandoffNoticeSig = "";
+        clearDismissedHandoffNotices(true);
       } else if (
         next.seq < currentSeq
         || (next.seq === currentSeq && nextRevision < captureRevision)
@@ -2106,8 +2187,7 @@
       recentPage = 1;
       sessionsPage = 1;
       knownPendingIds.clear(); knownTaskPendingIds.clear();
-      dismissedHandoffNotices.clear();
-      lastHandoffNoticeSig = "";
+      clearDismissedHandoffNotices(true);
       stopPolling();
       closeTimedModal();
       setConnBadge("offline");
@@ -2154,11 +2234,7 @@
         .map((item) => item && item.task_id)
         .filter(Boolean),
     );
-    for (const id of Array.from(dismissedHandoffNotices)) {
-      if (!activeHandoffIds.has(id)) {
-        dismissedHandoffNotices.delete(id);
-      }
-    }
+    syncDismissedHandoffNotices(next, activeHandoffIds);
 
     $("pair-view").classList.add("hidden");
     $("console-view").classList.remove("hidden");
@@ -2301,6 +2377,7 @@
       dismiss.textContent = d.handoffNoticeDismiss;
       dismiss.addEventListener("click", () => {
         dismissedHandoffNotices.add(item.task_id);
+        saveDismissedHandoffNotices();
         renderHandoffNotice();
       });
       head.append(meta, dismiss);

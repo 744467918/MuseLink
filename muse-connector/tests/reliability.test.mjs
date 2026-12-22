@@ -1166,3 +1166,53 @@ test("development keeps the network folder entry hidden", async t => {
   const { page } = await setup(t);
   assert.equal(await page.getByRole("button", { name: /添加网络/ }).count(), 0);
 });
+
+test("remote handoff reminder stays dismissed across poll and reload, and resets on run_id change or logout", async t => {
+  const handoff = {
+    task_id: "tsk_handoff_reload_1",
+    short_code: "#7",
+    title: "Review {1} handoff layout",
+    token_id: "A",
+    token_label: "Muse A (Design)",
+    to: { kind: "muse", token_id: "A", label: "Muse A (Design)" },
+    created_at: new Date().toISOString(),
+  };
+  const { page, update } = await setup(t, true, {
+    device: { id: "rad_reload_1", label: "QA Chrome" },
+    run_id: "run_reload_1",
+    awaiting_muse_handoffs: [handoff],
+  });
+
+  const noticeItems = page.locator("#handoff-notice-list .handoff-notice-item");
+  await noticeItems.first().waitFor();
+  assert.equal(await noticeItems.count(), 1);
+  assert.ok((await page.locator("#handoff-notice-list .handoff-notice-text").first().textContent()).includes("Review {1} handoff layout"));
+
+  await page.locator("#handoff-notice-list .handoff-notice-head button").first().click();
+  assert.equal(await noticeItems.count(), 0);
+  assert.equal(await page.locator("#handoff-notice").evaluate(el => el.classList.contains("hidden")), true);
+
+  // Stays hidden across subsequent polls in the same session.
+  await update({ seq: 11, awaiting_muse_handoffs: [handoff] });
+  assert.equal(await noticeItems.count(), 0);
+
+  // Stays hidden across a full page reload within the same (device.id, run_id) session.
+  await page.reload();
+  await page.waitForFunction(() => !!window.poll);
+  assert.equal(await noticeItems.count(), 0);
+  assert.equal(await page.locator("#handoff-notice").evaluate(el => el.classList.contains("hidden")), true);
+
+  // Resets when the backend run_id changes (service restart).
+  await update({ seq: 12, run_id: "run_reload_2", awaiting_muse_handoffs: [handoff] });
+  await noticeItems.first().waitFor();
+  assert.equal(await noticeItems.count(), 1);
+  assert.equal(await page.evaluate(() => sessionStorage.getItem("ml_approval_dismissed_handoffs")), null);
+
+  // Dismissing again persists under the new run_id, and signing out clears sessionStorage.
+  await page.locator("#handoff-notice-list .handoff-notice-head button").first().click();
+  assert.equal(await noticeItems.count(), 0);
+  assert.ok(await page.evaluate(() => sessionStorage.getItem("ml_approval_dismissed_handoffs")?.includes("run_reload_2")));
+  await page.locator("#logout-btn").click();
+  await page.locator("#pair-view").waitFor({ state: "visible" });
+  assert.equal(await page.evaluate(() => sessionStorage.getItem("ml_approval_dismissed_handoffs")), null);
+});
