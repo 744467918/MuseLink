@@ -453,6 +453,9 @@ pub struct GitBaseline {
     pub base_commit: Option<String>,
     #[serde(default)]
     pub preexisting_dirty_files: Vec<String>,
+    /// 主仓库初始脏文件快照（仅托管隔离副本模式采集），用于交付时检测主目录意外写入。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_preexisting_dirty_files: Option<Vec<String>>,
     pub captured_at: String,
 }
 

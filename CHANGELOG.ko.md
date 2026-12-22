@@ -16,6 +16,10 @@
 - **관리형 CLI 프로세스 하드 타임아웃 회수, 긴급 비활성화 연동 및 다중 CLI UI 정비**: 모든 관리형 로컬 CLI 실행에 수령 전 단기 타임아웃(180초)과 작업 제한 시간 연동 총 실행 하드 타임아웃을 추가해 시간 초과·수동 중지·취소·토큰 긴급 비활성화 시 프로세스 트리 전체를 즉시 정리하며, 프런트엔드의 이분 하드코드를 `cliToolMeta`로 통합했습니다.
   - `core/cli_runner.rs::run_managed_cli`에 독립 `tokio::select!` 타임아웃 분기를 추가하고 `service.rs`에 토큰 긴급 비활성화 시 활성 CLI 프로세스 트리 종료 및 수령 후 `agy` 소프트 거부(종료 코드 `0`) 통합 회귀 테스트를 보강했으며, `src/lib/cli-tools.ts`를 신설해 `local-mcp-card.tsx`·`task-detail.tsx`·`tasks.tsx`·`lib.rs::pick_executable` 및 4개 언어 문구를 동기화했습니다.
 
+### 수정
+- **관리형 CLI가 독립 복사본 생성 전에 주 저장소에서 시작되던 격리 결함을 수정하고 주 저장소 의도치 않은 쓰기 감지 및 UI 레이아웃 개선**: 이제 Claude Code·Codex·Antigravity를 실행하기 전에 작업 전용 독립 Git Worktree를 먼저 생성해 자동 편집과 샌드박스 쓰기 경계가 주 저장소가 아닌 독립 복사본에 직접 적용되도록 수정했습니다. 또한 Claude 원클릭 MCP 등록 명령을 사용자 범위(`--scope user`)로 갱신하고, 독립 복사본 외부에서 주 저장소가 변경된 경우 납품 시 드리프트 경고를 표시하도록 보강했으며, 영어/한국어 실행 권한 드롭다운 글자 잘림과 우측 하단 토스트가 고정 작업 버튼을 가리던 문제를 해결했습니다.
+  - `core/agent_tasks/{model,git_ops,runtime}.rs`·`core/cli_runner.rs`·`core/cli_adapters.rs`·`service.rs`에 `prepare_managed_worktree_for_cli`(실행 전 멱등 Worktree 사전 생성, `claim_task` 무중단 재사용, 미수령 취소 시 빈 복사본 정리, `check_auto_dispatch_eligible` 사전 필터링 기반 비동기 자동 실행), `GitBaseline::source_preexisting_dirty_files`와 `check_managed_source_repo_drift`(`ManagedWorktree` 납품 시 주 저장소 의도치 않은 변경을 `git_evidence.drift_warnings`에 기록), 그리고 Claude 미수령 시 `--scope user` 안내를 추가했습니다. 프런트엔드는 `local-mcp-card.tsx`(`claude mcp add --scope user` 및 실행 권한 셀렉트 너비 확대), `messages.ts` 영어/한국어 라벨 정비, `App.tsx` `<Toaster>` 하단 오프셋을 적용했습니다.
+
 ## [v0.7.2] - 2026-12-22
 
 ### 추가됨

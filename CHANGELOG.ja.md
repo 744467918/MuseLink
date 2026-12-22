@@ -16,6 +16,10 @@
 - **管理下 CLI のハードタイムアウト回収、緊急無効化連動、およびマルチ CLI 表示を整理**：すべての管理下ローカル CLI 実行に受領前タイムアウト（180 秒）とタスク上限連動の総実行ハードタイムアウトを導入し、タイムアウト・手動停止・キャンセル・トークン緊急無効化時にプロセスツリー全体を確実に回収するようにしました。あわせてフロントエンドの 2 択ハードコードを `cliToolMeta` へ集約しています。
   - `core/cli_runner.rs::run_managed_cli` に独立した `tokio::select!` タイムアウト分岐を追加し、`service.rs` へトークン緊急無効化によるプロセスツリー停止および受領済み `agy` ソフト拒否（終了コード `0`）の結合テストを拡充。`src/lib/cli-tools.ts` を新設し、`local-mcp-card.tsx`・`task-detail.tsx`・`tasks.tsx`・`lib.rs::pick_executable` と 4 言語 UI 文言を同期しました。
 
+### 修正
+- **管理下 CLI が独立コピー作成前に主リポジトリで起動していた隔離漏れを修正し、主リポジトリへの意図しない書き込み検知と UI 表示崩れを解消**：Claude Code・Codex・Antigravity を起動する前にタスク専用の独立 Git Worktree を事前作成するよう改め、自動編集やサンドボックスの書き込み境界が主リポジトリではなく独立コピーへ直接適用されるようにしました。あわせて Claude のワンクリック MCP 登録コマンドを `--scope user` に更新し、独立コピー外で主リポジトリが変更された場合の納品時ドリフト警告を追加するとともに、英語／韓国語の実行権限ドロップダウン文字切れおよび右下トーストによる固定アクションボタンの重なりを修正しました。
+  - `core/agent_tasks/{model,git_ops,runtime}.rs`・`core/cli_runner.rs`・`core/cli_adapters.rs`・`service.rs` に `prepare_managed_worktree_for_cli`（起動前のべき等 Worktree 作成・`claim_task` でのシームレス再利用・未受領キャンセル時の空コピー回収・`check_auto_dispatch_eligible` 事前判定付き非同期自動起動）、`GitBaseline::source_preexisting_dirty_files` と `check_managed_source_repo_drift`（`ManagedWorktree` 納品時に主リポジトリへの意図しない変更を `git_evidence.drift_warnings` へ報告）、および Claude 未受領時の `--scope user` 案内を追加。フロントエンドは `local-mcp-card.tsx`（`claude mcp add --scope user` と実行権限セレクト幅拡大）・`messages.ts`（英語／韓国語ラベル調整）・`App.tsx` の `<Toaster>` 下部オフセットを更新しました。
+
 ## [v0.7.2] - 2026-12-22
 
 ### 新機能

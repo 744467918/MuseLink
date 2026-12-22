@@ -43,10 +43,10 @@ use super::model::{
     AgentTaskSubmitRequest, AgentTasksSnapshot, ChecklistItem, ClarificationQuestion,
     ConnectedMcpClient, DEFAULT_APPROVAL_TTL_SECS, DEFAULT_MAX_ACTIVE_TASKS, DEFAULT_SPACE_ID,
     GitBaseline, HandoffFilePreview, MAX_PLAN_FILES, MAX_QUESTION_OPTIONS, MAX_SUMMARY_BYTES,
-    PurgeArchivedOutcome, RevisionFeedback, TaskApprovalHint, TaskApprovalView, TaskDeleteOutcome,
-    TaskDetailView, TaskEvent, TaskFileDiff, TaskPlan, TaskRecord, TaskResult, TaskSpace,
-    TaskSpaceSummary, VerificationRun, WorkerIdentity, WorkspaceMode, sanitize_multiline,
-    sanitize_single_line, truncate_utf8_bytes,
+    ManagedWorktreeState, PurgeArchivedOutcome, RevisionFeedback, TaskApprovalHint,
+    TaskApprovalView, TaskDeleteOutcome, TaskDetailView, TaskEvent, TaskFileDiff, TaskPlan,
+    TaskRecord, TaskResult, TaskSpace, TaskSpaceSummary, VerificationRun, WorkerIdentity,
+    WorkspaceMode, sanitize_multiline, sanitize_single_line, truncate_utf8_bytes,
 };
 use super::store::{EventsUndo, IdempotencyEntry, PendingTaskRevocation, TaskStore};
 use super::trash;
@@ -86,6 +86,13 @@ impl std::fmt::Display for TaskError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.message())
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedCliWorkspace {
+    pub effective_cwd: PathBuf,
+    pub last_change_seq: u64,
+    pub workspace_mode: WorkspaceMode,
 }
 
 #[derive(Debug, Clone)]
@@ -1889,6 +1896,15 @@ impl AgentTaskRuntime {
             .unwrap_or_else(|| "cancelled".to_owned());
         record.terminal_reason = Some(reason_str.clone());
         record.updated_at = now_iso();
+        let cleanup_wt = (record.worker.is_none() && record.previous_attempt.is_none())
+            .then(|| {
+                record
+                    .managed_worktree
+                    .as_ref()
+                    .filter(|wt| !wt.cleaned)
+                    .cloned()
+            })
+            .flatten();
         self.push_event(
             record,
             "cancelled",
@@ -1896,7 +1912,29 @@ impl AgentTaskRuntime {
             Some(AgentTaskStatus::Cancelled),
             Some(reason_str),
         );
-        self.finish_view(st, task_id)
+        let view = self.finish_view(st, task_id)?;
+        if let Some(wt) = cleanup_wt
+            && !git_ops::worktree_has_unmerged_changes(&wt)
+            && git_ops::discard_managed_worktree(&wt).is_ok()
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some(record) = st.tasks.get_mut(task_id)
+                && let Some(mwt) = record.managed_worktree.as_mut()
+                && !mwt.cleaned
+            {
+                mwt.cleaned = true;
+                record.updated_at = now_iso();
+                self.push_event(
+                    record,
+                    "worktree_discarded",
+                    "system",
+                    None,
+                    Some(wt.branch),
+                );
+                let _ = self.finish(st);
+            }
+        }
+        Ok(view)
     }
 
     // ---------- Approval Decisions (Desktop / Remote /approval) ----------
@@ -2820,6 +2858,236 @@ impl AgentTaskRuntime {
         list
     }
 
+    /// 托管 CLI 拉起前幂等预创建隔离 Worktree（若任务处于 `Queued` 且为 `ManagedWorktree`），
+    /// 确保 Claude Code / Codex / Antigravity 从启动第一刻就工作在隔离副本目录中而非主仓库，
+    /// 避免工具将自动编辑或沙箱写边界绑定到主仓库导致隔离失效。
+    pub fn prepare_managed_worktree_for_cli(
+        &self,
+        task_id: &str,
+    ) -> Result<PreparedCliWorkspace, TaskError> {
+        // Phase 1: Inspect under lock; fast-path if non-worktree or already prepared.
+        let (source_cwd, dep_count, upstreams) = {
+            let mut st = self.current_state();
+            if st.preparing.contains(task_id) {
+                return Err(TaskError::Conflict(
+                    "workspace is still being prepared; retry".into(),
+                ));
+            }
+            let archived_spaces: std::collections::HashSet<String> = st
+                .spaces
+                .iter()
+                .filter(|s| s.archived)
+                .map(|s| s.space_id.clone())
+                .collect();
+            let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
+            if record.archived || archived_spaces.contains(&record.space_id) {
+                return Err(TaskError::Conflict(
+                    "archived task cannot be prepared".to_owned(),
+                ));
+            }
+            if record.direction == TaskDirection::AgentToMuse
+                || record.status != AgentTaskStatus::Queued
+            {
+                return Err(TaskError::Conflict(format!(
+                    "task is not waiting to be claimed (status {:?})",
+                    record.status
+                )));
+            }
+            if record.workspace_mode != WorkspaceMode::ManagedWorktree {
+                let effective_cwd = if !record.effective_cwd.as_os_str().is_empty() {
+                    record.effective_cwd.clone()
+                } else {
+                    record.source_cwd.clone()
+                };
+                return Ok(PreparedCliWorkspace {
+                    effective_cwd,
+                    last_change_seq: record.last_change_seq,
+                    workspace_mode: record.workspace_mode,
+                });
+            }
+            if let Some(wt) = record.managed_worktree.as_ref().filter(|wt| !wt.cleaned) {
+                if wt.worktree_dir != self.store.worktree_path_for(task_id)
+                    || !wt.effective_cwd.starts_with(&wt.worktree_dir)
+                    || super::super::access::reject_reparse_ancestors(&wt.effective_cwd).is_err()
+                    || !wt.worktree_dir.is_dir()
+                    || !wt.effective_cwd.is_dir()
+                {
+                    return Err(TaskError::Conflict(
+                        "preserved worktree is unavailable".into(),
+                    ));
+                }
+                return Ok(PreparedCliWorkspace {
+                    effective_cwd: wt.effective_cwd.clone(),
+                    last_change_seq: record.last_change_seq,
+                    workspace_mode: WorkspaceMode::ManagedWorktree,
+                });
+            }
+            let deps = record.spec.depends_on.clone();
+            let owner = record.token_id.clone();
+            let source_cwd = record.source_cwd.clone();
+            let upstreams: Vec<_> = deps
+                .iter()
+                .filter_map(|id| st.tasks.get(id))
+                .filter(|t| {
+                    t.token_id == owner
+                        && t.status.visible_to_mcp()
+                        && (t.status != AgentTaskStatus::Cancelled || t.approved_by.is_some())
+                })
+                .cloned()
+                .collect();
+            st.preparing.insert(task_id.to_owned());
+            (source_cwd, deps.len(), upstreams)
+        };
+
+        // Phase 2: Create managed worktree & capture both worktree and primary-repo baselines outside lock.
+        let _ = self.store.ensure_handoff_dir(task_id);
+        let (final_mode, effective_cwd, managed_wt, baseline, inheritance, _fallback) =
+            self.create_managed_worktree_for_task(task_id, &source_cwd, dep_count, &upstreams);
+
+        // Phase 3: Commit prepared workspace while task remains Queued.
+        let mut st = self.current_state();
+        st.preparing.remove(task_id);
+        let Some(record) = st.tasks.get_mut(task_id) else {
+            drop(st);
+            if let Some(ref wt) = managed_wt {
+                let _ = git_ops::discard_managed_worktree(wt);
+            }
+            return Err(TaskError::NotFound);
+        };
+        if record.status != AgentTaskStatus::Queued
+            || record.archived
+            || record
+                .managed_worktree
+                .as_ref()
+                .is_some_and(|wt| !wt.cleaned)
+        {
+            drop(st);
+            if let Some(ref wt) = managed_wt {
+                let _ = git_ops::discard_managed_worktree(wt);
+            }
+            return Err(TaskError::Conflict(
+                "task changed while preparing workspace".to_owned(),
+            ));
+        }
+
+        record.workspace_mode = final_mode;
+        record.effective_cwd = effective_cwd.clone();
+        record.managed_worktree = managed_wt.clone();
+        record.inherited_from_task_id = inheritance;
+        record.updated_at = now_iso();
+        self.push_event(
+            record,
+            "worktree_prepared",
+            "system",
+            None,
+            Some(format!("workspace_mode={final_mode:?}")),
+        );
+        st.baselines.insert(task_id.to_owned(), baseline);
+        self.bump_locked(&mut st);
+        let last_change_seq = st.tasks[task_id].last_change_seq;
+        if let Err(err) = self.flush(st) {
+            if let Some(ref wt) = managed_wt {
+                let _ = git_ops::discard_managed_worktree(wt);
+            }
+            return Err(err);
+        }
+        Ok(PreparedCliWorkspace {
+            effective_cwd,
+            last_change_seq,
+            workspace_mode: final_mode,
+        })
+    }
+
+    fn create_managed_worktree_for_task(
+        &self,
+        task_id: &str,
+        source_cwd: &Path,
+        dep_count: usize,
+        upstreams: &[TaskRecord],
+    ) -> (
+        WorkspaceMode,
+        PathBuf,
+        Option<ManagedWorktreeState>,
+        GitBaseline,
+        Option<String>,
+        Option<&'static str>,
+    ) {
+        let mut inheritance = None;
+        let mut fallback = None;
+        let wt_dir = self.store.worktree_path_for(task_id);
+        let branch = format!("muselink/{task_id}");
+        let inherited = match (dep_count, upstreams) {
+            (0, _) => None,
+            (1, [parent]) if parent.status == AgentTaskStatus::Completed => {
+                let head_evidence = parent
+                    .latest_result
+                    .as_ref()
+                    .and_then(|r| r.git_evidence.head_commit.as_deref());
+                let head = parent
+                    .managed_worktree
+                    .as_ref()
+                    .ok_or("no upstream managed worktree")
+                    .and_then(|wt| git_ops::verified_upstream_head(source_cwd, wt, head_evidence));
+                match head.and_then(|hash| {
+                    git_ops::create_managed_worktree_from_ref(
+                        source_cwd,
+                        &wt_dir,
+                        &branch,
+                        Some(&hash),
+                    )
+                    .map_err(|_| "upstream commit unavailable")
+                }) {
+                    Ok(wt) => {
+                        inheritance = Some(parent.task_id.clone());
+                        Some(wt)
+                    }
+                    Err(reason) => {
+                        fallback = Some(reason);
+                        None
+                    }
+                }
+            }
+            (1, _) => {
+                fallback = Some("no completed upstream managed worktree");
+                None
+            }
+            _ => {
+                fallback = Some("multiple upstream dependencies");
+                None
+            }
+        };
+        match inherited
+            .map(Ok)
+            .unwrap_or_else(|| git_ops::create_managed_worktree(source_cwd, &wt_dir, &branch))
+        {
+            Ok(wt_state) => {
+                let mut base = git_ops::capture_baseline(&wt_state.effective_cwd);
+                base.source_preexisting_dirty_files = git_ops::capture_dirty_files(source_cwd);
+                let eff = wt_state.effective_cwd.clone();
+                (
+                    WorkspaceMode::ManagedWorktree,
+                    eff,
+                    Some(wt_state),
+                    base,
+                    inheritance,
+                    fallback,
+                )
+            }
+            Err(_) => {
+                // Non-git repository or no initial commit: gracefully fall back to inplace.
+                let base = git_ops::capture_baseline(source_cwd);
+                (
+                    WorkspaceMode::Inplace,
+                    source_cwd.to_path_buf(),
+                    None,
+                    base,
+                    None,
+                    fallback,
+                )
+            }
+        }
+    }
+
     /// CAS 原子认领任务：防止多客户端/Orca 多 Bot 抢单；按需创建隔离 Worktree 并拍摄 Git 基线。
     pub fn claim_task(
         &self,
@@ -2967,8 +3235,12 @@ impl AgentTaskRuntime {
                         "preserved worktree is unavailable".into(),
                     ));
                 }
-                let baseline = original_baseline
+                let mut baseline = original_baseline
                     .unwrap_or_else(|| git_ops::capture_baseline(&wt.effective_cwd));
+                if baseline.source_preexisting_dirty_files.is_none() {
+                    baseline.source_preexisting_dirty_files =
+                        git_ops::capture_dirty_files(&source_cwd);
+                }
                 (
                     WorkspaceMode::ManagedWorktree,
                     wt.effective_cwd.clone(),
@@ -2977,64 +3249,15 @@ impl AgentTaskRuntime {
                 )
             }
             WorkspaceMode::ManagedWorktree => {
-                let wt_dir = self.store.worktree_path_for(task_id);
-                let branch = format!("muselink/{task_id}");
-                let inherited = match (dep_count, upstreams.as_slice()) {
-                    (0, _) => None,
-                    (1, [parent]) if parent.status == AgentTaskStatus::Completed => {
-                        let head = parent
-                            .managed_worktree
-                            .as_ref()
-                            .ok_or("no upstream managed worktree")
-                            .and_then(|wt| {
-                                git_ops::verified_upstream_head(
-                                    &source_cwd,
-                                    wt,
-                                    upstream_contexts[0].head_commit.as_deref(),
-                                )
-                            });
-                        match head.and_then(|hash| {
-                            git_ops::create_managed_worktree_from_ref(
-                                &source_cwd,
-                                &wt_dir,
-                                &branch,
-                                Some(&hash),
-                            )
-                            .map_err(|_| "upstream commit unavailable")
-                        }) {
-                            Ok(wt) => {
-                                inheritance = Some(parent.task_id.clone());
-                                Some(wt)
-                            }
-                            Err(reason) => {
-                                fallback = Some(reason);
-                                None
-                            }
-                        }
-                    }
-                    (1, _) => {
-                        fallback = Some("no completed upstream managed worktree");
-                        None
-                    }
-                    _ => {
-                        fallback = Some("multiple upstream dependencies");
-                        None
-                    }
-                };
-                match inherited.map(Ok).unwrap_or_else(|| {
-                    git_ops::create_managed_worktree(&source_cwd, &wt_dir, &branch)
-                }) {
-                    Ok(wt_state) => {
-                        let base = git_ops::capture_baseline(&wt_state.effective_cwd);
-                        let eff = wt_state.effective_cwd.clone();
-                        (WorkspaceMode::ManagedWorktree, eff, Some(wt_state), base)
-                    }
-                    Err(_) => {
-                        // Non-git repository or no initial commit: gracefully fall back to inplace.
-                        let base = git_ops::capture_baseline(&source_cwd);
-                        (WorkspaceMode::Inplace, source_cwd.clone(), None, base)
-                    }
-                }
+                let (mode, eff, wt_opt, base, inh, fb) = self.create_managed_worktree_for_task(
+                    task_id,
+                    &source_cwd,
+                    dep_count,
+                    &upstreams,
+                );
+                inheritance = inh;
+                fallback = fb;
+                (mode, eff, wt_opt, base)
             }
             WorkspaceMode::ExternalWorktree => {
                 let eff = if let Some(ext_path) =
@@ -3118,6 +3341,7 @@ impl AgentTaskRuntime {
         if !reused {
             record.inherited_from_task_id = inheritance.clone();
         }
+        let effective_inheritance = record.inherited_from_task_id.clone();
         let previous_attempt = record.previous_attempt.clone();
         record.updated_at = now_iso();
         let actor = format!(
@@ -3175,7 +3399,7 @@ impl AgentTaskRuntime {
                 context.handoff_dir
             ));
         }
-        if let Some(id) = inheritance {
+        if let Some(id) = effective_inheritance {
             notice.push_str(&format!(
                 "\nWorktree based on reviewed upstream commit from {id}."
             ));
@@ -3224,7 +3448,7 @@ impl AgentTaskRuntime {
                 record_irrev_dropped
             ));
         }
-        if reused {
+        if reused && (previous_attempt.is_some() || record_handoff_count > 0) {
             notice.push_str("\nReusing the previous worker's managed worktree. Inspect existing changes before continuing.");
         }
         if !record_messages.is_empty() || record_plan.is_some() || !record_clarifications.is_empty()
@@ -3408,7 +3632,16 @@ impl AgentTaskRuntime {
         worker_id: &str,
         input: ResultSubmitInput,
     ) -> Result<TaskResult, TaskError> {
-        let (effective_cwd, workspace_mode, baseline, scope_paths, out_of_scope, revision, version) = {
+        let (
+            source_cwd,
+            effective_cwd,
+            workspace_mode,
+            baseline,
+            scope_paths,
+            out_of_scope,
+            revision,
+            version,
+        ) = {
             let st = self.current_state();
             let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
             ensure_worker_owner(record, worker_id)?;
@@ -3423,6 +3656,7 @@ impl AgentTaskRuntime {
             }
             let baseline = st.baselines.get(task_id).cloned().unwrap_or_default();
             (
+                record.source_cwd.clone(),
                 record.effective_cwd.clone(),
                 record.workspace_mode,
                 baseline,
@@ -3434,13 +3668,14 @@ impl AgentTaskRuntime {
         };
 
         // Independently inspect git changes and handoff files outside the state mutex.
-        let git_evidence = git_ops::collect_git_evidence(
+        let mut git_evidence = git_ops::collect_git_evidence(
             &effective_cwd,
             workspace_mode,
             &baseline,
             &scope_paths,
             &out_of_scope,
         );
+        git_ops::check_managed_source_repo_drift(&mut git_evidence, &source_cwd, &baseline);
         let handoff_files = self.store.scan_handoff_files(task_id);
 
         let (summary, summary_truncated) =
@@ -4371,7 +4606,12 @@ impl AgentTaskRuntime {
             let events = std::mem::take(&mut task.pending_events);
             let baseline = events
                 .iter()
-                .any(|e| matches!(e.kind.as_str(), "claimed" | "worktree_preserved"))
+                .any(|e| {
+                    matches!(
+                        e.kind.as_str(),
+                        "claimed" | "worktree_preserved" | "worktree_prepared"
+                    )
+                })
                 .then(|| st.baselines.get(&task.task_id).cloned())
                 .flatten();
             st.pending.tasks.push((task.clone(), events, baseline));
@@ -9349,5 +9589,160 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(base);
         }
+    }
+
+    #[test]
+    fn prepare_managed_worktree_for_cli_reused_on_claim_and_detects_source_repo_drift() {
+        let (base, project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        // Create a preexisting dirty file in the primary repo before worktree preparation;
+        // it must NOT trigger a false-positive unexpected-write warning.
+        std::fs::write(project_dir.join("preexisting.txt"), "before task\n").unwrap();
+
+        let (_, created) = rt
+            .submit_task(
+                &principal,
+                AgentTaskSubmitRequest {
+                    title: "Pre-prepare worktree test".into(),
+                    goal: "Ensure managed CLI starts inside worktree and catches main-repo writes"
+                        .into(),
+                    root: "work".into(),
+                    cwd: "repo".into(),
+                    acceptance_criteria: vec!["write in worktree".into()],
+                    out_of_scope: vec!["do not modify primary repo directly".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::ManagedWorktree),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(300),
+                    max_revisions: Some(1),
+                    idempotency_key: "idem-preprepare-1".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        let task_id = created.task_id;
+
+        let prepared1 = rt.prepare_managed_worktree_for_cli(&task_id).unwrap();
+        assert_eq!(prepared1.workspace_mode, WorkspaceMode::ManagedWorktree);
+        assert_ne!(prepared1.effective_cwd, project_dir);
+        assert!(prepared1.effective_cwd.is_dir());
+        assert_eq!(
+            rt.get_task_detail(&task_id).unwrap().status,
+            AgentTaskStatus::Queued
+        );
+
+        // Second call must be idempotent without bumping change_seq or recreating the worktree.
+        let prepared2 = rt.prepare_managed_worktree_for_cli(&task_id).unwrap();
+        assert_eq!(prepared2.effective_cwd, prepared1.effective_cwd);
+        assert_eq!(prepared2.last_change_seq, prepared1.last_change_seq);
+
+        // Claim reuses the pre-prepared worktree without falsely labeling it a previous worker handoff.
+        let claim = rt
+            .claim_task(
+                &task_id,
+                WorkerIdentity {
+                    worker_kind: "claude".into(),
+                    worker_id: "claude-preprepare-1".into(),
+                    worker_name: Some("Claude Code".into()),
+                    worker_session_id: None,
+                    external_ref: None,
+                    identity_verified: false,
+                    identity_source: "self_reported".into(),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(PathBuf::from(&claim.effective_cwd), prepared1.effective_cwd);
+        assert!(
+            !claim
+                .boundary_notice
+                .contains("Reusing the previous worker's managed worktree"),
+            "fresh pre-prepared worktree must not emit handoff reuse wording: {}",
+            claim.boundary_notice
+        );
+
+        // Write a normal file inside the worktree AND simulate an escaped write in the primary repo.
+        std::fs::write(prepared1.effective_cwd.join("worktree_ok.txt"), "ok\n").unwrap();
+        std::fs::write(project_dir.join("escaped.txt"), "leaked to main repo\n").unwrap();
+
+        let result = rt
+            .submit_result(
+                &task_id,
+                "claude-preprepare-1",
+                ResultSubmitInput {
+                    summary: "done".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            result
+                .git_evidence
+                .task_changed_files
+                .iter()
+                .any(|f| f == "worktree_ok.txt")
+        );
+        assert!(
+            result.git_evidence.drift_warnings.iter().any(|w| {
+                w.contains("Primary repository modified outside isolated worktree")
+                    && w.contains("escaped.txt")
+                    && !w.contains("preexisting.txt")
+            }),
+            "expected main-repo drift warning for escaped.txt only, got: {:?}",
+            result.git_evidence.drift_warnings
+        );
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn cancel_unclaimed_preprepared_worktree_cleans_up_empty_copy() {
+        let (base, _project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let (_, created) = rt
+            .submit_task(
+                &principal,
+                AgentTaskSubmitRequest {
+                    title: "Cancel pre-prepared worktree test".into(),
+                    goal: "Ensure cancelling an unclaimed pre-prepared task cleans empty worktree"
+                        .into(),
+                    root: "work".into(),
+                    cwd: "repo".into(),
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["none".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::ManagedWorktree),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(300),
+                    max_revisions: Some(1),
+                    idempotency_key: "idem-preprepare-cancel-1".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        let task_id = created.task_id;
+
+        let prepared = rt.prepare_managed_worktree_for_cli(&task_id).unwrap();
+        assert!(prepared.effective_cwd.is_dir());
+
+        rt.cancel_task(None, "desktop:local", &task_id, Some("user cancelled"))
+            .unwrap();
+        let detail = rt.get_task_detail(&task_id).unwrap();
+        assert_eq!(detail.status, AgentTaskStatus::Cancelled);
+        assert!(detail.worktree_cleaned);
+        assert!(
+            !prepared.effective_cwd.exists(),
+            "empty pre-prepared worktree should be removed on unclaimed cancel"
+        );
+
+        let _ = std::fs::remove_dir_all(base);
     }
 }

@@ -59,7 +59,7 @@ type ClientPreset = "claude" | "codex" | "antigravity" | "cursor" | "generic";
 
 function buildCliAddCommand(preset: ClientPreset, endpoint: string, token: string): string | null {
   if (preset === "claude") {
-    return `claude mcp add --transport http muselink ${endpoint} --header "Authorization: Bearer ${token}"`;
+    return `claude mcp add --scope user --transport http muselink ${endpoint} --header "Authorization: Bearer ${token}"`;
   }
   if (preset === "antigravity") {
     return `agy mcp add --header "Authorization: Bearer ${token}" muselink ${endpoint}`;
@@ -1215,7 +1215,10 @@ export function LocalMcpPage({
                             updateCliSettings(autoRunEnabled, autoRunTool, v as CliPermissionMode)
                           }
                         >
-                          <SelectTrigger id="agent-task-cli-permission" className="w-full shrink-0 sm:w-[210px]">
+                          <SelectTrigger
+                            id="agent-task-cli-permission"
+                            className="w-full shrink-0 sm:w-auto sm:min-w-[220px] sm:max-w-[300px]"
+                          >
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>

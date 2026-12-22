@@ -66,6 +66,15 @@ fn parse_porcelain_paths(output: &[u8]) -> BTreeSet<String> {
     files
 }
 
+/// 采集指定 Git 工作区当前的脏文件清单（含未跟踪文件）；非 Git 仓库或 git 不可用时返回 `None`。
+pub fn capture_dirty_files(cwd: &Path) -> Option<Vec<String>> {
+    let out = git_cmd(cwd, &["status", "--porcelain=v1", "-uall"]).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(parse_porcelain_paths(&out.stdout).into_iter().collect())
+}
+
 /// 采集工作目录的 Git 基线快照；非 Git 仓库或缺少 git 时降级为 `git_available: false`。
 pub fn capture_baseline(cwd: &Path) -> GitBaseline {
     let captured_at = now_iso();
@@ -78,11 +87,7 @@ pub fn capture_baseline(cwd: &Path) -> GitBaseline {
     };
     let branch = git_stdout_trimmed(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]);
     let base_commit = git_stdout_trimmed(cwd, &["rev-parse", "--short=12", "HEAD"]);
-    let preexisting_dirty_files = git_cmd(cwd, &["status", "--porcelain=v1", "-uall"])
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| parse_porcelain_paths(&o.stdout).into_iter().collect())
-        .unwrap_or_default();
+    let preexisting_dirty_files = capture_dirty_files(cwd).unwrap_or_default();
 
     GitBaseline {
         git_available: true,
@@ -90,6 +95,7 @@ pub fn capture_baseline(cwd: &Path) -> GitBaseline {
         branch,
         base_commit,
         preexisting_dirty_files,
+        source_preexisting_dirty_files: None,
         captured_at,
     }
 }
@@ -408,6 +414,36 @@ pub fn collect_git_evidence(
         diff_stat: diff_stat_parts.join("\n"),
         drift_warnings,
         collection_complete,
+    }
+}
+
+/// 托管隔离副本模式纵深防线：比对主仓库当前脏文件与任务创建副本时的初始快照，
+/// 若主仓库在任务执行期间被意外写入（如外部 Agent 绕过隔离副本直接写回原目录），立即追加漂移警告。
+pub fn check_managed_source_repo_drift(
+    evidence: &mut GitEvidence,
+    source_cwd: &Path,
+    baseline: &GitBaseline,
+) {
+    if evidence.workspace_mode != WorkspaceMode::ManagedWorktree {
+        return;
+    }
+    let Some(ref preexisting) = baseline.source_preexisting_dirty_files else {
+        return;
+    };
+    let Some(current_dirty) = capture_dirty_files(source_cwd) else {
+        return;
+    };
+    let pre_set: BTreeSet<&str> = preexisting.iter().map(String::as_str).collect();
+    let unexpected: Vec<String> = current_dirty
+        .into_iter()
+        .filter(|p| !pre_set.contains(p.as_str()))
+        .collect();
+    if !unexpected.is_empty() {
+        evidence.drift_warnings.push(format!(
+            "Primary repository modified outside isolated worktree ({}): {}",
+            unexpected.len(),
+            unexpected.join(", ")
+        ));
     }
 }
 

@@ -1476,6 +1476,7 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
         richColors={false}
         containerAriaLabel={t("通知")}
         position={guiding ? "top-left" : "bottom-right"}
+        offset={guiding ? undefined : { bottom: 68, right: 16 }}
         toastOptions={{
           className: guiding ? "setup-guide-toast" : undefined,
           closeButtonAriaLabel: t("关闭"),

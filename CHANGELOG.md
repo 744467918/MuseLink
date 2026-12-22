@@ -16,6 +16,10 @@
 - **增强托管 CLI 进程硬超时回收、紧急停用联动与前端多工具展示**：为全部托管本机 CLI 补齐认领前短超时（180 秒）与联动任务时限的总运行硬超时，超时、手动停止、取消或紧急停用令牌均立即杀净整棵子进程树；同时抽离 `cliToolMeta` 清理前端二元工具硬编码并补全自定义路径提示。
   - 在 `core/cli_runner.rs` 的 `run_managed_cli` 中以独立 `tokio::select!` 分支加入认领前超时与总运行硬超时，并通过 `service.rs` 补齐紧急停用令牌杀树与已认领 `soft-deny` 退出码 `0` 集成回归测试；前端新增 `src/lib/cli-tools.ts`，统一清理 `local-mcp-card.tsx`、`task-detail.tsx`、`tasks.tsx` 与 `lib.rs::pick_executable` 中的硬编码分支，同步更新中、英、日、韩四语文案。
 
+### 修复
+- **修复托管 CLI 在隔离副本创建前以主仓库启动导致的权限隔离失效，并新增主仓库意外改动检测**：现在在拉起 Claude Code、Codex 或 Antigravity 前会先幂等预创建本次任务的独立 Git 副本，使工具从启动起即在独立副本内执行与受限编辑，避免将写边界锁定在原项目主仓库；同时将 Claude 一键接入命令更新为用户级 `--scope user`，并在交付验收时额外比对原仓库是否出现意外写入并弹出警示，一并修复英文/韩文运行权限下拉文字截断与右下角通知提示遮挡底部操作按钮的问题。
+  - 在 `core/agent_tasks/{model,git_ops,runtime}.rs`、`core/cli_runner.rs`、`core/cli_adapters.rs` 与 `service.rs` 中新增 `prepare_managed_worktree_for_cli`（拉起前幂等预建隔离副本、在 `claim_task` 无缝复用、未认领取消自动回收空副本、自动派单异步防重入并在 `check_auto_dispatch_eligible` 前置过滤）、`GitBaseline::source_preexisting_dirty_files` 与 `check_managed_source_repo_drift`（在 `ManagedWorktree` 模式交付时向 `git_evidence.drift_warnings` 报告主仓库新增改动）及 Claude 未认领 `--scope user` 排查提示；前端更新 `local-mcp-card.tsx`（`claude mcp add --scope user` 与自适应权限下拉宽度）、`messages.ts` 精简英/韩权限选项文案，以及 `App.tsx` `<Toaster>` 底部避让偏移。
+
 ## [v0.7.2] - 2026-12-22
 
 ### 新增功能

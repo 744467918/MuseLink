@@ -410,6 +410,14 @@ pub(crate) fn diagnose_unclaimed_zero_exit(
             "Codex가 종료되었지만 작업을 수령하지 못했습니다. 로컬 `muselink` MCP 도구가 승인 정책에 의해 차단되었습니다. `~/.codex/config.toml`의 `[mcp_servers.muselink]`에 `default_tools_approval_mode = \"approve\"`를 추가한 뒤 다시 시도하세요.",
         );
     }
+    if tool == LocalCliTool::Claude {
+        return msg(
+            "Claude Code 已退出（退出码 0），但未认领该任务。隔离副本模式下任务会在独立目录中启动，请前往「连接 Agent → Claude」使用带 `--scope user` 的 `claude mcp add` 命令在用户级绑定本机 MCP 后重试。",
+            "Claude Code exited with code 0 without claiming the task. Isolated copy runs launch inside a dedicated worktree directory — register `muselink` at user scope using the `claude mcp add --scope user` command in Connect Agent → Claude, then retry.",
+            "Claude Code は終了コード 0 で終了しましたがタスクを受領しませんでした。独立コピー実行では専用の Worktree ディレクトリで起動するため、「Agent に接続 → Claude」の `--scope user` 付き `claude mcp add` コマンドでユーザー単位に MCP を登録してから再試行してください。",
+            "Claude Code가 종료 코드 0으로 종료되었지만 작업을 수령하지 않았습니다. 독립 복사본 실행은 전용 Worktree 디렉터리에서 시작되므로 'Agent 연결 → Claude'의 `--scope user` 옵션이 포함된 `claude mcp add` 명령으로 사용자 범위에 MCP를 등록한 뒤 다시 시도하세요.",
+        );
+    }
     if tool == LocalCliTool::Antigravity {
         if looks_like_agy_auth_required(output_tail) {
             return agy_auth_required_message();

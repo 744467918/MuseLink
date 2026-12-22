@@ -207,6 +207,7 @@ pub struct ServiceController {
     connection_switch: Arc<ConnectionSwitchRuntime>,
     access_update: Mutex<()>,
     cli_path_save_lock: Mutex<()>,
+    auto_dispatch_lock: std::sync::Mutex<()>,
     desktop: RwLock<DesktopState>,
     runtime: Mutex<Runtime>,
     status: watch::Sender<TunnelStatus>,
@@ -496,6 +497,7 @@ impl ServiceController {
             connection_switch: ConnectionSwitchRuntime::new(),
             access_update: Mutex::new(()),
             cli_path_save_lock: Mutex::new(()),
+            auto_dispatch_lock: std::sync::Mutex::new(()),
             desktop: RwLock::new(desktop),
             runtime: Mutex::new(Runtime {
                 api_task: None,
@@ -530,7 +532,12 @@ impl ServiceController {
                 if let Some(ctrl) = weak_tasks.upgrade() {
                     ctrl.exec.bump_external_event();
                     ctrl.reconcile_terminal_cli_runs();
-                    ctrl.schedule_auto_cli_dispatch();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            ctrl.schedule_auto_cli_dispatch();
+                        })
+                        .await;
+                    });
                 }
             }));
         }
@@ -539,7 +546,10 @@ impl ServiceController {
             controller.cli_runner.set_on_finished(Arc::new(move || {
                 if let Some(ctrl) = weak_cli.upgrade() {
                     tauri::async_runtime::spawn(async move {
-                        ctrl.schedule_auto_cli_dispatch();
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            ctrl.schedule_auto_cli_dispatch();
+                        })
+                        .await;
                     });
                 }
             }));
@@ -3237,20 +3247,6 @@ impl ServiceController {
         lines.join("\n")
     }
 
-    fn build_cli_pickup_prompt(task: &TaskDetailView) -> String {
-        let cwd = if !task.effective_cwd.is_empty() {
-            task.effective_cwd.as_str()
-        } else {
-            task.source_cwd.as_str()
-        };
-        Self::build_cli_pickup_prompt_parts(
-            &task.task_id,
-            &task.spec.title,
-            cwd,
-            task.previous_attempt.is_some(),
-        )
-    }
-
     fn launch_cli_for_task(
         &self,
         task: &TaskDetailView,
@@ -3267,13 +3263,18 @@ impl ServiceController {
         if !snap.enabled || !snap.mcp_running {
             return Err("local Agent collaboration service is not running".into());
         }
-        let cwd_raw = if !task.effective_cwd.is_empty() {
-            &task.effective_cwd
-        } else {
-            &task.source_cwd
-        };
-        let cwd = std::path::PathBuf::from(cwd_raw);
-        let prompt = Self::build_cli_pickup_prompt(task);
+        let prepared = self
+            .agent_tasks
+            .prepare_managed_worktree_for_cli(&task.task_id)
+            .map_err(|e| e.message().to_owned())?;
+        let cwd = prepared.effective_cwd;
+        let cwd_display = cwd.to_string_lossy();
+        let prompt = Self::build_cli_pickup_prompt_parts(
+            &task.task_id,
+            &task.spec.title,
+            &cwd_display,
+            task.previous_attempt.is_some(),
+        );
         let run_timeout = Duration::from_secs(task.spec.timeout_sec.clamp(60, 7200));
         let view = self.cli_runner.start_run_with_timeout(
             task.task_id.clone(),
@@ -3353,7 +3354,18 @@ impl ServiceController {
                 "local Agent collaboration service is not running".into(),
             ));
         }
-        let cwd_display = candidate.cwd.to_string_lossy();
+        self.cli_runner.check_auto_dispatch_eligible(
+            &candidate.task_id,
+            candidate.last_change_seq,
+            MAX_CONCURRENT_AUTO_RUNS,
+            tool,
+        )?;
+        let prepared = self
+            .agent_tasks
+            .prepare_managed_worktree_for_cli(&candidate.task_id)
+            .map_err(|e| AutoStartError::Failed(e.message().to_owned()))?;
+        let cwd = prepared.effective_cwd;
+        let cwd_display = cwd.to_string_lossy();
         let prompt = Self::build_cli_pickup_prompt_parts(
             &candidate.task_id,
             &candidate.title,
@@ -3363,10 +3375,10 @@ impl ServiceController {
         let run_timeout = Duration::from_secs(candidate.timeout_sec.clamp(60, 7200));
         let view = self.cli_runner.start_auto_run_with_timeout(
             candidate.task_id.clone(),
-            candidate.last_change_seq,
+            prepared.last_change_seq,
             MAX_CONCURRENT_AUTO_RUNS,
             tool,
-            candidate.cwd.clone(),
+            cwd,
             prompt,
             permission_mode,
             run_timeout,
@@ -3384,6 +3396,7 @@ impl ServiceController {
     }
 
     fn schedule_auto_cli_dispatch(&self) {
+        let _dispatch_guard = self.auto_dispatch_lock.lock().unwrap();
         if self.exiting.load(Ordering::Relaxed) || self.maintenance.load(Ordering::Relaxed) {
             return;
         }
@@ -12070,6 +12083,171 @@ mod tests {
                 .contains("permissions.allow"),
             "expected soft-deny command remediation, got: {:?}",
             run.error
+        );
+
+        ctrl.shutdown().await;
+        drop(ctrl);
+        let _ = std::fs::remove_dir_all(&profile.home);
+    }
+
+    #[tokio::test]
+    async fn managed_cli_launches_directly_inside_prepared_worktree_cwd() {
+        use crate::core::agent_tasks::{AgentTaskSubmitRequest, WorkspaceMode};
+        use crate::core::agent_tokens::{AgentTaskInboxMode, AgentTokenDraft, AgentTokenScopes};
+
+        let mut profile = profile();
+        profile.onboarding_qa = true;
+        let work_dir = profile.home.join("files/work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        // Initialize a real Git repo in work_dir so ManagedWorktree creates an isolated copy.
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&work_dir)
+                .args(args)
+                .output()
+                .expect("git must be installed");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@muselink.local"]);
+        run_git(&["config", "user.name", "MuseLink Test"]);
+        std::fs::write(work_dir.join("README.md"), "# Demo\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "initial commit"]);
+
+        let ctrl = ServiceController::open_inner(profile.clone(), Some(0));
+        ctrl.save_file_access(AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [("work".into(), work_dir.clone())].into(),
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        ctrl.set_agent_tasks_enabled(true).await.unwrap();
+        ctrl.agent_tasks
+            .set_inbox_mode(AgentTaskInboxMode::NotifyDirect);
+
+        let tok = ctrl
+            .create_agent_token(AgentTokenDraft {
+                note: "WorktreeCwdTest".into(),
+                scopes: AgentTokenScopes {
+                    search: true,
+                    read: true,
+                    write: true,
+                    exec: false,
+                    agent_tasks: true,
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let auth_header = format!("Bearer {}", tok.secret);
+        let principal = ctrl
+            .access
+            .authenticate_agent(Some(&auth_header))
+            .expect("valid token");
+
+        let recorded_cwd_file = profile.home.join("recorded-cli-cwd.txt");
+        let mock_cli = {
+            #[cfg(windows)]
+            {
+                let p = profile.home.join("record-cwd-claude.cmd");
+                std::fs::write(
+                    &p,
+                    format!(
+                        "@echo off\r\ncd > \"{}\"\r\nexit /b 0\r\n",
+                        recorded_cwd_file.display()
+                    ),
+                )
+                .unwrap();
+                p
+            }
+            #[cfg(not(windows))]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let p = profile.home.join("record-cwd-claude.sh");
+                std::fs::write(
+                    &p,
+                    format!(
+                        "#!/bin/sh\npwd > \"{}\"\nexit 0\n",
+                        recorded_cwd_file.display()
+                    ),
+                )
+                .unwrap();
+                let mut perms = std::fs::metadata(&p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&p, perms).unwrap();
+                p
+            }
+        };
+        let mut custom = std::collections::BTreeMap::new();
+        custom.insert(
+            LocalCliTool::Claude,
+            mock_cli.to_string_lossy().into_owned(),
+        );
+        ctrl.cli_runner.set_custom_paths(custom);
+
+        let created = ctrl
+            .agent_tasks
+            .submit_task(
+                &principal,
+                AgentTaskSubmitRequest {
+                    title: "Launch inside worktree test".into(),
+                    goal: "Ensure managed CLI spawns with cwd = isolated worktree".into(),
+                    root: "work".into(),
+                    cwd: String::new(),
+                    acceptance_criteria: vec!["cwd is worktree".into()],
+                    out_of_scope: vec!["do not write to primary repo".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::ManagedWorktree),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(120),
+                    max_revisions: Some(1),
+                    idempotency_key: "idem-worktree-cwd-1".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        let task_id = created.1.task_id;
+
+        ctrl.run_agent_task_with_cli(&task_id, Some(LocalCliTool::Claude))
+            .expect("should launch mock claude inside worktree");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while ctrl.cli_runner.active_count() > 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(ctrl.cli_runner.active_count(), 0);
+
+        let recorded_raw = std::fs::read_to_string(&recorded_cwd_file)
+            .expect("mock CLI should record its actual cwd");
+        let recorded_path = std::fs::canonicalize(recorded_raw.trim()).unwrap();
+        let source_canonical = std::fs::canonicalize(&work_dir).unwrap();
+        let detail = ctrl.agent_tasks.get_task_detail(&task_id).unwrap();
+        let expected_worktree = std::fs::canonicalize(&detail.effective_cwd).unwrap();
+
+        assert_ne!(
+            recorded_path, source_canonical,
+            "managed CLI must NOT launch inside primary repository"
+        );
+        assert_eq!(
+            recorded_path, expected_worktree,
+            "managed CLI must launch directly inside the pre-prepared isolated worktree"
         );
 
         ctrl.shutdown().await;

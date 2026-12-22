@@ -893,6 +893,46 @@ impl CliRunner {
         self.inner.lock().unwrap().active.keys().cloned().collect()
     }
 
+    /// 预检自动派单资格（不占位、不做磁盘 I/O），用于在预创建隔离 Worktree 之前快速跳过已运行/已派发/冷却中任务。
+    pub(crate) fn check_auto_dispatch_eligible(
+        &self,
+        task_id: &str,
+        change_seq: u64,
+        max_concurrent: usize,
+        tool: LocalCliTool,
+    ) -> Result<(), AutoStartError> {
+        {
+            let mut cool = self.auth_cooldown_until.lock().unwrap();
+            if let Some(&until) = cool.get(&tool) {
+                if Instant::now() < until {
+                    return Err(AutoStartError::AtCapacity);
+                }
+                cool.remove(&tool);
+            }
+        }
+        let guard = self.inner.lock().unwrap();
+        if guard.active.contains_key(task_id) {
+            return Err(AutoStartError::AlreadyActive);
+        }
+        let key = (task_id.to_owned(), change_seq);
+        if guard.auto_dispatched.contains(&key) {
+            return Err(AutoStartError::AlreadyDispatched);
+        }
+        if guard
+            .auto_preflight_failures
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+            >= MAX_AUTO_PREFLIGHT_RETRIES
+        {
+            return Err(AutoStartError::RetryExhausted);
+        }
+        if guard.active.len() >= max_concurrent {
+            return Err(AutoStartError::AtCapacity);
+        }
+        Ok(())
+    }
+
     /// 零磁盘 I/O 读取当前检测缓存；仅用于高频 `snapshot()` 热路径。
     /// 若启动后台预热尚未结束，则返回基于已保存自定义路径的即时占位列表，待后台预热完成后自动推送刷新。
     pub(crate) fn cached_detected_tools(&self) -> Vec<DetectedCliTool> {
