@@ -3474,7 +3474,7 @@ pub fn run() {
                 || controller.pending_approval_count() > 0
                 || controller.has_pending_connection_switch())
         {
-            focus_main_from_notification(app);
+            notifications::dispatch_action(app, &notifications::NotificationAction::FocusMain);
         }
         if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
             if !controller.exiting.swap(true, Ordering::SeqCst) {
