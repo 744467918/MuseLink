@@ -18,7 +18,7 @@
 
 ## 验证与覆盖
 
-CI 工作流 `.github/workflows/windows.yml` 并行覆盖 `windows-latest`（`Build and test`，使用预装 Node 22、pnpm 11.7.0 与 stable MSVC 工具链）、`ubuntu-22.04`（含 `bubblewrap` 依赖）与 `macos-15` 三平台测试矩阵。
+CI 工作流 `.github/workflows/windows.yml` 并行覆盖 `windows-latest`（`Build and test`，使用预装 Node 22、pnpm 11.7.0 与 stable MSVC 工具链）、`ubuntu-22.04`（含 `bubblewrap` 依赖）与 `macos-15-intel` 三平台测试矩阵。
 
 | 项目 | 命令 | CI | 本机（无管理员） | 专用 Windows 环境 |
 | --- | --- | --- | --- | --- |

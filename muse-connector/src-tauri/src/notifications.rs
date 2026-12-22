@@ -6,7 +6,9 @@
 //! - macOS：沿用 `tauri-plugin-notification`（系统自动使用 `.app` 图标）。
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+#[cfg(any(not(target_os = "macos"), test))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -21,28 +23,50 @@ use crate::core::agent_tasks::model::{
 use crate::profile::{Language, RuntimeProfile};
 
 const NOTIFICATION_ICONS_SUBDIR: &str = "notification-icons";
+#[cfg(any(windows, test))]
 const PROD_AUMID: &str = "io.github.aenvo.muselink";
+#[cfg(any(windows, test))]
 const DEV_AUMID: &str = "io.github.aenvo.muselink.dev";
 
+#[cfg(any(not(target_os = "macos"), test))]
 const ICON_MUSELINK: &[u8] = include_bytes!("../icons/128x128.png");
+#[cfg(any(not(target_os = "macos"), test))]
 const ICON_MUSE: &[u8] = include_bytes!("../icons/notifications/muse.png");
+#[cfg(any(not(target_os = "macos"), test))]
 const ICON_CLAUDE: &[u8] = include_bytes!("../icons/notifications/claude.png");
+#[cfg(any(not(target_os = "macos"), test))]
 const ICON_ANTIGRAVITY: &[u8] = include_bytes!("../icons/notifications/antigravity.png");
+#[cfg(any(not(target_os = "macos"), test))]
 const ICON_GEMINI: &[u8] = include_bytes!("../icons/notifications/gemini.png");
+#[cfg(any(not(target_os = "macos"), test))]
 const ICON_DEEPSEEK: &[u8] = include_bytes!("../icons/notifications/deepseek.png");
+#[cfg(any(not(target_os = "macos"), test))]
 const ICON_MINIMAX: &[u8] = include_bytes!("../icons/notifications/minimax.png");
+#[cfg(any(not(target_os = "macos"), test))]
 const ICON_QWEN: &[u8] = include_bytes!("../icons/notifications/qwen.png");
+#[cfg(any(not(target_os = "macos"), test))]
 const ICON_OPENAI_DARK: &[u8] = include_bytes!("../icons/notifications/openai-dark.png");
+#[cfg(any(not(target_os = "macos"), test))]
 const ICON_OPENAI_LIGHT: &[u8] = include_bytes!("../icons/notifications/openai-light.png");
+#[cfg(any(not(target_os = "macos"), test))]
 const ICON_CURSOR_DARK: &[u8] = include_bytes!("../icons/notifications/cursor-dark.png");
+#[cfg(any(not(target_os = "macos"), test))]
 const ICON_CURSOR_LIGHT: &[u8] = include_bytes!("../icons/notifications/cursor-light.png");
+#[cfg(any(not(target_os = "macos"), test))]
 const ICON_KIMI_DARK: &[u8] = include_bytes!("../icons/notifications/kimi-dark.png");
+#[cfg(any(not(target_os = "macos"), test))]
 const ICON_KIMI_LIGHT: &[u8] = include_bytes!("../icons/notifications/kimi-light.png");
+#[cfg(any(not(target_os = "macos"), test))]
 const ICON_OPENCODE_DARK: &[u8] = include_bytes!("../icons/notifications/opencode-dark.png");
+#[cfg(any(not(target_os = "macos"), test))]
 const ICON_OPENCODE_LIGHT: &[u8] = include_bytes!("../icons/notifications/opencode-light.png");
+#[cfg(any(not(target_os = "macos"), test))]
 const ICON_COPILOT_DARK: &[u8] = include_bytes!("../icons/notifications/copilot-dark.png");
+#[cfg(any(not(target_os = "macos"), test))]
 const ICON_COPILOT_LIGHT: &[u8] = include_bytes!("../icons/notifications/copilot-light.png");
+#[cfg(any(not(target_os = "macos"), test))]
 const ICON_MCP_DARK: &[u8] = include_bytes!("../icons/notifications/mcp-dark.png");
+#[cfg(any(not(target_os = "macos"), test))]
 const ICON_MCP_LIGHT: &[u8] = include_bytes!("../icons/notifications/mcp-light.png");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,6 +290,7 @@ fn windows_aumid(is_development: bool) -> &'static str {
 }
 
 /// 去除 Windows `\\?\` 扩展路径前缀，避免 WinRT Toast XML `file:///` 无法加载图标。
+#[cfg(any(not(target_os = "macos"), test))]
 fn normalize_toast_path(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
