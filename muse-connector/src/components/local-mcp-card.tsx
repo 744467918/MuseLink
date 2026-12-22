@@ -305,7 +305,6 @@ export function LocalMcpPage({
   const autoRunTool: LocalCliTool | null =
     cliRunner?.auto_run_tool ?? availableCliTools[0]?.tool ?? null;
   const cliPermissionMode: CliPermissionMode = cliRunner?.permission_mode ?? "workspace_auto";
-  const claudePluginEnvInherit = cliRunner?.claude_plugin_env_inherit ?? true;
   const claudeEditorPlugin = detectedCliTools.find(
     (item) => item.tool === "claude" && item.source === "editor_plugin" && item.available,
   );
@@ -412,7 +411,6 @@ export function LocalMcpPage({
     nextEnabled: boolean,
     nextTool: LocalCliTool | null,
     nextPermission: CliPermissionMode,
-    nextClaudePluginEnvInherit: boolean = claudePluginEnvInherit,
   ) => {
     void bridge.run(
       t("正在保存自动执行设置"),
@@ -421,7 +419,6 @@ export function LocalMcpPage({
         autoRunEnabled: nextEnabled,
         autoRunTool: nextTool,
         permissionMode: nextPermission,
-        claudePluginEnvInherit: nextClaudePluginEnvInherit,
       },
       t("自动执行设置已保存"),
     );
@@ -1231,36 +1228,12 @@ export function LocalMcpPage({
                       </div>
 
                       {claudeEditorPlugin ? (
-                        <div className="flex items-start justify-between gap-4">
-                          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                            <label
-                              htmlFor="agent-task-claude-plugin-env"
-                              className="text-[13px] font-medium text-foreground"
-                            >
-                              {t("继承编辑器插件的模型与环境配置")}
-                            </label>
-                            <p className="text-xs leading-[18px] text-muted-foreground">
-                              {t(
-                                "检测到来自 {0} 插件的 Claude Code。开启后，若 ~/.claude/settings.json 未配置对应项，将仅在拉起进程时通过本机内存继承白名单环境变量与已选模型，绝不落盘或写入日志。",
-                                claudeEditorPlugin.source_detail ?? "VS Code",
-                              )}
-                            </p>
-                          </div>
-                          <Switch
-                            id="agent-task-claude-plugin-env"
-                            aria-label={t("继承编辑器插件的模型与环境配置")}
-                            checked={claudePluginEnvInherit}
-                            disabled={busy}
-                            onCheckedChange={(checked) =>
-                              updateCliSettings(
-                                autoRunEnabled,
-                                autoRunTool,
-                                cliPermissionMode,
-                                checked,
-                              )
-                            }
-                          />
-                        </div>
+                        <p className="text-[11px] leading-relaxed text-muted-foreground">
+                          {t(
+                            "检测到 {0} 插件版 Claude Code：若 ~/.claude/settings.json 未配置对应项，将在拉起时仅通过本机内存继承白名单环境变量与模型，绝不落盘或写入日志。",
+                            claudeEditorPlugin.source_detail ?? "VS Code",
+                          )}
+                        </p>
                       ) : null}
 
                       <p className="text-[11px] leading-relaxed text-muted-foreground">

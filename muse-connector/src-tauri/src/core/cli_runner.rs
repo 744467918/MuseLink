@@ -20,7 +20,6 @@ use super::access::is_network_path;
 use super::audit::{now_iso, sanitize_diagnostic_text};
 use super::cli_adapters;
 
-const DETECT_CACHE_TTL: Duration = Duration::from_secs(30);
 const MAX_OUTPUT_TAIL_BYTES: usize = 8 * 1024;
 const MAX_PROBE_OUTPUT_BYTES: usize = 16 * 1024;
 const MAX_RETAINED_RUNS: usize = 32;
@@ -28,6 +27,7 @@ pub(crate) const MAX_CONCURRENT_AUTO_RUNS: usize = 2;
 const MAX_AUTO_PREFLIGHT_RETRIES: u32 = 3;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+const AUTH_AUTO_DISPATCH_COOLDOWN: Duration = Duration::from_secs(60);
 #[cfg(test)]
 pub(crate) const DEFAULT_CLI_RUN_TIMEOUT: Duration = Duration::from_secs(1800);
 pub(crate) const DEFAULT_PRE_CLAIM_TIMEOUT: Duration = Duration::from_secs(180);
@@ -112,7 +112,6 @@ pub struct CliRunnerSnapshot {
     pub auto_run_enabled: bool,
     pub auto_run_tool: Option<LocalCliTool>,
     pub permission_mode: CliPermissionMode,
-    pub claude_plugin_env_inherit: bool,
     pub runs: Vec<CliRunView>,
 }
 
@@ -783,8 +782,9 @@ fn diagnose_cli_exit_error(
     code: Option<i32>,
     elapsed: Duration,
     output_tail: Option<&str>,
+    stderr_tail: Option<&str>,
 ) -> String {
-    cli_adapters::diagnose_cli_exit_error(tool, code, elapsed, output_tail)
+    cli_adapters::diagnose_cli_exit_error(tool, code, elapsed, output_tail, stderr_tail)
 }
 
 fn tail_string(buf: &[u8]) -> Option<String> {
@@ -822,7 +822,7 @@ struct ActiveRun {
 
 struct RunnerInner {
     custom_paths: BTreeMap<LocalCliTool, String>,
-    detected_cache: Option<(Instant, Vec<DetectedCliTool>)>,
+    detected_cache: Option<Vec<DetectedCliTool>>,
     runs: HashMap<String, CliRunView>,
     active: HashMap<String, ActiveRun>,
     auto_dispatched: HashSet<(String, u64)>,
@@ -837,7 +837,7 @@ pub(crate) struct CliRunner {
     is_still_unclaimed: Arc<Mutex<Option<UnclaimedCheckFn>>>,
     protect_secret: Arc<Mutex<Option<SecretProtectFn>>>,
     pre_claim_timeout: Arc<Mutex<Duration>>,
-    claude_plugin_env_inherit: Arc<std::sync::atomic::AtomicBool>,
+    auth_cooldown_until: Arc<Mutex<HashMap<LocalCliTool, Instant>>>,
 }
 
 impl CliRunner {
@@ -860,7 +860,7 @@ impl CliRunner {
             is_still_unclaimed: Arc::new(Mutex::new(None)),
             protect_secret: Arc::new(Mutex::new(None)),
             pre_claim_timeout: Arc::new(Mutex::new(DEFAULT_PRE_CLAIM_TIMEOUT)),
-            claude_plugin_env_inherit: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            auth_cooldown_until: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -880,11 +880,6 @@ impl CliRunner {
         *self.protect_secret.lock().unwrap() = Some(cb);
     }
 
-    pub(crate) fn set_claude_plugin_env_inherit(&self, enabled: bool) {
-        self.claude_plugin_env_inherit
-            .store(enabled, std::sync::atomic::Ordering::Relaxed);
-    }
-
     #[cfg(test)]
     pub(crate) fn set_pre_claim_timeout_for_test(&self, timeout: Duration) {
         *self.pre_claim_timeout.lock().unwrap() = timeout;
@@ -898,12 +893,46 @@ impl CliRunner {
         self.inner.lock().unwrap().active.keys().cloned().collect()
     }
 
+    /// 零磁盘 I/O 读取当前检测缓存；仅用于高频 `snapshot()` 热路径。
+    /// 若启动后台预热尚未结束，则返回基于已保存自定义路径的即时占位列表，待后台预热完成后自动推送刷新。
+    pub(crate) fn cached_detected_tools(&self) -> Vec<DetectedCliTool> {
+        let guard = self.inner.lock().unwrap();
+        if let Some(ref tools) = guard.detected_cache {
+            return tools.clone();
+        }
+        cli_adapters::ALL_CLI_TOOLS
+            .iter()
+            .copied()
+            .map(|tool| {
+                let raw_custom = guard
+                    .custom_paths
+                    .get(&tool)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                DetectedCliTool {
+                    tool,
+                    label: tool.label(),
+                    available: false,
+                    source: if raw_custom.is_some() {
+                        DetectedCliSource::Custom
+                    } else {
+                        DetectedCliSource::None
+                    },
+                    source_detail: None,
+                    executable: None,
+                    custom_path: raw_custom,
+                    custom_path_error: None,
+                    editor_settings_path: None,
+                }
+            })
+            .collect()
+    }
+
     pub(crate) fn detected_tools(&self) -> Vec<DetectedCliTool> {
         let custom_paths = {
             let guard = self.inner.lock().unwrap();
-            if let Some((at, ref tools)) = guard.detected_cache
-                && at.elapsed() < DETECT_CACHE_TTL
-            {
+            if let Some(ref tools) = guard.detected_cache {
                 return tools.clone();
             }
             guard.custom_paths.clone()
@@ -911,11 +940,11 @@ impl CliRunner {
         let fresh = probe_all_tools(&custom_paths);
         let mut guard = self.inner.lock().unwrap();
         if guard.custom_paths == custom_paths {
-            guard.detected_cache = Some((Instant::now(), fresh.clone()));
+            guard.detected_cache = Some(fresh.clone());
             return fresh;
         }
         let latest = probe_all_tools(&guard.custom_paths);
-        guard.detected_cache = Some((Instant::now(), latest.clone()));
+        guard.detected_cache = Some(latest.clone());
         latest
     }
 
@@ -928,7 +957,7 @@ impl CliRunner {
         } else {
             probe_all_tools(&guard.custom_paths)
         };
-        guard.detected_cache = Some((Instant::now(), final_tools.clone()));
+        guard.detected_cache = Some(final_tools.clone());
         drop(guard);
         (self.on_change)();
         final_tools
@@ -941,7 +970,7 @@ impl CliRunner {
         let fresh = probe_all_tools(&custom_paths);
         let mut guard = self.inner.lock().unwrap();
         guard.custom_paths = custom_paths;
-        guard.detected_cache = Some((Instant::now(), fresh.clone()));
+        guard.detected_cache = Some(fresh.clone());
         drop(guard);
         (self.on_change)();
         fresh
@@ -953,7 +982,7 @@ impl CliRunner {
         auto_run_tool: Option<LocalCliTool>,
         permission_mode: CliPermissionMode,
     ) -> CliRunnerSnapshot {
-        let detected_tools = self.detected_tools();
+        let detected_tools = self.cached_detected_tools();
         let mut runs: Vec<CliRunView> = self.inner.lock().unwrap().runs.values().cloned().collect();
         runs.sort_by(|a, b| b.started_at.cmp(&a.started_at));
         CliRunnerSnapshot {
@@ -961,9 +990,6 @@ impl CliRunner {
             auto_run_enabled,
             auto_run_tool,
             permission_mode,
-            claude_plugin_env_inherit: self
-                .claude_plugin_env_inherit
-                .load(std::sync::atomic::Ordering::Relaxed),
             runs,
         }
     }
@@ -1049,6 +1075,20 @@ impl CliRunner {
         run_timeout: Duration,
         auto_dispatch: Option<(u64, usize)>,
     ) -> Result<CliRunView, AutoStartError> {
+        // Step 0: Respect auth cooldown on background auto-dispatch so an unauthenticated CLI
+        // (e.g. agy) does not repeatedly pop OAuth browser tabs across queued tasks.
+        if auto_dispatch.is_some() {
+            let mut cool = self.auth_cooldown_until.lock().unwrap();
+            if let Some(&until) = cool.get(&tool) {
+                if Instant::now() < until {
+                    return Err(AutoStartError::AtCapacity);
+                }
+                cool.remove(&tool);
+            }
+        } else {
+            self.auth_cooldown_until.lock().unwrap().remove(&tool);
+        }
+
         // Step 1: Atomically check capacity, active dedup, and dispatch history under a single lock,
         // and reserve an active slot before running any filesystem preflight.
         {
@@ -1180,6 +1220,7 @@ impl CliRunner {
         let on_finished = self.on_finished.clone();
         let post_exit_check = self.post_exit_check.clone();
         let is_still_unclaimed = self.is_still_unclaimed.lock().unwrap().clone();
+        let auth_cooldown_until = self.auth_cooldown_until.clone();
         let pre_claim_timeout = *self.pre_claim_timeout.lock().unwrap();
         let invocation = build_cli_invocation_with_timeout(
             tool,
@@ -1190,12 +1231,7 @@ impl CliRunner {
 
         let mut extra_env: Vec<(String, String)> = Vec::new();
         let mut sensitive_values: Vec<String> = Vec::new();
-        if tool == LocalCliTool::Claude
-            && target.editor_settings_path.is_some()
-            && self
-                .claude_plugin_env_inherit
-                .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if tool == LocalCliTool::Claude && target.editor_settings_path.is_some() {
             let inherited =
                 cli_adapters::resolve_claude_plugin_env(target.editor_settings_path.as_deref());
             let protector = self.protect_secret.lock().unwrap().clone();
@@ -1217,6 +1253,7 @@ impl CliRunner {
                 on_finished,
                 post_exit_check,
                 is_still_unclaimed,
+                auth_cooldown_until,
                 task_id,
                 tool,
                 invocation,
@@ -1401,6 +1438,7 @@ async fn run_managed_cli(
     on_finished: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     post_exit_check: Arc<Mutex<Option<PostExitCheckFn>>>,
     is_still_unclaimed: Option<UnclaimedCheckFn>,
+    auth_cooldown_until: Arc<Mutex<HashMap<LocalCliTool, Instant>>>,
     task_id: String,
     tool: LocalCliTool,
     invocation: CliInvocation,
@@ -1576,25 +1614,40 @@ async fn run_managed_cli(
     #[cfg(windows)]
     drop(child_job);
 
-    let mut combined = Vec::new();
+    let mut stdout_raw = Vec::new();
+    let mut stderr_raw = Vec::new();
     if let Some(handle) = stdout_handle
         && let Ok(Ok(bytes)) = tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, handle).await
     {
-        append_tail(&mut combined, &bytes);
+        stdout_raw = bytes;
     }
     if let Some(handle) = stderr_handle
         && let Ok(Ok(bytes)) = tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, handle).await
     {
-        if !combined.is_empty() && !bytes.is_empty() {
-            append_tail(&mut combined, b"\n");
-        }
-        append_tail(&mut combined, &bytes);
+        stderr_raw = bytes;
     }
+    let stderr_tail = redact_sensitive_tail(tail_string(&stderr_raw), &sensitive_values);
+    let mut combined = Vec::new();
+    append_tail(&mut combined, &stdout_raw);
+    if !combined.is_empty() && !stderr_raw.is_empty() {
+        append_tail(&mut combined, b"\n");
+    }
+    append_tail(&mut combined, &stderr_raw);
     let output_tail = redact_sensitive_tail(tail_string(&combined), &sensitive_values);
 
+    let record_auth_cooldown_if_needed = |stderr: Option<&str>| {
+        if tool == LocalCliTool::Antigravity && cli_adapters::looks_like_agy_auth_required(stderr) {
+            auth_cooldown_until
+                .lock()
+                .unwrap()
+                .insert(tool, Instant::now() + AUTH_AUTO_DISPATCH_COOLDOWN);
+        }
+    };
+
     if let Some((pre_claim, limit)) = timed_out_reason {
+        record_auth_cooldown_if_needed(stderr_tail.as_deref());
         let err_msg =
-            cli_adapters::diagnose_timeout_error(tool, pre_claim, limit, output_tail.as_deref());
+            cli_adapters::diagnose_timeout_error(tool, pre_claim, limit, stderr_tail.as_deref());
         finish_run(
             &inner,
             &on_change,
@@ -1625,9 +1678,16 @@ async fn run_managed_cli(
     match exit_status {
         Some(status) if status.success() => {
             let verifier = post_exit_check.lock().unwrap().clone();
-            let unclaimed_error =
-                verifier.and_then(|cb| cb(&task_id, tool, output_tail.as_deref()));
+            // For Antigravity, inspect stderr only so stdout prose quoting soft-deny strings
+            // cannot trigger false positives.
+            let check_tail = if tool == LocalCliTool::Antigravity {
+                stderr_tail.as_deref()
+            } else {
+                output_tail.as_deref()
+            };
+            let unclaimed_error = verifier.and_then(|cb| cb(&task_id, tool, check_tail));
             if let Some(err_msg) = unclaimed_error {
+                record_auth_cooldown_if_needed(stderr_tail.as_deref());
                 finish_run(
                     &inner,
                     &on_change,
@@ -1653,11 +1713,13 @@ async fn run_managed_cli(
         }
         Some(status) => {
             let code = status.code();
+            record_auth_cooldown_if_needed(stderr_tail.as_deref());
             let err_msg = diagnose_cli_exit_error(
                 tool,
                 code,
                 started_instant.elapsed(),
                 output_tail.as_deref(),
+                stderr_tail.as_deref(),
             );
             finish_run(
                 &inner,
@@ -1776,16 +1838,15 @@ mod tests {
             CliPermissionMode::WorkspaceAuto,
             Duration::from_secs(900),
         );
-        assert_eq!(
-            agy_auto.args,
-            vec![
-                "--mode=accept-edits",
-                "--settings",
-                r#"{"permissions":{"allow":["mcp(muselink/*)"]}}"#,
-                "--print-timeout",
-                "900s",
-            ]
+        assert_eq!(agy_auto.args[0], "--mode=accept-edits");
+        assert_eq!(agy_auto.args[1], "--settings");
+        assert!(
+            agy_auto.args[2].contains(r#""mcp(muselink/*)""#),
+            "settings={}",
+            agy_auto.args[2]
         );
+        assert_eq!(agy_auto.args[3], "--print-timeout");
+        assert_eq!(agy_auto.args[4], "900s");
         assert!(
             !agy_auto
                 .args
@@ -2200,12 +2261,14 @@ mod tests {
             Some(2),
             Duration::from_millis(500),
             Some("error: unexpected argument '--foo' found"),
+            Some("error: unexpected argument '--foo' found"),
         );
         assert!(msg.contains("Codex") && msg.contains("2"));
         let generic = diagnose_cli_exit_error(
             LocalCliTool::Codex,
             Some(1),
             Duration::from_secs(30),
+            Some("error: unexpected argument"),
             Some("error: unexpected argument"),
         );
         assert_eq!(generic, "CLI exited with status code 1");
@@ -2573,5 +2636,132 @@ mod tests {
             &["sk-super-secret-123".into()],
         );
         assert_eq!(redacted.as_deref(), Some("using key [redacted] to connect"));
+    }
+
+    #[tokio::test]
+    async fn agy_auth_failure_activates_auto_dispatch_cooldown_without_blocking_manual_run() {
+        let base = std::env::temp_dir().join(format!(
+            "muse-cli-cooldown-{}",
+            crate::core::token::generate()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let auth_fail = write_test_script(
+            &base,
+            "auth-fail-agy",
+            "@echo off\r\necho Authentication required. Please visit the URL to log in: 1>&2\r\nexit /b 1\r\n",
+            "#!/bin/sh\necho 'Authentication required. Please visit the URL to log in:' >&2\nexit 1\n",
+        );
+
+        let mut custom = BTreeMap::new();
+        custom.insert(
+            LocalCliTool::Antigravity,
+            auth_fail.to_string_lossy().into_owned(),
+        );
+        let runner = CliRunner::new(custom, Arc::new(|| {}));
+        runner
+            .start_auto_run_with_timeout(
+                "tsk_auth_1".into(),
+                1,
+                MAX_CONCURRENT_AUTO_RUNS,
+                LocalCliTool::Antigravity,
+                base.clone(),
+                "go".into(),
+                CliPermissionMode::WorkspaceAuto,
+                Duration::from_secs(10),
+            )
+            .expect("first auto run should start");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while runner.active_count() > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Second background auto-dispatch for another task should be cooled down
+        let err = runner
+            .start_auto_run_with_timeout(
+                "tsk_auth_2".into(),
+                1,
+                MAX_CONCURRENT_AUTO_RUNS,
+                LocalCliTool::Antigravity,
+                base.clone(),
+                "go".into(),
+                CliPermissionMode::WorkspaceAuto,
+                Duration::from_secs(10),
+            )
+            .expect_err("second auto run should be suppressed during auth cooldown");
+        assert_eq!(err, AutoStartError::AtCapacity);
+
+        // Manual run is never blocked by auth cooldown and clears it
+        runner
+            .start_run_with_timeout(
+                "tsk_auth_manual".into(),
+                LocalCliTool::Antigravity,
+                base.clone(),
+                "go".into(),
+                CliPermissionMode::WorkspaceAuto,
+                Duration::from_secs(10),
+            )
+            .expect("manual run must bypass cooldown");
+
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while runner.active_count() > 0 && Instant::now() < deadline2 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn agy_stdout_quoting_soft_deny_does_not_trigger_false_positive() {
+        let base = std::env::temp_dir().join(format!(
+            "muse-cli-stdout-ok-{}",
+            crate::core::token::generate()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let stdout_quote = write_test_script(
+            &base,
+            "stdout-quote-agy",
+            "@echo off\r\necho Documenting: headless mode cannot prompt for, so it was auto-denied.\r\nexit /b 0\r\n",
+            "#!/bin/sh\necho 'Documenting: headless mode cannot prompt for, so it was auto-denied.'\nexit 0\n",
+        );
+
+        let mut custom = BTreeMap::new();
+        custom.insert(
+            LocalCliTool::Antigravity,
+            stdout_quote.to_string_lossy().into_owned(),
+        );
+        let runner = CliRunner::new(custom, Arc::new(|| {}));
+        runner.set_post_exit_check(Arc::new(|_task_id, tool, stderr_tail| {
+            diagnose_claimed_stalled_zero_exit(tool, stderr_tail)
+        }));
+        runner
+            .start_run_with_timeout(
+                "tsk_stdout_quote".into(),
+                LocalCliTool::Antigravity,
+                base.clone(),
+                "go".into(),
+                CliPermissionMode::WorkspaceAuto,
+                Duration::from_secs(10),
+            )
+            .expect("should start");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while runner.active_count() > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let snap = runner.snapshot(
+            true,
+            Some(LocalCliTool::Antigravity),
+            CliPermissionMode::WorkspaceAuto,
+        );
+        let run = snap
+            .runs
+            .iter()
+            .find(|r| r.task_id == "tsk_stdout_quote")
+            .expect("run view");
+        assert_eq!(run.state, "exited");
+        assert!(run.error.is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

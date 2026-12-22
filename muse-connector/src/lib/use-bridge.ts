@@ -295,7 +295,6 @@ export interface CliRunnerSnapshot {
   auto_run_enabled: boolean;
   auto_run_tool?: LocalCliTool | null;
   permission_mode: CliPermissionMode;
-  claude_plugin_env_inherit?: boolean;
   runs: CliRunView[];
 }
 export interface AgentTasksSnapshot {

@@ -16,8 +16,8 @@ use crate::core::{
         AutoStartError, CliPermissionMode, CliRunView, CliRunner, CliRunnerSnapshot,
         DetectedCliTool, LocalCliTool, MAX_CONCURRENT_AUTO_RUNS,
         diagnose_claimed_stalled_zero_exit, diagnose_unclaimed_zero_exit,
-        probe_custom_cli_executable, protected_cli_write_paths_with_detected,
-        validate_custom_cli_path,
+        probe_custom_cli_executable, protected_cli_write_paths,
+        protected_cli_write_paths_with_detected, validate_custom_cli_path,
     },
     config::BridgeConfig,
     exec_runtime::{
@@ -416,6 +416,7 @@ impl ServiceController {
             }
         }
         let _ = access.apply_search_backend(desktop.search_backend.clone(), false);
+        access.apply_cli_write_protection(protected_cli_write_paths(&desktop.agent_task_cli_paths));
         if let Some(err) = setup_error
             .as_deref()
             .filter(|m| !(fresh_setup && *m == select_open_dir.as_str()))
@@ -479,12 +480,6 @@ impl ServiceController {
             Arc::new(move || {
                 status_for_cli.send_modify(|_| {});
             }),
-        ));
-        cli_runner.set_claude_plugin_env_inherit(desktop.agent_task_claude_plugin_env_inherit);
-        let initial_detected_cli = cli_runner.detected_tools();
-        access.apply_cli_write_protection(protected_cli_write_paths_with_detected(
-            &desktop.agent_task_cli_paths,
-            &initial_detected_cli,
         ));
         let controller = Arc::new(Self {
             profile,
@@ -584,6 +579,19 @@ impl ServiceController {
                         ctrl.logs.protect_secret(secret);
                     }
                 }));
+        }
+        // Pre-warm local CLI detection off the startup critical path and fold any detected
+        // editor plugin binaries into AccessRuntime dynamic write protection once ready.
+        {
+            let weak_warm = Arc::downgrade(&controller);
+            tauri::async_runtime::spawn(async move {
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    if let Some(ctrl) = weak_warm.upgrade() {
+                        let _ = ctrl.refresh_local_cli_tools();
+                    }
+                })
+                .await;
+            });
         }
         {
             let weak = Arc::downgrade(&controller);
@@ -3066,7 +3074,6 @@ impl ServiceController {
         auto_run_enabled: bool,
         auto_run_tool: Option<LocalCliTool>,
         permission_mode: CliPermissionMode,
-        claude_plugin_env_inherit: Option<bool>,
     ) -> Result<(), String> {
         let mut next = self.desktop_state();
         let detected = self.cli_runner.detected_tools();
@@ -3098,12 +3105,7 @@ impl ServiceController {
         next.agent_task_auto_run_enabled = auto_run_enabled;
         next.agent_task_auto_run_tool = resolved_tool;
         next.agent_task_cli_permission_mode = permission_mode;
-        if let Some(inherit) = claude_plugin_env_inherit {
-            next.agent_task_claude_plugin_env_inherit = inherit;
-        }
         self.profile.save_desktop(&next)?;
-        self.cli_runner
-            .set_claude_plugin_env_inherit(next.agent_task_claude_plugin_env_inherit);
         *self.desktop.write().unwrap() = next;
         self.status.send_modify(|_| {});
         if auto_run_enabled {

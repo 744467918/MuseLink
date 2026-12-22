@@ -109,10 +109,52 @@ pub(crate) fn extra_search_dirs(tool: LocalCliTool) -> Vec<PathBuf> {
     dirs
 }
 
-pub(crate) fn build_tool_args(
+pub(crate) const DEFAULT_AGY_ALLOW_RULE: &str = "mcp(muselink/*)";
+
+fn agy_settings_path() -> Option<PathBuf> {
+    user_home_dir().map(|home| {
+        home.join(".gemini")
+            .join("antigravity-cli")
+            .join("settings.json")
+    })
+}
+
+/// 构造 `agy` 会话级 `--settings` JSON：若用户 `~/.gemini/antigravity-cli/settings.json`
+/// 已配置 `permissions`（含 `allow`/`ask`/`deny`），则在内存中完整保留并去重追加 `mcp(muselink/*)`，
+/// 避免无论上游采用合并还是整块覆盖策略，都绝不丢失用户原有权限规则。
+pub(crate) fn build_agy_workspace_auto_settings_from_file(settings_file: Option<&Path>) -> String {
+    let mut permissions = serde_json::Map::new();
+    if let Some(path) = settings_file
+        && let Some(json) = parse_jsonc_file(path)
+        && let Some(existing) = json.get("permissions").and_then(Value::as_object)
+    {
+        permissions = existing.clone();
+    }
+
+    let allow_val = permissions
+        .entry("allow".to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if !allow_val.is_array() {
+        *allow_val = Value::Array(Vec::new());
+    }
+    if let Some(arr) = allow_val.as_array_mut()
+        && !arr
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s == DEFAULT_AGY_ALLOW_RULE))
+    {
+        arr.push(Value::String(DEFAULT_AGY_ALLOW_RULE.to_owned()));
+    }
+
+    let mut root = serde_json::Map::new();
+    root.insert("permissions".to_owned(), Value::Object(permissions));
+    Value::Object(root).to_string()
+}
+
+pub(crate) fn build_tool_args_with_agy_settings(
     tool: LocalCliTool,
     permission_mode: CliPermissionMode,
     run_timeout: Duration,
+    agy_settings_file: Option<&Path>,
 ) -> Vec<String> {
     let timeout_secs = run_timeout.as_secs().max(60);
     match (tool, permission_mode) {
@@ -141,12 +183,12 @@ pub(crate) fn build_tool_args(
         // Antigravity (`agy`) reads the full prompt from piped stdin cleanly when `-p` is omitted.
         // We pin `--mode=accept-edits` (works consistently across Windows 10/11, macOS, and Linux
         // without silently falling back to `default` when OS terminal sandbox is unavailable),
-        // grant session-only `mcp(muselink/*)` via `--settings` without touching user settings.json,
-        // and always pass an explicit `--print-timeout` instead of `0s`.
+        // merge session-only `mcp(muselink/*)` with any user `permissions` via `--settings` without
+        // touching user settings.json, and always pass an explicit `--print-timeout` instead of `0s`.
         (LocalCliTool::Antigravity, CliPermissionMode::WorkspaceAuto) => vec![
             "--mode=accept-edits".into(),
             "--settings".into(),
-            r#"{"permissions":{"allow":["mcp(muselink/*)"]}}"#.into(),
+            build_agy_workspace_auto_settings_from_file(agy_settings_file),
             "--print-timeout".into(),
             format!("{timeout_secs}s"),
         ],
@@ -154,6 +196,21 @@ pub(crate) fn build_tool_args(
             vec!["--print-timeout".into(), format!("{timeout_secs}s")]
         }
     }
+}
+
+pub(crate) fn build_tool_args(
+    tool: LocalCliTool,
+    permission_mode: CliPermissionMode,
+    run_timeout: Duration,
+) -> Vec<String> {
+    let agy_settings = if tool == LocalCliTool::Antigravity
+        && permission_mode == CliPermissionMode::WorkspaceAuto
+    {
+        agy_settings_path()
+    } else {
+        None
+    };
+    build_tool_args_with_agy_settings(tool, permission_mode, run_timeout, agy_settings.as_deref())
 }
 
 pub(crate) fn build_probe_args(tool: LocalCliTool) -> Vec<String> {
@@ -391,13 +448,14 @@ pub(crate) fn diagnose_cli_exit_error(
     code: Option<i32>,
     elapsed: Duration,
     output_tail: Option<&str>,
+    stderr_tail: Option<&str>,
 ) -> String {
     if tool == LocalCliTool::Antigravity {
-        if looks_like_agy_auth_required(output_tail) {
+        if looks_like_agy_auth_required(stderr_tail) {
             return agy_auth_required_message();
         }
-        if looks_like_agy_headless_soft_deny(output_tail) {
-            return diagnose_agy_soft_deny(output_tail);
+        if looks_like_agy_headless_soft_deny(stderr_tail) {
+            return diagnose_agy_soft_deny(stderr_tail);
         }
     }
     if tool == LocalCliTool::Codex && looks_like_codex_missing_muselink_mcp(output_tail) {
@@ -433,9 +491,9 @@ pub(crate) fn diagnose_timeout_error(
     tool: LocalCliTool,
     pre_claim: bool,
     timeout: Duration,
-    output_tail: Option<&str>,
+    stderr_tail: Option<&str>,
 ) -> String {
-    if tool == LocalCliTool::Antigravity && looks_like_agy_auth_required(output_tail) {
+    if tool == LocalCliTool::Antigravity && looks_like_agy_auth_required(stderr_tail) {
         return agy_auth_required_message();
     }
     let secs = timeout.as_secs().max(1).to_string();
@@ -566,11 +624,33 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-pub(crate) fn scan_claude_plugin_in_dir(
+fn editor_settings_has_claude_config(settings_path: Option<&Path>) -> bool {
+    let Some(path) = settings_path else {
+        return false;
+    };
+    let Some(json) = parse_jsonc_file(path) else {
+        return false;
+    };
+    let Some(obj) = json.as_object() else {
+        return false;
+    };
+    let has_env = match obj.get("claudeCode.environmentVariables") {
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+        _ => false,
+    };
+    let has_model = obj
+        .get("claudeCode.selectedModel")
+        .and_then(Value::as_str)
+        .is_some_and(|s| is_concrete_selected_model(s));
+    has_env || has_model
+}
+
+fn scan_claude_plugin_scored(
     extensions_dir: &Path,
     editor_label: &'static str,
     settings_path: Option<PathBuf>,
-) -> Option<EditorPluginHit> {
+) -> Option<(bool, Vec<u64>, SystemTime, EditorPluginHit)> {
     let entries = std::fs::read_dir(extensions_dir).ok()?;
     let binary_name = if cfg!(windows) {
         "claude.exe"
@@ -611,22 +691,57 @@ pub(crate) fn scan_claude_plugin_in_dir(
         }
     }
 
-    best.map(|(_, _, executable)| EditorPluginHit {
-        executable,
-        editor_label,
-        settings_path,
-    })
+    let (version, modified, executable) = best?;
+    let has_config = editor_settings_has_claude_config(settings_path.as_deref());
+    Some((
+        has_config,
+        version,
+        modified,
+        EditorPluginHit {
+            executable,
+            editor_label,
+            settings_path,
+        },
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn scan_claude_plugin_in_dir(
+    extensions_dir: &Path,
+    editor_label: &'static str,
+    settings_path: Option<PathBuf>,
+) -> Option<EditorPluginHit> {
+    scan_claude_plugin_scored(extensions_dir, editor_label, settings_path).map(|(_, _, _, hit)| hit)
+}
+
+pub(crate) fn detect_claude_editor_plugin_from_specs(
+    specs: &[(&'static str, PathBuf, Option<PathBuf>)],
+) -> Option<EditorPluginHit> {
+    let mut best: Option<(bool, Vec<u64>, SystemTime, EditorPluginHit)> = None;
+    for (label, ext_dir, settings_path) in specs {
+        let Some(candidate) = scan_claude_plugin_scored(ext_dir, label, settings_path.clone())
+        else {
+            continue;
+        };
+        let is_better = match &best {
+            None => true,
+            Some(current) => {
+                (candidate.0, &candidate.1, candidate.2) > (current.0, &current.1, current.2)
+            }
+        };
+        if is_better {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, _, _, hit)| hit)
 }
 
 pub(crate) fn detect_claude_editor_plugin() -> Option<EditorPluginHit> {
-    for spec in editor_candidate_specs() {
-        if let Some(hit) =
-            scan_claude_plugin_in_dir(&spec.extensions_dir, spec.label, spec.settings_path)
-        {
-            return Some(hit);
-        }
-    }
-    None
+    let specs: Vec<(&'static str, PathBuf, Option<PathBuf>)> = editor_candidate_specs()
+        .into_iter()
+        .map(|s| (s.label, s.extensions_dir, s.settings_path))
+        .collect();
+    detect_claude_editor_plugin_from_specs(&specs)
 }
 
 /// Strip `//` line comments, `/* ... */` block comments, and trailing commas from JSONC text
@@ -759,6 +874,14 @@ pub(crate) fn is_sensitive_inherited_key(key: &str) -> bool {
         || upper.contains("AUTH")
 }
 
+fn is_concrete_selected_model(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains('\0')
+        && !trimmed.eq_ignore_ascii_case("default")
+        && !trimmed.eq_ignore_ascii_case("auto")
+}
+
 pub(crate) fn resolve_claude_plugin_env_from_files(
     claude_settings_file: Option<&Path>,
     editor_settings_file: Option<&Path>,
@@ -848,7 +971,7 @@ pub(crate) fn resolve_claude_plugin_env_from_files(
             .get("claudeCode.selectedModel")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.contains('\0'))
+            .filter(|s| is_concrete_selected_model(s))
     {
         resolved.insert(
             "ANTHROPIC_MODEL".to_owned(),
@@ -1060,7 +1183,125 @@ mod tests {
             Some(1),
             Duration::from_secs(60),
             Some(auth_stderr),
+            Some(auth_stderr),
         );
         assert!(msg_auth.contains("agy"));
+
+        // Stdout-only mention must NOT trigger agy auth or soft-deny diagnostics
+        let msg_stdout_only = diagnose_cli_exit_error(
+            LocalCliTool::Antigravity,
+            Some(1),
+            Duration::from_secs(30),
+            Some(soft_deny_cmd),
+            None,
+        );
+        assert_eq!(msg_stdout_only, "CLI exited with status code 1");
+    }
+
+    #[test]
+    fn agy_settings_merges_existing_user_permissions_without_dropping_deny_or_allow() {
+        let base =
+            std::env::temp_dir().join(format!("muse-agy-perm-{}", crate::core::token::generate()));
+        std::fs::create_dir_all(&base).unwrap();
+        let settings = base.join("settings.json");
+        std::fs::write(
+            &settings,
+            r#"{
+                "toolPermission": "request-review",
+                "permissions": {
+                    "allow": ["command(cargo test*)"],
+                    "deny": ["command(rm -rf *)"],
+                    "ask": ["command(git push*)"]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let merged_str = build_agy_workspace_auto_settings_from_file(Some(&settings));
+        let merged: Value = serde_json::from_str(&merged_str).unwrap();
+        let allow: Vec<&str> = merged["permissions"]["allow"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(allow, vec!["command(cargo test*)", "mcp(muselink/*)"]);
+        assert_eq!(
+            merged["permissions"]["deny"][0].as_str(),
+            Some("command(rm -rf *)")
+        );
+        assert_eq!(
+            merged["permissions"]["ask"][0].as_str(),
+            Some("command(git push*)")
+        );
+        assert!(merged.get("toolPermission").is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn selected_model_placeholders_are_not_injected_and_configured_editor_wins() {
+        let base = std::env::temp_dir().join(format!(
+            "muse-claude-multi-{}",
+            crate::core::token::generate()
+        ));
+        let vscode_ext = base.join("vscode-ext");
+        let cursor_ext = base.join("cursor-ext");
+        let bin_name = if cfg!(windows) {
+            "claude.exe"
+        } else {
+            "claude"
+        };
+        let vscode_bin = vscode_ext
+            .join("anthropic.claude-code-2.1.301-win32-x64")
+            .join("resources")
+            .join("native-binary")
+            .join(bin_name);
+        let cursor_bin = cursor_ext
+            .join("anthropic.claude-code-2.1.200-win32-x64")
+            .join("resources")
+            .join("native-binary")
+            .join(bin_name);
+        std::fs::create_dir_all(vscode_bin.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(cursor_bin.parent().unwrap()).unwrap();
+        std::fs::write(&vscode_bin, "vs").unwrap();
+        std::fs::write(&cursor_bin, "cu").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&vscode_bin, &cursor_bin] {
+                let mut perms = std::fs::metadata(p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(p, perms).unwrap();
+            }
+        }
+
+        let vscode_settings = base.join("vscode-settings.json");
+        std::fs::write(
+            &vscode_settings,
+            r#"{ "claudeCode.selectedModel": "default" }"#,
+        )
+        .unwrap();
+        let cursor_settings = base.join("cursor-settings.json");
+        std::fs::write(
+            &cursor_settings,
+            r#"{ "claudeCode.environmentVariables": [{ "name": "ANTHROPIC_BASE_URL", "value": "https://ds.example" }] }"#,
+        )
+        .unwrap();
+
+        // Placeholder "default" must NOT become ANTHROPIC_MODEL
+        let vs_vars = resolve_claude_plugin_env_from_files(None, Some(&vscode_settings));
+        assert!(vs_vars.is_empty());
+
+        // Cross-editor scoring picks Cursor because it actually has Claude Code config
+        let specs = vec![
+            ("VS Code", vscode_ext, Some(vscode_settings)),
+            ("Cursor", cursor_ext, Some(cursor_settings)),
+        ];
+        let best = detect_claude_editor_plugin_from_specs(&specs).expect("best plugin");
+        assert_eq!(best.editor_label, "Cursor");
+        assert_eq!(best.executable, cursor_bin);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

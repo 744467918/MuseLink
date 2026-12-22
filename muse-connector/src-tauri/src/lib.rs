@@ -449,16 +449,10 @@ async fn set_agent_task_cli_settings(
     auto_run_enabled: bool,
     auto_run_tool: Option<core::cli_runner::LocalCliTool>,
     permission_mode: core::cli_runner::CliPermissionMode,
-    claude_plugin_env_inherit: Option<bool>,
     state: tauri::State<'_, Services>,
 ) -> Result<(), String> {
     state
-        .set_agent_task_cli_settings(
-            auto_run_enabled,
-            auto_run_tool,
-            permission_mode,
-            claude_plugin_env_inherit,
-        )
+        .set_agent_task_cli_settings(auto_run_enabled, auto_run_tool, permission_mode)
         .await
 }
 #[tauri::command]
