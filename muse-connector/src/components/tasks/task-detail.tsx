@@ -899,7 +899,7 @@ export function TaskDetail({
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                   <span className="text-[11px] leading-snug text-muted-foreground">
-                    {t("选择一项后确认发送，或使用下方输入框自行回复")}
+                    {t("选择一项后确认发送，或使用底部输入框自行回复")}
                   </span>
                   {activeSelection ? (
                     <div className="ml-auto flex shrink-0 items-center gap-1.5">
@@ -1786,11 +1786,11 @@ export function TaskDetail({
                 <div className="border-t border-border/60 pt-2 text-[11px] leading-[17px] text-muted-foreground">
                   {externalAgentLabel
                     ? t(
-                        "如果你是在独立窗口手动启动的 {0}，MuseLink 不能远程终止任务。切换前请先到对应的窗口停止任务，避免多个 Agent 同时操作同一份目录，引发冲突。",
+                        "如果 {0} 是在外部终端或独立应用中运行的，MuseLink 无法远程终止它。切换前请先到对应窗口停止当前任务，避免多个 Agent 同时修改同一目录引发冲突。",
                         externalAgentLabel,
                       )
                     : t(
-                        "如果你是在独立窗口手动启动的 Agent，MuseLink 不能远程终止任务。切换前请先到对应的窗口停止任务，避免多个 Agent 同时操作同一份目录，引发冲突。",
+                        "如果当前 Agent 是在外部终端或独立应用中运行的，MuseLink 无法远程终止它。切换前请先到对应窗口停止当前任务，避免多个 Agent 同时修改同一目录引发冲突。",
                       )}
                 </div>
               ) : null}
