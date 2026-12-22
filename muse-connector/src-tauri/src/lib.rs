@@ -24,7 +24,7 @@ type Services = Arc<ServiceController>;
 
 const APPROVAL_NOTIFICATION_ID: i32 = 2002;
 const SWITCH_NOTIFICATION_ID: i32 = 2003;
-const AGENT_TASK_NOTIFICATION_ID: i32 = 2004;
+const AGENT_TASK_NOTIFICATION_ID: i32 = notifications::AGENT_TASK_NOTIFICATION_ID;
 
 #[cfg(target_os = "macos")]
 fn send_macos_prompt_notification(
@@ -54,6 +54,9 @@ fn send_macos_prompt_notification(
             id,
             title: language.product_name().to_owned(),
             body: body.to_owned(),
+            detail: None,
+            avatar: notifications::NotificationAvatar::Muse,
+            long_duration: true,
             action: notifications::NotificationAction::FocusMain,
         },
     );
@@ -973,11 +976,21 @@ async fn save_preferences(
     close_to_tray: Option<bool>,
     start_minimized: Option<bool>,
     update_notifications_enabled: Option<bool>,
+    task_notifications_enabled: Option<bool>,
     state: tauri::State<'_, Services>,
 ) -> Result<(), String> {
     state
-        .save_window_preferences(close_to_tray, start_minimized, update_notifications_enabled)
+        .save_window_preferences(
+            close_to_tray,
+            start_minimized,
+            update_notifications_enabled,
+            task_notifications_enabled,
+        )
         .await
+}
+#[tauri::command]
+fn take_pending_task_focus() -> Option<notifications::PendingTaskFocus> {
+    notifications::take_pending_task_focus()
 }
 #[tauri::command]
 async fn save_search_backend(
@@ -3260,7 +3273,10 @@ pub fn run() {
             {
                 let task_handle = app.handle().clone();
                 let task_ctrl = startup.clone();
+                let transition_task_id = last_notified_task_id.clone();
                 let mut rx = startup.agent_tasks().subscribe();
+                let mut tracker = notifications::TaskNotificationTracker::default();
+                tracker.seed(&startup.list_agent_tasks(None));
                 tauri::async_runtime::spawn(async move {
                     while rx.changed().await.is_ok() {
                         if let Some(window) = task_handle.get_webview_window("main") {
@@ -3269,6 +3285,23 @@ pub fn run() {
                             let _ = window.emit("agent-tasks-changed", *rx.borrow());
                         }
                         tray::refresh(&task_handle);
+                        let desktop = task_ctrl.desktop_state();
+                        let tasks = task_ctrl.list_agent_tasks(None);
+                        let pending = tracker.collect_transitions(desktop.language, &tasks);
+                        if desktop.task_notifications_enabled
+                            && !notifications::is_main_window_focused(&task_handle)
+                        {
+                            for payload in pending {
+                                if let notifications::NotificationAction::OpenTasks {
+                                    task_id: Some(ref id),
+                                } = payload.action
+                                    && let Ok(mut guard) = transition_task_id.lock()
+                                {
+                                    *guard = Some(id.clone());
+                                }
+                                notifications::send(&task_handle, payload);
+                            }
+                        }
                     }
                 });
                 let notify_handle = app.handle().clone();
@@ -3280,26 +3313,15 @@ pub fn run() {
                         if let Ok(mut guard) = notify_task_id.lock() {
                             *guard = Some(approval.task_id.clone());
                         }
-                        let lang = notify_ctrl.desktop_state().language;
-                        let title = lang
-                            .text(
-                                "新的 Agent 任务等待入箱审批",
-                                "New Agent task waiting for approval",
-                                "新しいエージェントタスクが承認待ちです",
-                                "새 에이전트 작업이 승인 대기 중입니다",
-                            )
-                            .to_owned();
-                        notifications::send(
-                            &notify_handle,
-                            notifications::NotificationPayload {
-                                id: AGENT_TASK_NOTIFICATION_ID,
-                                title,
-                                body: approval.title.clone(),
-                                action: notifications::NotificationAction::OpenTasks {
-                                    task_id: Some(approval.task_id.clone()),
-                                },
-                            },
-                        );
+                        let desktop = notify_ctrl.desktop_state();
+                        if !desktop.task_notifications_enabled
+                            || notifications::is_main_window_focused(&notify_handle)
+                        {
+                            return;
+                        }
+                        let payload =
+                            notifications::build_approval_notification(desktop.language, approval);
+                        notifications::send(&notify_handle, payload);
                     }));
             }
             startup.spawn_supervisor();
@@ -3338,6 +3360,7 @@ pub fn run() {
             clear_mcp_clients,
             list_agent_tasks,
             get_agent_task,
+            take_pending_task_focus,
             decide_agent_task_approval,
             reply_agent_task,
             post_agent_task_message,

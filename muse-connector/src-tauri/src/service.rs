@@ -2850,6 +2850,7 @@ impl ServiceController {
         close_to_tray: Option<bool>,
         start_minimized: Option<bool>,
         update_notifications_enabled: Option<bool>,
+        task_notifications_enabled: Option<bool>,
     ) -> Result<(), String> {
         let _operation = self.runtime.lock().await;
         self.update_desktop(|state| {
@@ -2861,6 +2862,9 @@ impl ServiceController {
             }
             if let Some(value) = update_notifications_enabled {
                 state.update_notifications_enabled = value;
+            }
+            if let Some(value) = task_notifications_enabled {
+                state.task_notifications_enabled = value;
             }
             Ok(true)
         })?;

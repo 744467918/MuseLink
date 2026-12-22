@@ -1,7 +1,7 @@
 import { useLanguage } from "@/lib/i18n";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { isTauri } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   AlertTriangle,
@@ -253,13 +253,31 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
     }
   }, [page, connectionDirty, selectPage, t]);
 
+  const lastTaskFocusNonceRef = useRef<number>(0);
+
   useEffect(() => {
     if (!isTauri()) return;
     let disposed = false;
-    const sub = listen<string | null>("navigate-to-tasks", ({ payload }) => {
-      if (disposed) return;
+    type TaskFocusPayload = { task_id?: string | null; nonce?: number } | string | null;
+    const applyFocus = (payload: TaskFocusPayload) => {
+      if (disposed || payload === undefined) return;
+      const taskId = typeof payload === "string" || payload === null ? payload : (payload.task_id ?? null);
+      const nonce = typeof payload === "object" && payload !== null && typeof payload.nonce === "number"
+        ? payload.nonce
+        : Date.now();
+      if (nonce <= lastTaskFocusNonceRef.current) return;
+      lastTaskFocusNonceRef.current = nonce;
       selectPage("tasks");
-      setTaskFocusRequest({ taskId: payload ?? null, nonce: Date.now() });
+      setTaskFocusRequest({ taskId, nonce });
+    };
+    void invoke<{ task_id: string | null; nonce: number } | null>("take_pending_task_focus")
+      .then((pending) => {
+        if (pending) applyFocus(pending);
+      })
+      .catch(() => {});
+    const sub = listen<TaskFocusPayload>("navigate-to-tasks", ({ payload }) => {
+      applyFocus(payload);
+      void invoke("take_pending_task_focus").catch(() => {});
     });
     return () => {
       disposed = true;
