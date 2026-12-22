@@ -449,10 +449,16 @@ async fn set_agent_task_cli_settings(
     auto_run_enabled: bool,
     auto_run_tool: Option<core::cli_runner::LocalCliTool>,
     permission_mode: core::cli_runner::CliPermissionMode,
+    claude_plugin_env_inherit: Option<bool>,
     state: tauri::State<'_, Services>,
 ) -> Result<(), String> {
     state
-        .set_agent_task_cli_settings(auto_run_enabled, auto_run_tool, permission_mode)
+        .set_agent_task_cli_settings(
+            auto_run_enabled,
+            auto_run_tool,
+            permission_mode,
+            claude_plugin_env_inherit,
+        )
         .await
 }
 #[tauri::command]
@@ -1024,6 +1030,12 @@ async fn pick_executable(
                 "Claude Code CLI 実行ファイルを選択",
                 "Claude Code CLI 실행 파일 선택",
             ),
+            Some("cli_antigravity") => language.text(
+                "选择 Antigravity（agy）命令行可执行文件",
+                "Choose Antigravity (agy) CLI executable",
+                "Antigravity（agy）CLI 実行ファイルを選択",
+                "Antigravity(agy) CLI 실행 파일 선택",
+            ),
             _ => language.text(
                 "选择外部搜索可执行文件",
                 "Choose external search executable",
@@ -1034,7 +1046,7 @@ async fn pick_executable(
         #[allow(unused_mut)]
         let mut dialog = app.dialog().file().set_title(title);
         #[cfg(windows)]
-        if matches!(kind.as_deref(), Some("cli_codex" | "cli_claude")) {
+        if kind.as_deref().is_some_and(|k| k.starts_with("cli_")) {
             dialog = dialog
                 .add_filter(
                     language.text(

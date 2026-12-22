@@ -6,6 +6,16 @@
 
 ## [Unreleased]
 
+### 新機能
+- **Antigravity CLI（`agy`）のヘッドレス自動実行と専用ガバナンスに対応**（[#66](https://github.com/Aenvo/MuseLink/issues/66) · [@LeafBanks](https://github.com/LeafBanks) 提案）：「Agent に接続」画面で Antigravity（`agy`）を既定の実行ツールに設定したり、タスク詳細から「今すぐ実行」で自動起動したりできるようになりました。ワンクリックの `agy mcp add` 登録コマンドと初回ログイン案内も備え、実行はローカル CLI 側のアカウントと利用枠を使用しつつ、MuseLink がタスク承認・独立コピー隔離・タイムアウト回収・Git 証跡検収を担います。
+  - `core/cli_adapters.rs` と `core/cli_runner.rs` に `LocalCliTool::Antigravity` を追加。Windows の `%LOCALAPPDATA%\agy\bin` や Unix の `~/.local/bin` からの自動検出、OAuth ブラウザ起動を誘発しないオフライン `agy --version` 読み取り専用プローブ、`stdin` パイプ経由の引き継ぎ指示、`--mode=accept-edits`・セッション限定の `--settings {"permissions":{"allow":["mcp(muselink/*)"]}}`（ユーザー設定を書き換えず `--dangerously-skip-permissions` も既定無効）・明示的 `--print-timeout` を実装し、`post_exit_check` で未受領および受領済み滞留時のヘッドレス権限ソフト拒否（終了コード `0`）と未ログイン状態を正確に検知します。
+- **VS Code / Cursor プラグイン版 Claude Code の自動検出と許可リスト環境変数の安全な引き継ぎ**：スタンドアロン CLI ではなく VS Code・VS Code Insiders・Cursor の拡張機能として Claude Code を利用している環境（DeepSeek 等の独自エンドポイント構成を含む）でも、同梱の `native-binary` を自動検出してプラグイン元を表示し、`~/.claude/settings.json` に未設定の許可済み環境変数と選択モデルのみ起動時にメモリ経由で引き継げるようにしました（画面から随時オフ可、ディスクやログへの保存は一切なし）。
+  - `core/cli_adapters.rs`・`core/cli_runner.rs`・`profile.rs`・`service.rs` に `DetectedCliSource::EditorPlugin`（セマンティックバージョン／更新日時で最新の `resources/native-binary/claude(.exe)` を選定し `AccessRuntime` の動的書き込み保護へ登録）、ゼロ依存 JSONC パーサー（配列／オブジェクト両形式の `claudeCode.environmentVariables` と `claudeCode.selectedModel` に対応）、厳格な許可リスト（`ANTHROPIC_*`・`CLAUDE_*`・`HTTP_PROXY`・`HTTPS_PROXY`・`NO_PROXY` のみ許可し `PATH`/`NODE_OPTIONS`/`LD_PRELOAD`/`DYLD_*` を遮断、`~/.claude/settings.json` 既存キーは上書きしない）、および `protect_secret`・`output_tail` マスキングを追加しました。
+
+### 改善
+- **管理下 CLI のハードタイムアウト回収、緊急無効化連動、およびマルチ CLI 表示を整理**：すべての管理下ローカル CLI 実行に受領前タイムアウト（180 秒）とタスク上限連動の総実行ハードタイムアウトを導入し、タイムアウト・手動停止・キャンセル・トークン緊急無効化時にプロセスツリー全体を確実に回収するようにしました。あわせてフロントエンドの 2 択ハードコードを `cliToolMeta` へ集約しています。
+  - `core/cli_runner.rs::run_managed_cli` に独立した `tokio::select!` タイムアウト分岐を追加し、`service.rs` へトークン緊急無効化によるプロセスツリー停止および受領済み `agy` ソフト拒否（終了コード `0`）の結合テストを拡充。`src/lib/cli-tools.ts` を新設し、`local-mcp-card.tsx`・`task-detail.tsx`・`tasks.tsx`・`lib.rs::pick_executable` と 4 言語 UI 文言を同期しました。
+
 ## [v0.7.2] - 2026-12-22
 
 ### 新機能

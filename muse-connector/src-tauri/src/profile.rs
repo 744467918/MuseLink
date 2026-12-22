@@ -481,6 +481,8 @@ pub struct DesktopState {
     pub agent_task_cli_permission_mode: crate::core::cli_runner::CliPermissionMode,
     #[serde(default)]
     pub agent_task_cli_paths: BTreeMap<crate::core::cli_runner::LocalCliTool, String>,
+    #[serde(default = "default_true")]
+    pub agent_task_claude_plugin_env_inherit: bool,
     pub remote_approval_enabled: bool,
     pub remote_approval_mode: crate::core::remote_approval::RemoteApprovalMode,
     pub legacy_api_enabled: bool,
@@ -511,6 +513,7 @@ impl Default for DesktopState {
             agent_task_auto_run_tool: None,
             agent_task_cli_permission_mode: crate::core::cli_runner::CliPermissionMode::default(),
             agent_task_cli_paths: BTreeMap::new(),
+            agent_task_claude_plugin_env_inherit: true,
             remote_approval_enabled: false,
             remote_approval_mode: crate::core::remote_approval::RemoteApprovalMode::default(),
             legacy_api_enabled: false,

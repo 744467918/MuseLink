@@ -267,14 +267,15 @@ export interface ConnectedMcpClient {
   last_seen_at: string;
   request_count: number;
 }
-export type LocalCliTool = "claude" | "codex";
+export type LocalCliTool = "claude" | "codex" | "antigravity";
 export type CliPermissionMode = "workspace_auto" | "tool_default";
-export type DetectedCliSource = "auto" | "custom" | "none";
+export type DetectedCliSource = "auto" | "editor_plugin" | "custom" | "none";
 export interface DetectedCliTool {
   tool: LocalCliTool;
   label: string;
   available: boolean;
   source?: DetectedCliSource;
+  source_detail?: string | null;
   executable?: string | null;
   custom_path?: string | null;
   custom_path_error?: string | null;
@@ -294,6 +295,7 @@ export interface CliRunnerSnapshot {
   auto_run_enabled: boolean;
   auto_run_tool?: LocalCliTool | null;
   permission_mode: CliPermissionMode;
+  claude_plugin_env_inherit?: boolean;
   runs: CliRunView[];
 }
 export interface AgentTasksSnapshot {

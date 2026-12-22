@@ -2422,6 +2422,16 @@ export const english = {
   "已恢复 {0} 自动检测": "Restored auto-detection for {0}",
   "请先填写或选择可执行文件路径。": "Enter or choose an executable path first.",
   "请指向底层命令行程序而非桌面启动器（例如 Codex Desktop 便携包通常位于 resources\\codex.exe）。": "Point to the underlying CLI executable rather than a desktop launcher (for Codex Desktop portable builds, typically resources\\codex.exe).",
+  "可用 · {0} 插件": "Available · {0} plugin",
+  "可用 · 编辑器插件": "Available · Editor plugin",
+  "{0} 插件": "{0} plugin",
+  "编辑器插件": "Editor plugin",
+  "需先在本机安装 Claude Code、Codex 或 Antigravity（agy）命令行工具，才支持自动拉起执行。": "Install Claude Code, Codex, or Antigravity (agy) CLI on this computer to enable automatic launch.",
+  "首次使用 agy 自动执行前，请先在终端运行一次 agy 完成账号登录，并执行上方 CLI 命令绑定本机 MCP（agy CLI 的 MCP 配置可能独立于 Antigravity 桌面端）。": "Before using agy auto-launch for the first time, run agy once in a terminal to sign in, then run the CLI command above to register local MCP (agy CLI MCP config can be separate from the Antigravity desktop app).",
+  "请指向底层 agy 命令行程序而非 Antigravity 桌面端（Windows 默认通常位于 %LOCALAPPDATA%\\agy\\bin\\agy.exe，macOS/Linux 通常位于 ~/.local/bin/agy）。": "Point to the underlying agy CLI executable rather than the Antigravity desktop app (typically %LOCALAPPDATA%\\agy\\bin\\agy.exe on Windows or ~/.local/bin/agy on macOS/Linux).",
+  "继承编辑器插件的模型与环境配置": "Inherit model & environment settings from editor plugin",
+  "检测到来自 {0} 插件的 Claude Code。开启后，若 ~/.claude/settings.json 未配置对应项，将仅在拉起进程时通过本机内存继承白名单环境变量与已选模型，绝不落盘或写入日志。": "Detected Claude Code from the {0} plugin. When enabled, missing allowlisted environment variables and the selected model are passed in memory only at process launch when not already set in ~/.claude/settings.json, and are never saved to disk or logs.",
+  "托管执行使用你本机 CLI 的账号与额度，MuseLink 仅负责确认入箱、独立副本隔离、进程治理与结果验收。": "Managed runs use your local CLI's own account and quota; MuseLink only handles task approval, isolated worktree execution, process lifecycle, and review.",
 } as const;
 
 export const japanese: Record<keyof typeof english, string> = {
@@ -4848,6 +4858,16 @@ export const japanese: Record<keyof typeof english, string> = {
   "已恢复 {0} 自动检测": "{0} の自動検出に戻しました",
   "请先填写或选择可执行文件路径。": "先に実行ファイルのパスを入力または選択してください。",
   "请指向底层命令行程序而非桌面启动器（例如 Codex Desktop 便携包通常位于 resources\\codex.exe）。": "デスクトップ起動ランチャーではなく基盤 CLI 実行ファイルを指定してください（Codex Desktop ポータブル版では通常 resources\\codex.exe です）。",
+  "可用 · {0} 插件": "利用可能 · {0} プラグイン",
+  "可用 · 编辑器插件": "利用可能 · エディタープラグイン",
+  "{0} 插件": "{0} プラグイン",
+  "编辑器插件": "エディタープラグイン",
+  "需先在本机安装 Claude Code、Codex 或 Antigravity（agy）命令行工具，才支持自动拉起执行。": "自動実行を使うには、Claude Code・Codex・Antigravity（agy）のいずれかの CLI をインストールしてください。",
+  "首次使用 agy 自动执行前，请先在终端运行一次 agy 完成账号登录，并执行上方 CLI 命令绑定本机 MCP（agy CLI 的 MCP 配置可能独立于 Antigravity 桌面端）。": "初めて agy 自動実行を使う前に、ターミナルで一度 agy を実行してログインを完了し、上の CLI コマンドでローカル MCP を登録してください（agy CLI の MCP 設定は Antigravity デスクトップと別管理の場合があります）。",
+  "请指向底层 agy 命令行程序而非 Antigravity 桌面端（Windows 默认通常位于 %LOCALAPPDATA%\\agy\\bin\\agy.exe，macOS/Linux 通常位于 ~/.local/bin/agy）。": "Antigravity デスクトップアプリではなく基盤の agy CLI 実行ファイルを指定してください（Windows は通常 %LOCALAPPDATA%\\agy\\bin\\agy.exe、macOS/Linux は ~/.local/bin/agy です）。",
+  "继承编辑器插件的模型与环境配置": "エディタープラグインのモデル・環境設定を引き継ぐ",
+  "检测到来自 {0} 插件的 Claude Code。开启后，若 ~/.claude/settings.json 未配置对应项，将仅在拉起进程时通过本机内存继承白名单环境变量与已选模型，绝不落盘或写入日志。": "{0} プラグインの Claude Code を検出しました。オンにすると、~/.claude/settings.json に未設定の許可済み環境変数と選択モデルのみ起動時にメモリ経由で引き継ぎます（ディスクやログには保存されません）。",
+  "托管执行使用你本机 CLI 的账号与额度，MuseLink 仅负责确认入箱、独立副本隔离、进程治理与结果验收。": "自動実行はローカル CLI 側のアカウントと利用枠を使用します。MuseLink はタスク承認・独立コピー隔離・プロセス管理・検収のみを行います。",
 };
 
 export const korean: Record<keyof typeof english, string> = {
@@ -7274,4 +7294,14 @@ export const korean: Record<keyof typeof english, string> = {
   "已恢复 {0} 自动检测": "{0}의 자동 감지를 복원했습니다",
   "请先填写或选择可执行文件路径。": "먼저 실행 파일 경로를 입력하거나 선택하세요.",
   "请指向底层命令行程序而非桌面启动器（例如 Codex Desktop 便携包通常位于 resources\\codex.exe）。": "데스크톱 런처가 아니라 하위 CLI 실행 파일을 지정하세요(Codex Desktop 포터블 버전은 보통 resources\\codex.exe입니다).",
+  "可用 · {0} 插件": "사용 가능 · {0} 플러그인",
+  "可用 · 编辑器插件": "사용 가능 · 편집기 플러그인",
+  "{0} 插件": "{0} 플러그인",
+  "编辑器插件": "편집기 플러그인",
+  "需先在本机安装 Claude Code、Codex 或 Antigravity（agy）命令行工具，才支持自动拉起执行。": "자동 실행을 사용하려면 Claude Code, Codex 또는 Antigravity(agy) CLI를 먼저 설치하세요.",
+  "首次使用 agy 自动执行前，请先在终端运行一次 agy 完成账号登录，并执行上方 CLI 命令绑定本机 MCP（agy CLI 的 MCP 配置可能独立于 Antigravity 桌面端）。": "agy 자동 실행을 처음 사용하기 전에 터미널에서 agy를 한 번 실행해 로그인한 뒤, 위 CLI 명령으로 로컬 MCP를 등록하세요(agy CLI의 MCP 설정은 Antigravity 데스크톱과 분리되어 있을 수 있습니다).",
+  "请指向底层 agy 命令行程序而非 Antigravity 桌面端（Windows 默认通常位于 %LOCALAPPDATA%\\agy\\bin\\agy.exe，macOS/Linux 通常位于 ~/.local/bin/agy）。": "Antigravity 데스크톱 앱이 아니라 하위 agy CLI 실행 파일을 지정하세요(Windows는 보통 %LOCALAPPDATA%\\agy\\bin\\agy.exe, macOS/Linux는 ~/.local/bin/agy입니다).",
+  "继承编辑器插件的模型与环境配置": "편집기 플러그인의 모델 및 환경 설정 상속",
+  "检测到来自 {0} 插件的 Claude Code。开启后，若 ~/.claude/settings.json 未配置对应项，将仅在拉起进程时通过本机内存继承白名单环境变量与已选模型，绝不落盘或写入日志。": "{0} 플러그인의 Claude Code가 감지되었습니다. 켜면 ~/.claude/settings.json에 없는 허용 목록 환경 변수와 선택 모델만 실행 시 메모리를 통해 전달되며 디스크나 로그에는 저장되지 않습니다.",
+  "托管执行使用你本机 CLI 的账号与额度，MuseLink 仅负责确认入箱、独立副本隔离、进程治理与结果验收。": "관리형 실행은 로컬 CLI의 계정과 할당량을 사용하며, MuseLink는 작업 승인, 독립 복사본 격리, 프로세스 관리 및 검수만 담당합니다.",
 };

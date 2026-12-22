@@ -6,6 +6,16 @@
 
 ## [Unreleased]
 
+### 新增功能
+- **支持 Antigravity CLI（`agy`）无头托管自动执行与专属治理**（[#66](https://github.com/Aenvo/MuseLink/issues/66)，感谢 [@LeafBanks](https://github.com/LeafBanks) 建议）：现在可在「连接 Agent」页将 Antigravity（`agy`）设为默认执行工具或在任务详情中点击「立即执行」，任务确认后即可自动拉起 `agy` 在独立副本内承接任务，并提供一键 `agy mcp add` 绑定命令与首次登录提示；托管执行使用你本机 CLI 账号与额度，MuseLink 负责确认入箱、隔离副本、超时清理与 Git 证据验收。
+  - 在 `core/cli_adapters.rs` 与 `core/cli_runner.rs` 中新增 `LocalCliTool::Antigravity` 适配器：跨平台自动探测（Windows 覆盖 `%LOCALAPPDATA%\agy\bin`，Unix 覆盖 `~/.local/bin` 等目录）、离线 `agy --version` 只读探针（避免触发 OAuth 浏览器弹窗）、通过 `stdin` 传递精简提货单并显式绑定 `--mode=accept-edits`、会话级临时 `--settings {"permissions":{"allow":["mcp(muselink/*)"]}}`（仅放行本地 `muselink` MCP，不改写用户 `settings.json`，绝不默认传 `--dangerously-skip-permissions`）与显式 `--print-timeout`；在 `post_exit_check` 中同步识别未认领与已认领滞留下的无头权限软拒绝（`soft-deny` 退出码 `0`）以及未登录提示，避免静默误报成功。
+- **自动检测 VS Code / Cursor 中的 Claude Code 插件版并安全继承白名单环境配置**：未安装独立 `claude` 命令、而是通过 VS Code / VS Code Insiders / Cursor 插件使用 Claude Code（如接入 DeepSeek 等自定义接口）时，MuseLink 现会自动检出扩展内置 `native-binary` 并标注插件来源；若 `~/.claude/settings.json` 未配置对应项，默认在拉起进程时仅经内存继承白名单环境变量与已选模型（支持在界面随时开关），绝不落盘或写入日志。
+  - 在 `core/cli_adapters.rs`、`core/cli_runner.rs`、`profile.rs` 与 `service.rs` 中新增 `DetectedCliSource::EditorPlugin`（按语义版本与修改时间选取最新扩展目录内的 `resources/native-binary/claude(.exe)` 并纳入 `AccessRuntime` 动态写保护）、零依赖 JSONC 剥注释/尾逗号解析器（兼容数组与对象两种 `claudeCode.environmentVariables` 结构与 `claudeCode.selectedModel`）、严格白名单（仅允许 `ANTHROPIC_*`、`CLAUDE_*`、`HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY`，拦截 `PATH`/`NODE_OPTIONS`/`LD_PRELOAD`/`DYLD_*` 等高危变量，且不覆写 `~/.claude/settings.json` 已有键）以及敏感值 `protect_secret` 与 `output_tail` 脱敏防线。
+
+### 优化
+- **增强托管 CLI 进程硬超时回收、紧急停用联动与前端多工具展示**：为全部托管本机 CLI 补齐认领前短超时（180 秒）与联动任务时限的总运行硬超时，超时、手动停止、取消或紧急停用令牌均立即杀净整棵子进程树；同时抽离 `cliToolMeta` 清理前端二元工具硬编码并补全自定义路径提示。
+  - 在 `core/cli_runner.rs` 的 `run_managed_cli` 中以独立 `tokio::select!` 分支加入认领前超时与总运行硬超时，并通过 `service.rs` 补齐紧急停用令牌杀树与已认领 `soft-deny` 退出码 `0` 集成回归测试；前端新增 `src/lib/cli-tools.ts`，统一清理 `local-mcp-card.tsx`、`task-detail.tsx`、`tasks.tsx` 与 `lib.rs::pick_executable` 中的硬编码分支，同步更新中、英、日、韩四语文案。
+
 ## [v0.7.2] - 2026-12-22
 
 ### 新增功能

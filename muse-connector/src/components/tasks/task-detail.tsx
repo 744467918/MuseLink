@@ -38,6 +38,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AgentBrandLogo, MuseLogo } from "@/components/tasks/brand-logos";
+import { cliToolMeta } from "@/lib/cli-tools";
 import { DiffViewer } from "@/components/tasks/diff-viewer";
 import { HandoffSection } from "@/components/tasks/handoff-section";
 import { MarkdownView } from "@/components/tasks/markdown-view";
@@ -1151,11 +1152,7 @@ export function TaskDetail({
     }
     if (task.status === "queued" && !reverse) {
       const cliActive = cliRun?.state === "starting" || cliRun?.state === "running";
-      const activeToolLabel = cliRun
-        ? cliRun.tool === "claude"
-          ? "Claude Code"
-          : "Codex"
-        : "";
+      const activeToolLabel = cliRun ? cliToolMeta(cliRun.tool).label : "";
       const primaryCliTool =
         availableCliTools.find((item) => item.tool === defaultCliTool) ??
         availableCliTools[0] ??
@@ -1277,7 +1274,7 @@ export function TaskDetail({
                               className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
                             >
                               <AgentBrandLogo
-                                brand={item.tool === "claude" ? "claude" : "openai"}
+                                brand={cliToolMeta(item.tool).brand}
                                 className="size-3.5 shrink-0"
                               />
                               <span>{t("用 {0} 执行", item.label)}</span>
@@ -1663,7 +1660,7 @@ export function TaskDetail({
             <span>
               {t(
                 "启动 {0} 执行未成功",
-                cliRun.tool === "claude" ? "Claude Code" : "Codex",
+                cliToolMeta(cliRun.tool).label,
               )}
             </span>
           </span>

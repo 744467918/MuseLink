@@ -11,6 +11,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ArrowRight, CheckCircle2, Copy, Info, KeyRound, Settings2, Trash2 } from "lucide-react";
 import { toast } from "sonner";
+import { cliToolMeta } from "@/lib/cli-tools";
 import { useLanguage } from "@/lib/i18n";
 import { isCollabBriefSynced, markCollabBriefSynced } from "@/lib/agent-setup";
 import type { Confirmation } from "@/components/feedback";
@@ -855,7 +856,7 @@ export default function TasksPage({
   };
 
   const handleRunWithCli = (task: TaskDetailView, tool: LocalCliTool) => {
-    const label = tool === "claude" ? "Claude Code" : "Codex";
+    const label = cliToolMeta(tool).label;
     void bridge
       .run(
         t("正在启动 {0} 接手任务", label),

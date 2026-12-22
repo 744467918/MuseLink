@@ -14,8 +14,10 @@ use crate::core::{
     audit::{Audit, AuditEntry, RuntimeLogCategory, now_iso},
     cli_runner::{
         AutoStartError, CliPermissionMode, CliRunView, CliRunner, CliRunnerSnapshot,
-        DetectedCliTool, LocalCliTool, MAX_CONCURRENT_AUTO_RUNS, diagnose_unclaimed_zero_exit,
-        probe_custom_cli_executable, protected_cli_write_paths, validate_custom_cli_path,
+        DetectedCliTool, LocalCliTool, MAX_CONCURRENT_AUTO_RUNS,
+        diagnose_claimed_stalled_zero_exit, diagnose_unclaimed_zero_exit,
+        probe_custom_cli_executable, protected_cli_write_paths_with_detected,
+        validate_custom_cli_path,
     },
     config::BridgeConfig,
     exec_runtime::{
@@ -414,7 +416,6 @@ impl ServiceController {
             }
         }
         let _ = access.apply_search_backend(desktop.search_backend.clone(), false);
-        access.apply_cli_write_protection(protected_cli_write_paths(&desktop.agent_task_cli_paths));
         if let Some(err) = setup_error
             .as_deref()
             .filter(|m| !(fresh_setup && *m == select_open_dir.as_str()))
@@ -478,6 +479,12 @@ impl ServiceController {
             Arc::new(move || {
                 status_for_cli.send_modify(|_| {});
             }),
+        ));
+        cli_runner.set_claude_plugin_env_inherit(desktop.agent_task_claude_plugin_env_inherit);
+        let initial_detected_cli = cli_runner.detected_tools();
+        access.apply_cli_write_protection(protected_cli_write_paths_with_detected(
+            &desktop.agent_task_cli_paths,
+            &initial_detected_cli,
         ));
         let controller = Arc::new(Self {
             profile,
@@ -549,11 +556,34 @@ impl ServiceController {
                     let ctrl = weak_check.upgrade()?;
                     if ctrl.agent_tasks.is_task_still_queued(task_id) {
                         Some(diagnose_unclaimed_zero_exit(tool, output_tail))
+                    } else if ctrl.agent_tasks.is_task_claimed_without_submission(task_id) {
+                        diagnose_claimed_stalled_zero_exit(tool, output_tail)
                     } else {
                         None
                     }
                 },
             ));
+        }
+        {
+            let weak_unclaimed = Arc::downgrade(&controller);
+            controller
+                .cli_runner
+                .set_unclaimed_check(Arc::new(move |task_id| {
+                    weak_unclaimed
+                        .upgrade()
+                        .is_some_and(|ctrl| ctrl.agent_tasks.is_task_still_queued(task_id))
+                }));
+        }
+        {
+            let weak_secret = Arc::downgrade(&controller);
+            controller
+                .cli_runner
+                .set_secret_protector(Arc::new(move |secret| {
+                    if let Some(ctrl) = weak_secret.upgrade() {
+                        ctrl.api.audit().protect_secret(secret);
+                        ctrl.logs.protect_secret(secret);
+                    }
+                }));
         }
         {
             let weak = Arc::downgrade(&controller);
@@ -3036,6 +3066,7 @@ impl ServiceController {
         auto_run_enabled: bool,
         auto_run_tool: Option<LocalCliTool>,
         permission_mode: CliPermissionMode,
+        claude_plugin_env_inherit: Option<bool>,
     ) -> Result<(), String> {
         let mut next = self.desktop_state();
         let detected = self.cli_runner.detected_tools();
@@ -3044,10 +3075,10 @@ impl ServiceController {
         if auto_run_enabled {
             let Some(chosen) = resolved_tool else {
                 return Err(msg(
-                    "未检测到已安装的 Claude Code 或 Codex 命令行工具",
-                    "Neither Claude Code nor Codex CLI was detected on this computer",
-                    "Claude Code または Codex CLI が見つかりませんでした",
-                    "이 컴퓨터에서 Claude Code 또는 Codex CLI를 찾지 못했습니다",
+                    "未检测到已安装的 Claude Code、Codex 或 Antigravity 命令行工具",
+                    "No supported local CLI tool (Claude Code, Codex, or Antigravity) was detected on this computer",
+                    "Claude Code・Codex・Antigravity のいずれの CLI も見つかりませんでした",
+                    "이 컴퓨터에서 Claude Code, Codex 또는 Antigravity CLI를 찾지 못했습니다",
                 ));
             };
             if let Some(item) = detected.iter().find(|t| t.tool == chosen)
@@ -3067,7 +3098,12 @@ impl ServiceController {
         next.agent_task_auto_run_enabled = auto_run_enabled;
         next.agent_task_auto_run_tool = resolved_tool;
         next.agent_task_cli_permission_mode = permission_mode;
+        if let Some(inherit) = claude_plugin_env_inherit {
+            next.agent_task_claude_plugin_env_inherit = inherit;
+        }
         self.profile.save_desktop(&next)?;
+        self.cli_runner
+            .set_claude_plugin_env_inherit(next.agent_task_claude_plugin_env_inherit);
         *self.desktop.write().unwrap() = next;
         self.status.send_modify(|_| {});
         if auto_run_enabled {
@@ -3107,21 +3143,32 @@ impl ServiceController {
             next.agent_task_cli_paths.remove(&tool);
         }
         let saved_paths = next.agent_task_cli_paths.clone();
-        // Protect the union of old + new custom CLI paths while persisting, then tighten to saved_paths.
-        let mut transition_paths = protected_cli_write_paths(&old_paths);
-        transition_paths.extend(protected_cli_write_paths(&saved_paths));
+        let current_detected = self.cli_runner.detected_tools();
+        // Protect the union of old + new custom CLI paths and detected editor plugins while persisting, then tighten.
+        let mut transition_paths =
+            protected_cli_write_paths_with_detected(&old_paths, &current_detected);
+        transition_paths.extend(protected_cli_write_paths_with_detected(
+            &saved_paths,
+            &current_detected,
+        ));
         self.access.apply_cli_write_protection(transition_paths);
         if let Err(err) = self.profile.save_desktop(&next) {
             self.access
-                .apply_cli_write_protection(protected_cli_write_paths(&old_paths));
+                .apply_cli_write_protection(protected_cli_write_paths_with_detected(
+                    &old_paths,
+                    &current_detected,
+                ));
             return Err(err);
         }
         let should_dispatch =
             next.agent_task_auto_run_enabled && next.agent_task_auto_run_tool == Some(tool);
         *self.desktop.write().unwrap() = next;
+        let tools = self.cli_runner.set_custom_paths(saved_paths.clone());
         self.access
-            .apply_cli_write_protection(protected_cli_write_paths(&saved_paths));
-        let tools = self.cli_runner.set_custom_paths(saved_paths);
+            .apply_cli_write_protection(protected_cli_write_paths_with_detected(
+                &saved_paths,
+                &tools,
+            ));
         drop(_save_guard);
         if let Some(custom) = trimmed {
             let detail = match probe_summary {
@@ -3152,7 +3199,14 @@ impl ServiceController {
     }
 
     pub fn refresh_local_cli_tools(&self) -> Vec<DetectedCliTool> {
-        self.cli_runner.refresh_detected_tools()
+        let tools = self.cli_runner.refresh_detected_tools();
+        let saved_paths = self.desktop_state().agent_task_cli_paths;
+        self.access
+            .apply_cli_write_protection(protected_cli_write_paths_with_detected(
+                &saved_paths,
+                &tools,
+            ));
+        tools
     }
 
     fn build_cli_pickup_prompt_parts(
@@ -3218,9 +3272,15 @@ impl ServiceController {
         };
         let cwd = std::path::PathBuf::from(cwd_raw);
         let prompt = Self::build_cli_pickup_prompt(task);
-        let view =
-            self.cli_runner
-                .start_run(task.task_id.clone(), tool, cwd, prompt, permission_mode)?;
+        let run_timeout = Duration::from_secs(task.spec.timeout_sec.clamp(60, 7200));
+        let view = self.cli_runner.start_run_with_timeout(
+            task.task_id.clone(),
+            tool,
+            cwd,
+            prompt,
+            permission_mode,
+            run_timeout,
+        )?;
         self.logs.runtime_event(
             RuntimeLogCategory::Service,
             "info",
@@ -3254,10 +3314,10 @@ impl ServiceController {
             })
             .ok_or_else(|| {
                 msg(
-                    "未检测到已安装的 Claude Code 或 Codex 命令行工具",
-                    "Neither Claude Code nor Codex CLI was detected on this computer",
-                    "Claude Code または Codex CLI が見つかりませんでした",
-                    "이 컴퓨터에서 Claude Code 또는 Codex CLI를 찾지 못했습니다",
+                    "未检测到已安装的 Claude Code、Codex 或 Antigravity 命令行工具",
+                    "No supported local CLI tool (Claude Code, Codex, or Antigravity) was detected on this computer",
+                    "Claude Code・Codex・Antigravity のいずれの CLI も見つかりませんでした",
+                    "이 컴퓨터에서 Claude Code, Codex 또는 Antigravity CLI를 찾지 못했습니다",
                 )
             })?;
         self.launch_cli_for_task(&task, chosen, desktop.agent_task_cli_permission_mode)
@@ -3298,7 +3358,8 @@ impl ServiceController {
             &cwd_display,
             false,
         );
-        let view = self.cli_runner.start_auto_run(
+        let run_timeout = Duration::from_secs(candidate.timeout_sec.clamp(60, 7200));
+        let view = self.cli_runner.start_auto_run_with_timeout(
             candidate.task_id.clone(),
             candidate.last_change_seq,
             MAX_CONCURRENT_AUTO_RUNS,
@@ -3306,6 +3367,7 @@ impl ServiceController {
             candidate.cwd.clone(),
             prompt,
             permission_mode,
+            run_timeout,
         )?;
         self.logs.runtime_event(
             RuntimeLogCategory::Service,
@@ -11729,5 +11791,287 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&profile.home);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn emergency_token_disable_stops_active_managed_cli_and_agy_soft_deny_fails_claimed_task()
+    {
+        use crate::core::agent_tasks::{
+            AgentTaskStatus, AgentTaskSubmitRequest, WorkerIdentity, WorkspaceMode,
+        };
+        use crate::core::agent_tokens::{
+            AgentTaskInboxMode, AgentTokenDraft, AgentTokenScopes, AgentTokenUpdate,
+        };
+
+        let mut profile = profile();
+        profile.onboarding_qa = true;
+        let work_dir = profile.home.join("files/work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let ctrl = ServiceController::open_inner(profile.clone(), Some(0));
+        ctrl.save_file_access(AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [("work".into(), work_dir.clone())].into(),
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        ctrl.agent_tasks.set_enabled(true);
+        ctrl.agent_tasks
+            .set_inbox_mode(AgentTaskInboxMode::NotifyDirect);
+
+        let full_scopes = AgentTokenScopes {
+            search: true,
+            read: true,
+            write: true,
+            exec: false,
+            agent_tasks: true,
+        };
+        let tok = ctrl
+            .create_agent_token(AgentTokenDraft {
+                note: "EmergencyCliTest".into(),
+                scopes: full_scopes,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let auth_header = format!("Bearer {}", tok.secret);
+        let principal = ctrl
+            .access
+            .authenticate_agent(Some(&auth_header))
+            .expect("valid token");
+
+        // --- Part 1: Emergency disabling the token terminates active managed CLI process tree ---
+        let slow_script = {
+            #[cfg(windows)]
+            {
+                let p = profile.home.join("slow-agy.cmd");
+                std::fs::write(&p, "@echo off\r\nping -n 15 127.0.0.1 >nul\r\n").unwrap();
+                p
+            }
+            #[cfg(not(windows))]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let p = profile.home.join("slow-agy.sh");
+                std::fs::write(&p, "#!/bin/sh\nsleep 15\n").unwrap();
+                let mut perms = std::fs::metadata(&p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&p, perms).unwrap();
+                p
+            }
+        };
+        let mut custom = std::collections::BTreeMap::new();
+        custom.insert(
+            LocalCliTool::Antigravity,
+            slow_script.to_string_lossy().into_owned(),
+        );
+        ctrl.cli_runner.set_custom_paths(custom);
+
+        let created = ctrl
+            .agent_tasks
+            .submit_task(
+                &principal,
+                AgentTaskSubmitRequest {
+                    title: "Emergency kill test".into(),
+                    goal: "Verify token disable kills active CLI".into(),
+                    root: "work".into(),
+                    cwd: String::new(),
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["Do not touch unrelated files".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::Inplace),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(120),
+                    max_revisions: Some(1),
+                    idempotency_key: "idem-emergency-cli-1".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        let task_id = created.1.task_id;
+        ctrl.cli_runner
+            .start_run_with_timeout(
+                task_id.clone(),
+                LocalCliTool::Antigravity,
+                work_dir.clone(),
+                "claim".into(),
+                CliPermissionMode::WorkspaceAuto,
+                Duration::from_secs(120),
+            )
+            .expect("should launch slow agy");
+        assert_eq!(ctrl.cli_runner.active_count(), 1);
+
+        // Emergency disable the token -> task becomes Cancelled -> reconcile stops active CLI run!
+        ctrl.update_agent_token(
+            &tok.token.id,
+            AgentTokenUpdate {
+                note: "EmergencyCliTest".into(),
+                enabled: false,
+                scopes: full_scopes,
+                roots: None,
+                agent_task_inbox_mode: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ctrl.agent_tasks.get_task_detail(&task_id).unwrap().status,
+            AgentTaskStatus::Cancelled
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while ctrl.cli_runner.active_count() > 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            ctrl.cli_runner.active_count(),
+            0,
+            "disabling token must terminate active managed CLI process tree"
+        );
+
+        // --- Part 2: Claimed task where agy exits 0 with soft-deny stderr must be marked failed ---
+        ctrl.update_agent_token(
+            &tok.token.id,
+            AgentTokenUpdate {
+                note: "EmergencyCliTest".into(),
+                enabled: true,
+                scopes: full_scopes,
+                roots: None,
+                agent_task_inbox_mode: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        let principal2 = ctrl
+            .access
+            .authenticate_agent(Some(&auth_header))
+            .expect("re-enabled token");
+
+        let soft_deny_script = {
+            #[cfg(windows)]
+            {
+                let p = profile.home.join("soft-deny-agy.cmd");
+                std::fs::write(
+                    &p,
+                    "@echo off\r\necho jetski: no output produced - a tool required the \"command\" permission that headless mode cannot prompt for, so it was auto-denied. 1>&2\r\nexit /b 0\r\n",
+                )
+                .unwrap();
+                p
+            }
+            #[cfg(not(windows))]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let p = profile.home.join("soft-deny-agy.sh");
+                std::fs::write(
+                    &p,
+                    "#!/bin/sh\necho 'jetski: no output produced - a tool required the \"command\" permission that headless mode cannot prompt for, so it was auto-denied.' >&2\nexit 0\n",
+                )
+                .unwrap();
+                let mut perms = std::fs::metadata(&p).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&p, perms).unwrap();
+                p
+            }
+        };
+        let mut custom2 = std::collections::BTreeMap::new();
+        custom2.insert(
+            LocalCliTool::Antigravity,
+            soft_deny_script.to_string_lossy().into_owned(),
+        );
+        ctrl.cli_runner.set_custom_paths(custom2);
+
+        let created2 = ctrl
+            .agent_tasks
+            .submit_task(
+                &principal2,
+                AgentTaskSubmitRequest {
+                    title: "Soft deny detection test".into(),
+                    goal: "Verify claimed soft-deny exit 0 is marked failed".into(),
+                    root: "work".into(),
+                    cwd: String::new(),
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["Do not touch unrelated files".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::Inplace),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(120),
+                    max_revisions: Some(1),
+                    idempotency_key: "idem-soft-deny-1".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        let task_id2 = created2.1.task_id;
+        ctrl.agent_tasks
+            .claim_task(
+                &task_id2,
+                WorkerIdentity {
+                    worker_kind: "antigravity".into(),
+                    worker_id: "agy-test-1".into(),
+                    worker_name: Some("Antigravity".into()),
+                    worker_session_id: None,
+                    external_ref: None,
+                    identity_verified: false,
+                    identity_source: "self_reported".into(),
+                },
+                None,
+            )
+            .unwrap();
+        assert!(
+            ctrl.agent_tasks
+                .is_task_claimed_without_submission(&task_id2)
+        );
+
+        ctrl.cli_runner
+            .start_run_with_timeout(
+                task_id2.clone(),
+                LocalCliTool::Antigravity,
+                work_dir.clone(),
+                "continue".into(),
+                CliPermissionMode::WorkspaceAuto,
+                Duration::from_secs(60),
+            )
+            .expect("should launch soft-deny script");
+
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(5);
+        while ctrl.cli_runner.active_count() > 0 && std::time::Instant::now() < deadline2 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let snap = ctrl.cli_runner.snapshot(
+            true,
+            Some(LocalCliTool::Antigravity),
+            CliPermissionMode::WorkspaceAuto,
+        );
+        let run = snap
+            .runs
+            .iter()
+            .find(|r| r.task_id == task_id2)
+            .expect("soft-deny run view");
+        assert_eq!(run.state, "failed");
+        assert_eq!(run.exit_code, Some(0));
+        assert!(
+            run.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("permissions.allow"),
+            "expected soft-deny command remediation, got: {:?}",
+            run.error
+        );
+
+        ctrl.shutdown().await;
+        drop(ctrl);
+        let _ = std::fs::remove_dir_all(&profile.home);
     }
 }

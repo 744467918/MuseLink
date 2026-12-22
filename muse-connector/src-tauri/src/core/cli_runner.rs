@@ -1,8 +1,8 @@
-//! 本机 CLI Agent（Claude Code / Codex）检测与受控子进程托管引擎。
-//! - 跨平台检测 PATH 与常见用户目录中的 `claude` / `codex` 可执行文件（带缓存，避免频繁磁盘探针）。
+//! 本机 CLI Agent（Claude Code / Codex / Antigravity）检测与受控子进程托管引擎。
+//! - 跨平台检测 PATH、常见用户目录与编辑器扩展目录中的 `claude` / `codex` / `agy` 可执行文件（带缓存，避免频繁磁盘探针）。
 //! - 通过 stdin 传递精简提货单，避免 Windows `cmd.exe` 多行转义问题与命令行参数泄露。
 //! - Windows 使用 `ChildJob`（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `CREATE_NO_WINDOW`），
-//!   Unix 使用独立进程组（`setsid` / `killpg`），保证取消、换人、暂停或更新前挂起时干净回收整棵子进程树。
+//!   Unix 使用独立进程组（`setsid` / `killpg`），保证超时、取消、换人、暂停或更新前挂起时干净回收整棵子进程树。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ use crate::profile::{msg, msgf};
 
 use super::access::is_network_path;
 use super::audit::{now_iso, sanitize_diagnostic_text};
+use super::cli_adapters;
 
 const DETECT_CACHE_TTL: Duration = Duration::from_secs(30);
 const MAX_OUTPUT_TAIL_BYTES: usize = 8 * 1024;
@@ -27,7 +28,11 @@ pub(crate) const MAX_CONCURRENT_AUTO_RUNS: usize = 2;
 const MAX_AUTO_PREFLIGHT_RETRIES: u32 = 3;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
-const QUICK_FLAG_FAILURE_WINDOW: Duration = Duration::from_secs(10);
+#[cfg(test)]
+pub(crate) const DEFAULT_CLI_RUN_TIMEOUT: Duration = Duration::from_secs(1800);
+pub(crate) const DEFAULT_PRE_CLAIM_TIMEOUT: Duration = Duration::from_secs(180);
+
+pub(crate) use cli_adapters::{diagnose_claimed_stalled_zero_exit, diagnose_unclaimed_zero_exit};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -45,31 +50,16 @@ pub enum CliPermissionMode {
 pub enum LocalCliTool {
     Claude,
     Codex,
+    Antigravity,
 }
 
 impl LocalCliTool {
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Claude => "Claude Code",
-            Self::Codex => "Codex",
-        }
+        cli_adapters::tool_label(self)
     }
 
     fn candidate_names(self) -> &'static [&'static str] {
-        #[cfg(windows)]
-        {
-            match self {
-                Self::Claude => &["claude.exe", "claude.cmd", "claude.bat"],
-                Self::Codex => &["codex.exe", "codex.cmd", "codex.bat"],
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            match self {
-                Self::Claude => &["claude"],
-                Self::Codex => &["codex"],
-            }
-        }
+        cli_adapters::candidate_names(self)
     }
 }
 
@@ -77,6 +67,7 @@ impl LocalCliTool {
 #[serde(rename_all = "snake_case")]
 pub enum DetectedCliSource {
     Auto,
+    EditorPlugin,
     Custom,
     None,
 }
@@ -88,11 +79,15 @@ pub struct DetectedCliTool {
     pub available: bool,
     pub source: DetectedCliSource,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub executable: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_path_error: Option<String>,
+    #[serde(skip)]
+    pub(crate) editor_settings_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -117,6 +112,7 @@ pub struct CliRunnerSnapshot {
     pub auto_run_enabled: bool,
     pub auto_run_tool: Option<LocalCliTool>,
     pub permission_mode: CliPermissionMode,
+    pub claude_plugin_env_inherit: bool,
     pub runs: Vec<CliRunView>,
 }
 
@@ -156,7 +152,10 @@ fn format_windows_cmd_arg(arg: &str) -> String {
     }
     if has_quote {
         let escaped = arg.replace('"', "\\\"");
-        if arg.chars().any(char::is_whitespace) {
+        let has_cmd_meta = arg.chars().any(|c| {
+            c.is_whitespace() || matches!(c, '&' | '|' | '<' | '>' | '(' | ')' | '^' | '%' | '!')
+        });
+        if has_cmd_meta {
             return format!("\"{escaped}\"");
         }
         return escaped;
@@ -218,44 +217,27 @@ fn wrap_invocation(executable: &Path, tool_args: Vec<String>) -> CliInvocation {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn build_cli_invocation(
     tool: LocalCliTool,
     executable: &Path,
     permission_mode: CliPermissionMode,
 ) -> CliInvocation {
-    let tool_args: Vec<String> = match (tool, permission_mode) {
-        (LocalCliTool::Claude, CliPermissionMode::WorkspaceAuto) => vec![
-            "-p".into(),
-            "--permission-mode".into(),
-            "acceptEdits".into(),
-            "--allowedTools".into(),
-            "mcp__muselink__*".into(),
-        ],
-        (LocalCliTool::Claude, CliPermissionMode::ToolDefault) => vec!["-p".into()],
-        (LocalCliTool::Codex, CliPermissionMode::WorkspaceAuto) => vec![
-            "exec".into(),
-            "-c".into(),
-            "approval_policy=never".into(),
-            "-c".into(),
-            "mcp_servers.muselink.default_tools_approval_mode=approve".into(),
-            "--sandbox".into(),
-            "workspace-write".into(),
-            "--skip-git-repo-check".into(),
-            "-".into(),
-        ],
-        (LocalCliTool::Codex, CliPermissionMode::ToolDefault) => {
-            vec!["exec".into(), "--skip-git-repo-check".into(), "-".into()]
-        }
-    };
+    build_cli_invocation_with_timeout(tool, executable, permission_mode, DEFAULT_CLI_RUN_TIMEOUT)
+}
 
+pub(crate) fn build_cli_invocation_with_timeout(
+    tool: LocalCliTool,
+    executable: &Path,
+    permission_mode: CliPermissionMode,
+    run_timeout: Duration,
+) -> CliInvocation {
+    let tool_args = cli_adapters::build_tool_args(tool, permission_mode, run_timeout);
     wrap_invocation(executable, tool_args)
 }
 
 fn build_probe_invocation(tool: LocalCliTool, executable: &Path) -> CliInvocation {
-    let args = match tool {
-        LocalCliTool::Claude => vec!["--version".into()],
-        LocalCliTool::Codex => vec!["exec".into(), "--help".into()],
-    };
+    let args = cli_adapters::build_probe_args(tool);
     wrap_invocation(executable, args)
 }
 
@@ -400,6 +382,33 @@ pub(crate) fn validate_custom_cli_path(raw: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+fn push_protected_cli_path(raw: &str, protected: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return;
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() || is_network_path(&path) {
+        return;
+    }
+    if seen.insert(path.clone()) {
+        protected.push(path.clone());
+    }
+    #[cfg(windows)]
+    if let Some(long) = super::access::long_path_spelling(&path)
+        && !is_network_path(&long)
+        && seen.insert(long.clone())
+    {
+        protected.push(long);
+    }
+    if let Ok(canonical) = std::fs::canonicalize(&path)
+        && !is_network_path(&canonical)
+        && seen.insert(canonical.clone())
+    {
+        protected.push(canonical);
+    }
+}
+
 /// 收集自定义 CLI 路径及其规范化真实目标路径（含符号链接/重解析目标与 Windows 长路径拼写），供 `AccessRuntime` 纳入动态写保护。
 pub(crate) fn protected_cli_write_paths(
     custom_paths: &BTreeMap<LocalCliTool, String>,
@@ -407,29 +416,23 @@ pub(crate) fn protected_cli_write_paths(
     let mut protected = Vec::new();
     let mut seen = HashSet::new();
     for raw in custom_paths.values() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.contains('\0') {
-            continue;
-        }
-        let path = PathBuf::from(trimmed);
-        if !path.is_absolute() || is_network_path(&path) {
-            continue;
-        }
-        if seen.insert(path.clone()) {
-            protected.push(path.clone());
-        }
-        #[cfg(windows)]
-        if let Some(long) = super::access::long_path_spelling(&path)
-            && !is_network_path(&long)
-            && seen.insert(long.clone())
+        push_protected_cli_path(raw, &mut protected, &mut seen);
+    }
+    protected
+}
+
+/// 收集自定义 CLI 路径及自动检出的编辑器插件二进制真实路径，统一纳入 `AccessRuntime` 动态写保护。
+pub(crate) fn protected_cli_write_paths_with_detected(
+    custom_paths: &BTreeMap<LocalCliTool, String>,
+    detected: &[DetectedCliTool],
+) -> Vec<PathBuf> {
+    let mut protected = protected_cli_write_paths(custom_paths);
+    let mut seen: HashSet<PathBuf> = protected.iter().cloned().collect();
+    for item in detected {
+        if item.source == DetectedCliSource::EditorPlugin
+            && let Some(ref exe) = item.executable
         {
-            protected.push(long);
-        }
-        if let Ok(canonical) = std::fs::canonicalize(&path)
-            && !is_network_path(&canonical)
-            && seen.insert(canonical.clone())
-        {
-            protected.push(canonical);
+            push_protected_cli_path(exe, &mut protected, &mut seen);
         }
     }
     protected
@@ -562,20 +565,7 @@ async fn probe_custom_cli_with_timeout(
             let _ = child.wait().await;
             #[cfg(windows)]
             drop(child_job);
-            return Err(match tool {
-                LocalCliTool::Codex => msg(
-                    "该程序未在限定时间内按命令行方式响应（可能指向了桌面启动器而非底层 CLI；如使用 Codex Desktop 便携包，请选择 resources\\codex.exe）。",
-                    "The program did not respond as a CLI within the time limit (it may be a desktop launcher rather than the underlying CLI; for Codex Desktop portable builds, select resources\\codex.exe).",
-                    "指定したプログラムは制限時間内に CLI として応答しませんでした（デスクトップ起動用ランチャーを指している可能性があります。Codex Desktop ポータブル版では resources\\codex.exe を選択してください）。",
-                    "지정한 프로그램이 제한 시간 내에 CLI로 응답하지 않았습니다(데스크톱 런처를 가리키고 있을 수 있습니다. Codex Desktop 포터블 버전에서는 resources\\codex.exe를 선택하세요).",
-                ),
-                LocalCliTool::Claude => msg(
-                    "该程序未在限定时间内按命令行方式响应（可能指向了图形界面程序而非 Claude Code 命令行工具）。",
-                    "The program did not respond as a CLI within the time limit (it may be a GUI application rather than the Claude Code CLI).",
-                    "指定したプログラムは制限時間内に CLI として応答しませんでした（Claude Code CLI ではなく GUI アプリを指している可能性があります）。",
-                    "지정한 프로그램이 제한 시간 내에 CLI로 응답하지 않았습니다(Claude Code CLI가 아니라 GUI 앱을 가리키고 있을 수 있습니다).",
-                ),
-            });
+            return Err(cli_adapters::probe_timeout_error(tool));
         }
     };
 
@@ -619,48 +609,13 @@ async fn probe_custom_cli_with_timeout(
             let (clean, _) = sanitize_diagnostic_text(&combined, true, 160);
             format!(" ({clean})")
         };
-        return Err(match tool {
-            LocalCliTool::Codex => msgf(
-                "验证失败：该程序不支持 `codex exec --help`（退出码 {}）{}",
-                "Verification failed: this executable does not support `codex exec --help` (exit code {}){}",
-                "検証に失敗しました：この実行ファイルは `codex exec --help` に対応していません（終了コード {}）{}",
-                "검증 실패: 이 실행 파일은 `codex exec --help`를 지원하지 않습니다(종료 코드 {}){}",
-                &[&code, &snippet],
-            ),
-            LocalCliTool::Claude => msgf(
-                "验证失败：该程序不支持 `claude --version`（退出码 {}）{}",
-                "Verification failed: this executable does not support `claude --version` (exit code {}){}",
-                "検証に失敗しました：この実行ファイルは `claude --version` に対応していません（終了コード {}）{}",
-                "검증 실패: 이 실행 파일은 `claude --version`을 지원하지 않습니다(종료 코드 {}){}",
-                &[&code, &snippet],
-            ),
-        });
+        return Err(cli_adapters::probe_failed_status_error(
+            tool, &code, &snippet,
+        ));
     }
 
-    let lower = combined.to_ascii_lowercase();
-    let looks_valid = match tool {
-        LocalCliTool::Codex => {
-            !lower.is_empty()
-                && (lower.contains("exec") || lower.contains("usage") || lower.contains("sandbox"))
-        }
-        LocalCliTool::Claude => !lower.is_empty(),
-    };
-
-    if !looks_valid {
-        return Err(match tool {
-            LocalCliTool::Codex => msg(
-                "验证失败：未返回 Codex CLI 帮助输出（可能指向了桌面启动器而非底层命令行工具；如使用 Codex Desktop 便携包，请选择 resources\\codex.exe）。",
-                "Verification failed: no Codex CLI help output was returned (it may be a desktop launcher rather than the underlying CLI; for Codex Desktop portable builds, select resources\\codex.exe).",
-                "検証に失敗しました：Codex CLI のヘルプ出力が得られませんでした（デスクトップ起動用ランチャーを指している可能性があります。Codex Desktop ポータブル版では resources\\codex.exe を選択してください）。",
-                "검증 실패: Codex CLI 도움말 출력이 반환되지 않았습니다(데스크톱 런처를 가리키고 있을 수 있습니다. Codex Desktop 포터블 버전에서는 resources\\codex.exe를 선택하세요).",
-            ),
-            LocalCliTool::Claude => msg(
-                "验证失败：未返回 Claude Code CLI 版本输出，请确认指向的是命令行可执行文件。",
-                "Verification failed: no Claude Code CLI version output was returned; confirm the path points to the CLI executable.",
-                "検証に失敗しました：Claude Code CLI のバージョン出力が得られませんでした。CLI 実行ファイルを指しているか確認してください。",
-                "검증 실패: Claude Code CLI 버전 출력이 반환되지 않았습니다. CLI 실행 파일을 가리키는지 확인하세요.",
-            ),
-        });
+    if !cli_adapters::probe_output_looks_valid(tool, &combined) {
+        return Err(cli_adapters::probe_invalid_output_error(tool));
     }
 
     let first_line = combined
@@ -671,42 +626,11 @@ async fn probe_custom_cli_with_timeout(
     Ok(first_line)
 }
 
-fn extra_search_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    #[cfg(windows)]
-    {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            dirs.push(PathBuf::from(&appdata).join("npm"));
-        }
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            dirs.push(PathBuf::from(&local).join("Programs").join("claude"));
-        }
-        if let Some(profile) = std::env::var_os("USERPROFILE") {
-            let home = PathBuf::from(profile);
-            dirs.push(home.join(".local").join("bin"));
-            dirs.push(home.join(".claude").join("local"));
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if let Some(home) = std::env::var_os("HOME") {
-            let home = PathBuf::from(home);
-            dirs.push(home.join(".local").join("bin"));
-            dirs.push(home.join(".npm-global").join("bin"));
-            dirs.push(home.join(".volta").join("bin"));
-            dirs.push(home.join(".bun").join("bin"));
-        }
-        dirs.push(PathBuf::from("/opt/homebrew/bin"));
-        dirs.push(PathBuf::from("/usr/local/bin"));
-    }
-    dirs
-}
-
 fn find_executable(tool: LocalCliTool) -> Option<PathBuf> {
     let mut search_dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|raw| std::env::split_paths(&raw).collect())
         .unwrap_or_default();
-    search_dirs.extend(extra_search_dirs());
+    search_dirs.extend(cli_adapters::extra_search_dirs(tool));
 
     let names = tool.candidate_names();
     for dir in search_dirs {
@@ -724,8 +648,9 @@ fn find_executable(tool: LocalCliTool) -> Option<PathBuf> {
 }
 
 fn probe_all_tools(custom_paths: &BTreeMap<LocalCliTool, String>) -> Vec<DetectedCliTool> {
-    [LocalCliTool::Claude, LocalCliTool::Codex]
-        .into_iter()
+    cli_adapters::ALL_CLI_TOOLS
+        .iter()
+        .copied()
         .map(|tool| {
             if let Some(raw_custom) = custom_paths
                 .get(&tool)
@@ -738,34 +663,63 @@ fn probe_all_tools(custom_paths: &BTreeMap<LocalCliTool, String>) -> Vec<Detecte
                         label: tool.label(),
                         available: true,
                         source: DetectedCliSource::Custom,
+                        source_detail: None,
                         executable: Some(valid_path.to_string_lossy().into_owned()),
                         custom_path: Some(raw_custom.to_owned()),
                         custom_path_error: None,
+                        editor_settings_path: None,
                     },
                     Err(err) => DetectedCliTool {
                         tool,
                         label: tool.label(),
                         available: false,
                         source: DetectedCliSource::Custom,
+                        source_detail: None,
                         executable: None,
                         custom_path: Some(raw_custom.to_owned()),
                         custom_path_error: Some(err),
+                        editor_settings_path: None,
                     },
                 };
             }
-            let found = find_executable(tool);
+            if let Some(found) = find_executable(tool) {
+                return DetectedCliTool {
+                    tool,
+                    label: tool.label(),
+                    available: true,
+                    source: DetectedCliSource::Auto,
+                    source_detail: None,
+                    executable: Some(found.to_string_lossy().into_owned()),
+                    custom_path: None,
+                    custom_path_error: None,
+                    editor_settings_path: None,
+                };
+            }
+            if tool == LocalCliTool::Claude
+                && let Some(plugin) = cli_adapters::detect_claude_editor_plugin()
+            {
+                return DetectedCliTool {
+                    tool,
+                    label: tool.label(),
+                    available: true,
+                    source: DetectedCliSource::EditorPlugin,
+                    source_detail: Some(plugin.editor_label.to_owned()),
+                    executable: Some(plugin.executable.to_string_lossy().into_owned()),
+                    custom_path: None,
+                    custom_path_error: None,
+                    editor_settings_path: plugin.settings_path,
+                };
+            }
             DetectedCliTool {
                 tool,
                 label: tool.label(),
-                available: found.is_some(),
-                source: if found.is_some() {
-                    DetectedCliSource::Auto
-                } else {
-                    DetectedCliSource::None
-                },
-                executable: found.map(|p| p.to_string_lossy().into_owned()),
+                available: false,
+                source: DetectedCliSource::None,
+                source_detail: None,
+                executable: None,
                 custom_path: None,
                 custom_path_error: None,
+                editor_settings_path: None,
             }
         })
         .collect()
@@ -824,97 +778,13 @@ pub(crate) fn strip_ansi_escapes(input: &str) -> String {
     out
 }
 
-fn looks_like_cli_flag_error(output_tail: Option<&str>) -> bool {
-    let Some(tail) = output_tail else {
-        return false;
-    };
-    let lower = tail.to_ascii_lowercase();
-    [
-        "unknown option",
-        "unrecognized option",
-        "unrecognized argument",
-        "unexpected argument",
-        "unknown flag",
-        "flag provided but not defined",
-        "invalid value",
-        "wasn't expected",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
-fn looks_like_codex_mcp_approval_blocked(output_tail: Option<&str>) -> bool {
-    let Some(tail) = output_tail else {
-        return false;
-    };
-    let lower = tail.to_ascii_lowercase();
-    lower.contains("mcp tool call requires approval")
-        || (lower.contains("approval policy is never") && lower.contains("mcp"))
-}
-
-fn looks_like_codex_missing_muselink_mcp(output_tail: Option<&str>) -> bool {
-    let Some(tail) = output_tail else {
-        return false;
-    };
-    let lower = tail.to_ascii_lowercase();
-    lower.contains("mcp_servers.muselink")
-        && (lower.contains("invalid transport") || lower.contains("error loading config"))
-}
-
-pub(crate) fn diagnose_unclaimed_zero_exit(
-    tool: LocalCliTool,
-    output_tail: Option<&str>,
-) -> String {
-    if looks_like_codex_mcp_approval_blocked(output_tail) {
-        return msg(
-            "Codex 已退出但未能认领任务：本地 `muselink` MCP 工具被审批策略拦截。请在 `~/.codex/config.toml` 的 `[mcp_servers.muselink]` 中加入 `default_tools_approval_mode = \"approve\"`（可从「连接 Agent」页重新复制配置）后重试。",
-            "Codex exited without claiming the task: local `muselink` MCP tools were blocked by the approval policy. Add `default_tools_approval_mode = \"approve\"` under `[mcp_servers.muselink]` in `~/.codex/config.toml` (or copy the updated snippet from Connect Agent) and retry.",
-            "Codex は終了しましたがタスクを受領できませんでした。ローカルの `muselink` MCP ツールが承認ポリシーでブロックされています。`~/.codex/config.toml` の `[mcp_servers.muselink]` に `default_tools_approval_mode = \"approve\"` を追加して再試行してください。",
-            "Codex가 종료되었지만 작업을 수령하지 못했습니다. 로컬 `muselink` MCP 도구가 승인 정책에 의해 차단되었습니다. `~/.codex/config.toml`의 `[mcp_servers.muselink]`에 `default_tools_approval_mode = \"approve\"`를 추가한 뒤 다시 시도하세요.",
-        );
-    }
-    msgf(
-        "{} 已退出（退出码 0），但未认领该任务。请确认本地 `muselink` MCP 配置与工具授权已生效后重试。",
-        "{} exited with code 0 without claiming the task. Verify your local `muselink` MCP configuration and tool approvals, then retry.",
-        "{} は終了コード 0 で終了しましたがタスクを受領しませんでした。ローカルの `muselink` MCP 設定とツール承認を確認して再試行してください。",
-        "{}이(가) 종료 코드 0으로 종료되었지만 작업을 수령하지 않았습니다. 로컬 `muselink` MCP 설정과 도구 승인을 확인한 뒤 다시 시도하세요.",
-        &[&tool.label()],
-    )
-}
-
 fn diagnose_cli_exit_error(
     tool: LocalCliTool,
     code: Option<i32>,
     elapsed: Duration,
     output_tail: Option<&str>,
 ) -> String {
-    if tool == LocalCliTool::Codex && looks_like_codex_missing_muselink_mcp(output_tail) {
-        return msg(
-            "Codex 未检测到 `[mcp_servers.muselink]` 配置，无法连接本地任务服务。请先在「连接 Agent」页复制配置写入 `~/.codex/config.toml` 后重试。",
-            "Codex could not find `[mcp_servers.muselink]` in its configuration. Copy the Codex snippet from Connect Agent into `~/.codex/config.toml` and retry.",
-            "Codex の設定に `[mcp_servers.muselink]` が見つかりません。「Agent に接続」ページから設定をコピーして `~/.codex/config.toml` に追加してから再試行してください。",
-            "Codex 구성에서 `[mcp_servers.muselink]`을(를) 찾을 수 없습니다. 'Agent 연결' 페이지에서 스니펫을 복사해 `~/.codex/config.toml`에 추가한 뒤 다시 시도하세요.",
-        );
-    }
-    if looks_like_codex_mcp_approval_blocked(output_tail) {
-        return diagnose_unclaimed_zero_exit(tool, output_tail);
-    }
-    if elapsed < QUICK_FLAG_FAILURE_WINDOW && looks_like_cli_flag_error(output_tail) {
-        let code_str = code
-            .map(|c| c.to_string())
-            .unwrap_or_else(|| "signal".to_owned());
-        return msgf(
-            "{} 启动参数可能与当前 CLI 版本不兼容（退出码 {}），可尝试升级工具或切为「按工具默认权限运行」",
-            "{} launch flags may be incompatible with this CLI version (exit code {}); try updating the tool or switching to 'Use tool default permissions'",
-            "{} の起動引数が現在の CLI バージョンと互換しない可能性があります（終了コード {}）。ツールを更新するか「ツールの既定権限で実行」へ切り替えてください",
-            "{} 실행 옵션이 현재 CLI 버전과 호환되지 않을 수 있습니다(종료 코드 {}). 도구를 업데이트하거나 '도구 기본 권한으로 실행'으로 전환해 보세요",
-            &[&tool.label(), &code_str],
-        );
-    }
-    match code {
-        Some(c) => format!("CLI exited with status code {c}"),
-        None => "CLI terminated unexpectedly".to_owned(),
-    }
+    cli_adapters::diagnose_cli_exit_error(tool, code, elapsed, output_tail)
 }
 
 fn tail_string(buf: &[u8]) -> Option<String> {
@@ -937,6 +807,13 @@ pub(crate) enum AutoStartError {
 
 type PostExitCheckFn =
     Arc<dyn Fn(&str, LocalCliTool, Option<&str>) -> Option<String> + Send + Sync>;
+type UnclaimedCheckFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+type SecretProtectFn = Arc<dyn Fn(&str) + Send + Sync>;
+
+struct ResolvedCliTarget {
+    executable: PathBuf,
+    editor_settings_path: Option<PathBuf>,
+}
 
 struct ActiveRun {
     cancel_tx: Option<oneshot::Sender<()>>,
@@ -957,6 +834,10 @@ pub(crate) struct CliRunner {
     on_change: Arc<dyn Fn() + Send + Sync>,
     on_finished: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     post_exit_check: Arc<Mutex<Option<PostExitCheckFn>>>,
+    is_still_unclaimed: Arc<Mutex<Option<UnclaimedCheckFn>>>,
+    protect_secret: Arc<Mutex<Option<SecretProtectFn>>>,
+    pre_claim_timeout: Arc<Mutex<Duration>>,
+    claude_plugin_env_inherit: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl CliRunner {
@@ -976,6 +857,10 @@ impl CliRunner {
             on_change,
             on_finished: Arc::new(Mutex::new(None)),
             post_exit_check: Arc::new(Mutex::new(None)),
+            is_still_unclaimed: Arc::new(Mutex::new(None)),
+            protect_secret: Arc::new(Mutex::new(None)),
+            pre_claim_timeout: Arc::new(Mutex::new(DEFAULT_PRE_CLAIM_TIMEOUT)),
+            claude_plugin_env_inherit: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
     }
 
@@ -985,6 +870,24 @@ impl CliRunner {
 
     pub(crate) fn set_post_exit_check(&self, cb: PostExitCheckFn) {
         *self.post_exit_check.lock().unwrap() = Some(cb);
+    }
+
+    pub(crate) fn set_unclaimed_check(&self, cb: UnclaimedCheckFn) {
+        *self.is_still_unclaimed.lock().unwrap() = Some(cb);
+    }
+
+    pub(crate) fn set_secret_protector(&self, cb: SecretProtectFn) {
+        *self.protect_secret.lock().unwrap() = Some(cb);
+    }
+
+    pub(crate) fn set_claude_plugin_env_inherit(&self, enabled: bool) {
+        self.claude_plugin_env_inherit
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pre_claim_timeout_for_test(&self, timeout: Duration) {
+        *self.pre_claim_timeout.lock().unwrap() = timeout;
     }
 
     pub(crate) fn active_count(&self) -> usize {
@@ -1058,6 +961,9 @@ impl CliRunner {
             auto_run_enabled,
             auto_run_tool,
             permission_mode,
+            claude_plugin_env_inherit: self
+                .claude_plugin_env_inherit
+                .load(std::sync::atomic::Ordering::Relaxed),
             runs,
         }
     }
@@ -1076,7 +982,7 @@ impl CliRunner {
             .insert((task_id.to_owned(), change_seq))
     }
 
-    fn resolve_executable_for_tool(&self, tool: LocalCliTool) -> Result<PathBuf, String> {
+    fn resolve_executable_for_tool(&self, tool: LocalCliTool) -> Result<ResolvedCliTarget, String> {
         let detected = self.detected_tools();
         let item = detected
             .into_iter()
@@ -1092,11 +998,29 @@ impl CliRunner {
                     .as_deref()
                     .or(item.executable.as_deref())
                     .ok_or_else(|| format!("{} custom executable path is invalid", tool.label()))?;
-                validate_custom_cli_path(raw)
+                Ok(ResolvedCliTarget {
+                    executable: validate_custom_cli_path(raw)?,
+                    editor_settings_path: None,
+                })
             }
-            _ => item.executable.map(PathBuf::from).ok_or_else(|| {
-                format!("{} CLI is not installed or not found in PATH", tool.label())
-            }),
+            DetectedCliSource::EditorPlugin => {
+                let executable = item.executable.map(PathBuf::from).ok_or_else(|| {
+                    format!("{} CLI is not installed or not found in PATH", tool.label())
+                })?;
+                Ok(ResolvedCliTarget {
+                    executable,
+                    editor_settings_path: item.editor_settings_path,
+                })
+            }
+            _ => {
+                let executable = item.executable.map(PathBuf::from).ok_or_else(|| {
+                    format!("{} CLI is not installed or not found in PATH", tool.label())
+                })?;
+                Ok(ResolvedCliTarget {
+                    executable,
+                    editor_settings_path: None,
+                })
+            }
         }
     }
 
@@ -1114,6 +1038,7 @@ impl CliRunner {
         guard.runs.insert(task_id.to_owned(), view);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_run_inner(
         &self,
         task_id: String,
@@ -1121,6 +1046,7 @@ impl CliRunner {
         cwd: PathBuf,
         prompt: String,
         permission_mode: CliPermissionMode,
+        run_timeout: Duration,
         auto_dispatch: Option<(u64, usize)>,
     ) -> Result<CliRunView, AutoStartError> {
         // Step 1: Atomically check capacity, active dedup, and dispatch history under a single lock,
@@ -1165,8 +1091,8 @@ impl CliRunner {
             Ok(exe)
         });
 
-        let executable = match preflight {
-            Ok(exe) => exe,
+        let target = match preflight {
+            Ok(target) => target,
             Err(err) => {
                 {
                     let mut guard = self.inner.lock().unwrap();
@@ -1253,7 +1179,36 @@ impl CliRunner {
         let on_change = self.on_change.clone();
         let on_finished = self.on_finished.clone();
         let post_exit_check = self.post_exit_check.clone();
-        let invocation = build_cli_invocation(tool, &executable, permission_mode);
+        let is_still_unclaimed = self.is_still_unclaimed.lock().unwrap().clone();
+        let pre_claim_timeout = *self.pre_claim_timeout.lock().unwrap();
+        let invocation = build_cli_invocation_with_timeout(
+            tool,
+            &target.executable,
+            permission_mode,
+            run_timeout,
+        );
+
+        let mut extra_env: Vec<(String, String)> = Vec::new();
+        let mut sensitive_values: Vec<String> = Vec::new();
+        if tool == LocalCliTool::Claude
+            && target.editor_settings_path.is_some()
+            && self
+                .claude_plugin_env_inherit
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let inherited =
+                cli_adapters::resolve_claude_plugin_env(target.editor_settings_path.as_deref());
+            let protector = self.protect_secret.lock().unwrap().clone();
+            for var in inherited {
+                if var.sensitive && !var.value.is_empty() {
+                    if let Some(ref protect) = protector {
+                        protect(&var.value);
+                    }
+                    sensitive_values.push(var.value.clone());
+                }
+                extra_env.push((var.name, var.value));
+            }
+        }
 
         tauri::async_runtime::spawn(async move {
             run_managed_cli(
@@ -1261,11 +1216,16 @@ impl CliRunner {
                 on_change,
                 on_finished,
                 post_exit_check,
+                is_still_unclaimed,
                 task_id,
                 tool,
                 invocation,
+                extra_env,
+                sensitive_values,
                 cwd,
                 prompt,
+                run_timeout,
+                pre_claim_timeout,
                 cancel_rx,
             )
             .await;
@@ -1274,6 +1234,7 @@ impl CliRunner {
         Ok(view)
     }
 
+    #[cfg(test)]
     pub(crate) fn start_run(
         &self,
         task_id: String,
@@ -1282,18 +1243,46 @@ impl CliRunner {
         prompt: String,
         permission_mode: CliPermissionMode,
     ) -> Result<CliRunView, String> {
-        self.start_run_inner(task_id, tool, cwd, prompt, permission_mode, None)
-            .map_err(|err| match err {
-                AutoStartError::AlreadyActive => {
-                    "a local CLI run is already active for this task".to_owned()
-                }
-                AutoStartError::Failed(msg) => msg,
-                AutoStartError::AtCapacity
-                | AutoStartError::AlreadyDispatched
-                | AutoStartError::RetryExhausted => "unable to start local CLI run".to_owned(),
-            })
+        self.start_run_with_timeout(
+            task_id,
+            tool,
+            cwd,
+            prompt,
+            permission_mode,
+            DEFAULT_CLI_RUN_TIMEOUT,
+        )
     }
 
+    pub(crate) fn start_run_with_timeout(
+        &self,
+        task_id: String,
+        tool: LocalCliTool,
+        cwd: PathBuf,
+        prompt: String,
+        permission_mode: CliPermissionMode,
+        run_timeout: Duration,
+    ) -> Result<CliRunView, String> {
+        self.start_run_inner(
+            task_id,
+            tool,
+            cwd,
+            prompt,
+            permission_mode,
+            run_timeout,
+            None,
+        )
+        .map_err(|err| match err {
+            AutoStartError::AlreadyActive => {
+                "a local CLI run is already active for this task".to_owned()
+            }
+            AutoStartError::Failed(msg) => msg,
+            AutoStartError::AtCapacity
+            | AutoStartError::AlreadyDispatched
+            | AutoStartError::RetryExhausted => "unable to start local CLI run".to_owned(),
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn start_auto_run(
         &self,
         task_id: String,
@@ -1304,12 +1293,37 @@ impl CliRunner {
         prompt: String,
         permission_mode: CliPermissionMode,
     ) -> Result<CliRunView, AutoStartError> {
+        self.start_auto_run_with_timeout(
+            task_id,
+            change_seq,
+            max_concurrent,
+            tool,
+            cwd,
+            prompt,
+            permission_mode,
+            DEFAULT_CLI_RUN_TIMEOUT,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_auto_run_with_timeout(
+        &self,
+        task_id: String,
+        change_seq: u64,
+        max_concurrent: usize,
+        tool: LocalCliTool,
+        cwd: PathBuf,
+        prompt: String,
+        permission_mode: CliPermissionMode,
+        run_timeout: Duration,
+    ) -> Result<CliRunView, AutoStartError> {
         self.start_run_inner(
             task_id,
             tool,
             cwd,
             prompt,
             permission_mode,
+            run_timeout,
             Some((change_seq, max_concurrent)),
         )
     }
@@ -1348,17 +1362,54 @@ impl CliRunner {
     }
 }
 
+fn redact_sensitive_tail(
+    output_tail: Option<String>,
+    sensitive_values: &[String],
+) -> Option<String> {
+    let mut text = output_tail?;
+    for secret in sensitive_values {
+        if !secret.is_empty() && text.contains(secret.as_str()) {
+            text = text.replace(secret.as_str(), "[redacted]");
+        }
+    }
+    Some(text)
+}
+
+async fn terminate_child_tree(
+    child: &mut tokio::process::Child,
+    #[cfg(windows)] child_job: &Option<super::job::ChildJob>,
+    #[cfg(unix)] child_pgid: Option<libc::pid_t>,
+) {
+    #[cfg(windows)]
+    if let Some(job) = child_job {
+        job.terminate();
+    }
+    #[cfg(unix)]
+    if let Some(pgid) = child_pgid {
+        unsafe {
+            let _ = libc::killpg(pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, child.wait()).await;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_managed_cli(
     inner: Arc<Mutex<RunnerInner>>,
     on_change: Arc<dyn Fn() + Send + Sync>,
     on_finished: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     post_exit_check: Arc<Mutex<Option<PostExitCheckFn>>>,
+    is_still_unclaimed: Option<UnclaimedCheckFn>,
     task_id: String,
     tool: LocalCliTool,
     invocation: CliInvocation,
+    extra_env: Vec<(String, String)>,
+    sensitive_values: Vec<String>,
     cwd: PathBuf,
     prompt: String,
+    run_timeout: Duration,
+    pre_claim_timeout: Duration,
     mut cancel_rx: oneshot::Receiver<()>,
 ) {
     let started_instant = Instant::now();
@@ -1371,6 +1422,9 @@ async fn run_managed_cli(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    for (k, v) in &extra_env {
+        cmd.env(k, v);
+    }
 
     #[cfg(windows)]
     {
@@ -1445,6 +1499,9 @@ async fn run_managed_cli(
     });
 
     let mut stopped_by_user = false;
+    let mut timed_out_reason: Option<(bool, Duration)> = None;
+    let total_deadline = tokio::time::Instant::now() + run_timeout;
+
     if let Some(mut stdin) = child.stdin.take() {
         let write_prompt = async {
             let _ = stdin.write_all(prompt.as_bytes()).await;
@@ -1457,41 +1514,61 @@ async fn run_managed_cli(
                 stopped_by_user = true;
                 drop(stdin);
             }
+            _ = tokio::time::sleep_until(total_deadline) => {
+                timed_out_reason = Some((false, run_timeout));
+                drop(stdin);
+            }
         }
     }
 
-    let exit_status = if stopped_by_user {
+    let exit_status = if stopped_by_user || timed_out_reason.is_some() {
         #[cfg(windows)]
-        if let Some(ref job) = child_job {
-            job.terminate();
-        }
+        terminate_child_tree(&mut child, &child_job).await;
         #[cfg(unix)]
-        if let Some(pgid) = child_pgid {
-            unsafe {
-                let _ = libc::killpg(pgid, libc::SIGKILL);
-            }
-        }
-        let _ = child.kill().await;
-        let _ = tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, child.wait()).await;
+        terminate_child_tree(&mut child, child_pgid).await;
         None
     } else {
-        tokio::select! {
-            status = child.wait() => status.ok(),
-            _ = &mut cancel_rx => {
-                stopped_by_user = true;
-                #[cfg(windows)]
-                if let Some(ref job) = child_job {
-                    job.terminate();
+        let total_sleep = tokio::time::sleep_until(total_deadline);
+        tokio::pin!(total_sleep);
+        let pre_claim_active = is_still_unclaimed.is_some() && pre_claim_timeout < run_timeout;
+        let pre_claim_sleep = tokio::time::sleep(pre_claim_timeout);
+        tokio::pin!(pre_claim_sleep);
+        let mut pre_claim_checked = !pre_claim_active;
+
+        loop {
+            tokio::select! {
+                status = child.wait() => {
+                    break status.ok();
                 }
-                #[cfg(unix)]
-                if let Some(pgid) = child_pgid {
-                    unsafe {
-                        let _ = libc::killpg(pgid, libc::SIGKILL);
+                _ = &mut cancel_rx => {
+                    stopped_by_user = true;
+                    #[cfg(windows)]
+                    terminate_child_tree(&mut child, &child_job).await;
+                    #[cfg(unix)]
+                    terminate_child_tree(&mut child, child_pgid).await;
+                    break None;
+                }
+                _ = &mut pre_claim_sleep, if !pre_claim_checked => {
+                    pre_claim_checked = true;
+                    if let Some(ref check) = is_still_unclaimed
+                        && check(&task_id)
+                    {
+                        timed_out_reason = Some((true, pre_claim_timeout));
+                        #[cfg(windows)]
+                        terminate_child_tree(&mut child, &child_job).await;
+                        #[cfg(unix)]
+                        terminate_child_tree(&mut child, child_pgid).await;
+                        break None;
                     }
                 }
-                let _ = child.kill().await;
-                let _ = tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, child.wait()).await;
-                None
+                _ = &mut total_sleep => {
+                    timed_out_reason = Some((false, run_timeout));
+                    #[cfg(windows)]
+                    terminate_child_tree(&mut child, &child_job).await;
+                    #[cfg(unix)]
+                    terminate_child_tree(&mut child, child_pgid).await;
+                    break None;
+                }
             }
         }
     };
@@ -1513,7 +1590,23 @@ async fn run_managed_cli(
         }
         append_tail(&mut combined, &bytes);
     }
-    let output_tail = tail_string(&combined);
+    let output_tail = redact_sensitive_tail(tail_string(&combined), &sensitive_values);
+
+    if let Some((pre_claim, limit)) = timed_out_reason {
+        let err_msg =
+            cli_adapters::diagnose_timeout_error(tool, pre_claim, limit, output_tail.as_deref());
+        finish_run(
+            &inner,
+            &on_change,
+            &on_finished,
+            &task_id,
+            "failed",
+            None,
+            output_tail,
+            Some(err_msg),
+        );
+        return;
+    }
 
     if stopped_by_user {
         finish_run(
@@ -1676,6 +1769,37 @@ mod tests {
             CliPermissionMode::ToolDefault,
         );
         assert_eq!(codex_def.args, vec!["exec", "--skip-git-repo-check", "-"]);
+
+        let agy_auto = build_cli_invocation_with_timeout(
+            LocalCliTool::Antigravity,
+            Path::new("agy"),
+            CliPermissionMode::WorkspaceAuto,
+            Duration::from_secs(900),
+        );
+        assert_eq!(
+            agy_auto.args,
+            vec![
+                "--mode=accept-edits",
+                "--settings",
+                r#"{"permissions":{"allow":["mcp(muselink/*)"]}}"#,
+                "--print-timeout",
+                "900s",
+            ]
+        );
+        assert!(
+            !agy_auto
+                .args
+                .iter()
+                .any(|arg| arg == "--dangerously-skip-permissions")
+        );
+
+        let agy_def = build_cli_invocation_with_timeout(
+            LocalCliTool::Antigravity,
+            Path::new("agy"),
+            CliPermissionMode::ToolDefault,
+            Duration::from_secs(600),
+        );
+        assert_eq!(agy_def.args, vec!["--print-timeout", "600s"]);
     }
 
     #[cfg(windows)]
@@ -1781,6 +1905,27 @@ mod tests {
         let stdout2 = String::from_utf8_lossy(&out2.stdout);
         assert!(stdout2.contains("approval_policy"), "stdout2={stdout2}");
         assert!(stdout2.contains("workspace-write"), "stdout2={stdout2}");
+
+        // 4) Antigravity inline JSON --settings with quotes and parentheses survives batch wrapper intact
+        let agy_inv = build_cli_invocation_with_timeout(
+            LocalCliTool::Antigravity,
+            &bat,
+            CliPermissionMode::WorkspaceAuto,
+            Duration::from_secs(300),
+        );
+        let mut cmd3 = tokio::process::Command::new(&agy_inv.program);
+        apply_invocation_to_command(&mut cmd3, &agy_inv);
+        cmd3.creation_flags(CREATE_NO_WINDOW);
+        let out3 = cmd3.output().await.expect("agy batch command should run");
+        assert!(
+            out3.status.success(),
+            "agy batch failed: stderr={}",
+            String::from_utf8_lossy(&out3.stderr)
+        );
+        let stdout3 = String::from_utf8_lossy(&out3.stdout);
+        assert!(stdout3.contains("--mode=accept-edits"), "stdout3={stdout3}");
+        assert!(stdout3.contains("mcp(muselink/*)"), "stdout3={stdout3}");
+        assert!(stdout3.contains("300s"), "stdout3={stdout3}");
 
         let _ = std::fs::remove_dir_all(base);
     }
@@ -2253,6 +2398,180 @@ mod tests {
             started.elapsed()
         );
 
+        // Valid Antigravity probe succeeds offline with version output
+        let good_agy = write_test_script(
+            &base,
+            "good-agy",
+            "@echo off\r\necho 1.6.1\r\n",
+            "#!/bin/sh\necho '1.6.1'\n",
+        );
+        let agy_ok = probe_custom_cli_with_timeout(
+            LocalCliTool::Antigravity,
+            &good_agy,
+            Duration::from_secs(3),
+        )
+        .await;
+        assert_eq!(agy_ok.expect("valid agy probe").as_deref(), Some("1.6.1"));
+
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn hard_total_timeout_terminates_cli_process_tree() {
+        let base = std::env::temp_dir().join(format!(
+            "muse-cli-timeout-{}",
+            crate::core::token::generate()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let slow = write_test_script(
+            &base,
+            "slow-agy",
+            "@echo off\r\nping -n 10 127.0.0.1 >nul\r\n",
+            "#!/bin/sh\nsleep 10\n",
+        );
+
+        let mut custom = BTreeMap::new();
+        custom.insert(
+            LocalCliTool::Antigravity,
+            slow.to_string_lossy().into_owned(),
+        );
+        let runner = CliRunner::new(custom, Arc::new(|| {}));
+        let started = Instant::now();
+        runner
+            .start_run_with_timeout(
+                "tsk_timeout".into(),
+                LocalCliTool::Antigravity,
+                base.clone(),
+                "do task".into(),
+                CliPermissionMode::WorkspaceAuto,
+                Duration::from_millis(500),
+            )
+            .expect("should start");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while runner.active_count() > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(runner.active_count(), 0);
+        assert!(started.elapsed() < Duration::from_secs(4));
+
+        let snap = runner.snapshot(
+            true,
+            Some(LocalCliTool::Antigravity),
+            CliPermissionMode::WorkspaceAuto,
+        );
+        let run = snap
+            .runs
+            .iter()
+            .find(|r| r.task_id == "tsk_timeout")
+            .expect("timeout run view");
+        assert_eq!(run.state, "failed");
+        assert!(run.error.is_some());
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn pre_claim_timeout_terminates_unclaimed_cli_and_diagnoses_auth() {
+        let base = std::env::temp_dir().join(format!(
+            "muse-cli-preclaim-{}",
+            crate::core::token::generate()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let auth_hang = write_test_script(
+            &base,
+            "auth-hang-agy",
+            "@echo off\r\necho Authentication required. Please visit the URL to log in: 1>&2\r\nping -n 10 127.0.0.1 >nul\r\n",
+            "#!/bin/sh\necho 'Authentication required. Please visit the URL to log in:' >&2\nsleep 10\n",
+        );
+
+        let mut custom = BTreeMap::new();
+        custom.insert(
+            LocalCliTool::Antigravity,
+            auth_hang.to_string_lossy().into_owned(),
+        );
+        let runner = CliRunner::new(custom, Arc::new(|| {}));
+        runner.set_pre_claim_timeout_for_test(Duration::from_millis(400));
+        runner.set_unclaimed_check(Arc::new(|_| true));
+
+        let started = Instant::now();
+        runner
+            .start_run_with_timeout(
+                "tsk_preclaim".into(),
+                LocalCliTool::Antigravity,
+                base.clone(),
+                "do task".into(),
+                CliPermissionMode::WorkspaceAuto,
+                Duration::from_secs(10),
+            )
+            .expect("should start");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while runner.active_count() > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(runner.active_count(), 0);
+        assert!(started.elapsed() < Duration::from_secs(4));
+
+        let snap = runner.snapshot(
+            true,
+            Some(LocalCliTool::Antigravity),
+            CliPermissionMode::WorkspaceAuto,
+        );
+        let run = snap
+            .runs
+            .iter()
+            .find(|r| r.task_id == "tsk_preclaim")
+            .expect("preclaim run view");
+        assert_eq!(run.state, "failed");
+        assert!(
+            run.error.as_deref().unwrap_or("").contains("agy"),
+            "expected agy auth remediation hint, got: {:?}",
+            run.error
+        );
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn protected_cli_write_paths_with_detected_protects_editor_plugin_binary() {
+        let base = std::env::temp_dir().join(format!(
+            "muse-cli-plugin-wp-{}",
+            crate::core::token::generate()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let plugin_bin = write_test_script(
+            &base,
+            "claude-plugin",
+            "@echo off\r\necho 2.1.301\r\n",
+            "#!/bin/sh\necho '2.1.301'\n",
+        );
+        let detected = vec![DetectedCliTool {
+            tool: LocalCliTool::Claude,
+            label: "Claude Code",
+            available: true,
+            source: DetectedCliSource::EditorPlugin,
+            source_detail: Some("VS Code".into()),
+            executable: Some(plugin_bin.to_string_lossy().into_owned()),
+            custom_path: None,
+            custom_path_error: None,
+            editor_settings_path: None,
+        }];
+        let protected = protected_cli_write_paths_with_detected(&BTreeMap::new(), &detected);
+        assert!(
+            super::super::access::protected_path(&plugin_bin, &protected),
+            "editor plugin binary must be write-protected"
+        );
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn redact_sensitive_tail_hides_inherited_secret() {
+        let redacted = redact_sensitive_tail(
+            Some("using key sk-super-secret-123 to connect".into()),
+            &["sk-super-secret-123".into()],
+        );
+        assert_eq!(redacted.as_deref(), Some("using key [redacted] to connect"));
     }
 }

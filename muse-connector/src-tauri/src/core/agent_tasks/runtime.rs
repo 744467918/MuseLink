@@ -344,6 +344,7 @@ pub struct QueuedAutoDispatchCandidate {
     pub last_change_seq: u64,
     pub title: String,
     pub cwd: PathBuf,
+    pub timeout_sec: u64,
 }
 
 impl AgentTaskRuntime {
@@ -860,6 +861,18 @@ impl AgentTaskRuntime {
             .is_some_and(|t| !st.is_effectively_archived(t) && t.status == AgentTaskStatus::Queued)
     }
 
+    /// 任务已被认领进入 Planning/Running，但尚未提交方案、未提问澄清、未提交结果（用于检测无头 CLI soft-deny 退出码 0 滞留）。
+    pub fn is_task_claimed_without_submission(&self, task_id: &str) -> bool {
+        let st = self.state.lock().unwrap();
+        st.tasks.get(task_id).is_some_and(|t| {
+            !st.is_effectively_archived(t)
+                && matches!(
+                    t.status,
+                    AgentTaskStatus::Claimed | AgentTaskStatus::Planning | AgentTaskStatus::Running
+                )
+        })
+    }
+
     pub fn attention_counts(&self) -> (usize, usize) {
         let st = self.current_state();
         if !st.enabled {
@@ -1063,6 +1076,7 @@ impl AgentTaskRuntime {
                         last_change_seq: t.last_change_seq,
                         title: t.spec.title.clone(),
                         cwd,
+                        timeout_sec: t.spec.timeout_sec,
                     },
                 )
             })
