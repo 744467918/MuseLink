@@ -307,9 +307,6 @@ export function LocalMcpPage({
   const autoRunTool: LocalCliTool | null =
     cliRunner?.auto_run_tool ?? availableCliTools[0]?.tool ?? null;
   const cliPermissionMode: CliPermissionMode = cliRunner?.permission_mode ?? "workspace_auto";
-  const claudeEditorPlugin = detectedCliTools.find(
-    (item) => item.tool === "claude" && item.source === "editor_plugin" && item.available,
-  );
   const isWindows = snapshot.platform === "windows";
   const hasBrokenCustomCliPath = detectedCliTools.some((item) => Boolean(item.custom_path_error));
   const hasAnyCustomCliPath = detectedCliTools.some((item) => Boolean(item.custom_path));
@@ -873,13 +870,16 @@ export function LocalMcpPage({
                     <p className="text-xs leading-[18px] text-muted-foreground">
                       {t("控制 Muse 派发的新任务是否先经确认（桌面端或手机远程审批页均可放行）；设为直接接收后将直接进入待接取队列。")}
                       {inboxMode === "strict_approval" && !snapshot.remote_approval.enabled && onOpenRemoteApproval ? (
-                        <button
-                          type="button"
-                          onClick={onOpenRemoteApproval}
-                          className="ml-1.5 inline cursor-pointer font-medium text-link-accent hover:underline"
-                        >
-                          {t("开启手机远程审批 →")}
-                        </button>
+                        <>
+                          {" "}
+                          <button
+                            type="button"
+                            onClick={onOpenRemoteApproval}
+                            className="inline cursor-pointer font-medium text-link-accent hover:underline"
+                          >
+                            {t("开启手机远程审批 →")}
+                          </button>
+                        </>
                       ) : null}
                     </p>
                   </div>
@@ -1240,21 +1240,6 @@ export function LocalMcpPage({
                           </SelectContent>
                         </Select>
                       </div>
-
-                      {claudeEditorPlugin ? (
-                        <p className="text-[11px] leading-relaxed text-muted-foreground">
-                          {t(
-                            "检测到 {0} 插件版 Claude Code：若 ~/.claude/settings.json 未配置对应项，将在拉起时仅通过本机内存继承白名单环境变量与模型，绝不落盘或写入日志。",
-                            claudeEditorPlugin.source_detail ?? "VS Code",
-                          )}
-                        </p>
-                      ) : null}
-
-                      <p className="text-[11px] leading-relaxed text-muted-foreground">
-                        {t(
-                          "托管执行使用你本机 CLI 的账号与额度，MuseLink 仅负责确认入箱、独立副本隔离、进程治理与结果验收。",
-                        )}
-                      </p>
                     </div>
                   ) : null}
                 </div>

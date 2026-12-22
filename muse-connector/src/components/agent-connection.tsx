@@ -869,7 +869,7 @@ export default function AgentConnection({
                               {caps.length > 0 ? caps.join(" · ") : t("无可用操作")}
                             </span>
                             <span>·</span>
-                            <span className={!token.roots && globalFullDisk ? "font-medium text-status-warning" : undefined}>
+                            <span>
                               {token.roots
                                 ? t("限定 {0} 个目录", token.roots.length)
                                 : globalScopeLabel}
