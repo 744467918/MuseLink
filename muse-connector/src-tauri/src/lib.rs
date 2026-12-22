@@ -54,7 +54,6 @@ fn send_macos_prompt_notification(
             id,
             title: language.product_name().to_owned(),
             body: body.to_owned(),
-            detail: None,
             avatar: notifications::NotificationAvatar::Muse,
             long_duration: true,
             action: notifications::NotificationAction::FocusMain,

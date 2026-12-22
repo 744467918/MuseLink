@@ -820,7 +820,6 @@ fn send_update_notification(
             id: UPDATE_NOTIFICATION_ID,
             title,
             body,
-            detail: None,
             avatar: crate::notifications::NotificationAvatar::MuseLink,
             long_duration: false,
             action: crate::notifications::NotificationAction::OpenUpdatePrompt,

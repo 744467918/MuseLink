@@ -183,7 +183,6 @@ pub(crate) struct NotificationPayload {
     pub id: i32,
     pub title: String,
     pub body: String,
-    pub detail: Option<String>,
     pub avatar: NotificationAvatar,
     pub long_duration: bool,
     pub action: NotificationAction,
@@ -360,23 +359,14 @@ pub(crate) fn send(app: &AppHandle, payload: NotificationPayload) {
     }
 }
 
-fn format_plugin_body(body: &str, detail: Option<&str>) -> String {
-    match detail.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(extra) if !body.trim().is_empty() => format!("{body}\n{extra}"),
-        Some(extra) => extra.to_owned(),
-        None => body.to_owned(),
-    }
-}
-
 fn send_plugin(app: &AppHandle, payload: &NotificationPayload) {
-    let combined_body = format_plugin_body(&payload.body, payload.detail.as_deref());
     #[allow(unused_mut)]
     let mut builder = app
         .notification()
         .builder()
         .id(payload.id)
         .title(&payload.title)
-        .body(&combined_body);
+        .body(&payload.body);
     #[cfg(all(unix, not(target_os = "macos")))]
     if let Some(icon_path) = resolve_avatar_path(payload.avatar, false)
         && let Some(path_str) = icon_path.to_str()
@@ -409,15 +399,6 @@ fn send_windows(app: &AppHandle, payload: NotificationPayload) {
             } else {
                 Duration::Short
             });
-
-        if let Some(detail) = payload
-            .detail
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            toast = toast.text2(detail);
-        }
 
         if let Some(path) = icon_path.as_deref() {
             toast = toast.icon(path, IconCrop::Square, payload.avatar.alt_text());
@@ -554,20 +535,6 @@ fn with_short_code(short_code: Option<&str>, heading: &str) -> String {
     }
 }
 
-fn join_meta_parts(parts: &[Option<&str>]) -> Option<String> {
-    let kept: Vec<&str> = parts
-        .iter()
-        .flatten()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if kept.is_empty() {
-        None
-    } else {
-        Some(kept.join(" · "))
-    }
-}
-
 fn endpoint_agent_info(endpoint: &TaskEndpoint) -> (Option<&str>, Option<&str>) {
     match endpoint {
         TaskEndpoint::Agent {
@@ -598,29 +565,7 @@ fn avatar_for_task_worker(
     fallback
 }
 
-fn worker_display_label(task: &TaskDetailView) -> Option<&str> {
-    task.worker
-        .as_ref()
-        .and_then(|w| {
-            w.worker_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    let kind = w.worker_kind.trim();
-                    (!kind.is_empty()).then_some(kind)
-                })
-        })
-        .or_else(|| {
-            let (kind, label) = endpoint_agent_info(&task.from);
-            label
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| kind.map(str::trim).filter(|s| !s.is_empty()))
-        })
-}
-
-/// 构造入箱审批系统通知：区分正/反向交接，匹配来源头像（Muse 或发起方 Agent）并补齐短编号与工作区元信息。
+/// 构造入箱审批系统通知：区分正/反向交接，匹配来源头像（Muse 或发起方 Agent），保持极简两层结构。
 pub(crate) fn build_approval_notification(
     lang: Language,
     approval: &TaskApprovalView,
@@ -643,30 +588,17 @@ pub(crate) fn build_approval_notification(
     };
     let title = with_short_code(approval.short_code.as_deref(), heading);
     let body = single_line_preview(&approval.title, 120);
-    let (avatar, detail) = if is_reverse {
+    let avatar = if is_reverse {
         let (kind, label) = endpoint_agent_info(&approval.from);
-        let agent_name = label
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| kind.map(str::trim).filter(|s| !s.is_empty()));
-        let target = approval.token_label.trim();
-        let detail = match (agent_name, !target.is_empty()) {
-            (Some(a), true) => Some(format!("{a} → {target}")),
-            (Some(a), false) => Some(a.to_owned()),
-            (None, true) => Some(target.to_owned()),
-            (None, false) => None,
-        };
-        (NotificationAvatar::from_agent(kind, label), detail)
+        NotificationAvatar::from_agent(kind, label)
     } else {
-        let detail = join_meta_parts(&[Some(&approval.token_label), Some(&approval.root)]);
-        (NotificationAvatar::Muse, detail)
+        NotificationAvatar::Muse
     };
 
     NotificationPayload {
         id: AGENT_TASK_NOTIFICATION_ID,
         title,
         body,
-        detail,
         avatar,
         long_duration: true,
         action: NotificationAction::OpenTasks {
@@ -747,17 +679,16 @@ impl TaskNotificationTracker {
                         "Muse가 실패 결과를 반환했습니다",
                     ),
                 };
-                let summary = single_line_preview(&result.summary, 100);
-                let detail = if summary.is_empty() {
-                    join_meta_parts(&[Some(&task.token_label)])
+                let summary = single_line_preview(&result.summary, 120);
+                let body = if summary.is_empty() {
+                    single_line_preview(&task.spec.title, 120)
                 } else {
-                    Some(summary)
+                    summary
                 };
                 notifications.push(NotificationPayload {
                     id: AGENT_TASK_NOTIFICATION_ID,
                     title: with_short_code(task.short_code.as_deref(), heading),
-                    body: single_line_preview(&task.spec.title, 120),
-                    detail,
+                    body,
                     avatar: NotificationAvatar::Muse,
                     long_duration: true,
                     action: NotificationAction::OpenTasks {
@@ -791,10 +722,6 @@ impl TaskNotificationTracker {
                         id: AGENT_TASK_NOTIFICATION_ID,
                         title: with_short_code(task.short_code.as_deref(), heading),
                         body: single_line_preview(&task.spec.title, 120),
-                        detail: join_meta_parts(&[
-                            worker_display_label(task),
-                            Some(&task.spec.root),
-                        ]),
                         avatar: avatar_for_task_worker(task, NotificationAvatar::Mcp),
                         long_duration: true,
                         action: NotificationAction::OpenTasks {
@@ -809,25 +736,18 @@ impl TaskNotificationTracker {
                         "エージェントが回答を待っています",
                         "에이전트가 답변을 기다리고 있습니다",
                     );
-                    let question = task
+                    let body = task
                         .clarifications
                         .iter()
                         .rev()
                         .find(|q| q.answer.is_none())
                         .map(|q| single_line_preview(&q.question, 120))
-                        .filter(|s| !s.is_empty());
-                    let (body, detail) = match question {
-                        Some(q) => (q, Some(single_line_preview(&task.spec.title, 100))),
-                        None => (
-                            single_line_preview(&task.spec.title, 120),
-                            join_meta_parts(&[worker_display_label(task)]),
-                        ),
-                    };
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| single_line_preview(&task.spec.title, 120));
                     notifications.push(NotificationPayload {
                         id: AGENT_TASK_NOTIFICATION_ID,
                         title: with_short_code(task.short_code.as_deref(), heading),
                         body,
-                        detail,
                         avatar: avatar_for_task_worker(task, NotificationAvatar::Mcp),
                         long_duration: true,
                         action: NotificationAction::OpenTasks {
@@ -846,10 +766,6 @@ impl TaskNotificationTracker {
                         id: AGENT_TASK_NOTIFICATION_ID,
                         title: with_short_code(task.short_code.as_deref(), heading),
                         body: single_line_preview(&task.spec.title, 120),
-                        detail: join_meta_parts(&[
-                            worker_display_label(task),
-                            Some(&task.spec.root),
-                        ]),
                         avatar: avatar_for_task_worker(task, NotificationAvatar::Mcp),
                         long_duration: true,
                         action: NotificationAction::OpenTasks {
@@ -880,17 +796,10 @@ impl TaskNotificationTracker {
                             "작업 실행에 실패했습니다",
                         ),
                     };
-                    let reason = task
-                        .terminal_reason
-                        .as_deref()
-                        .map(|r| single_line_preview(r, 100))
-                        .filter(|s| !s.is_empty());
-                    let detail = reason.or_else(|| join_meta_parts(&[worker_display_label(task)]));
                     notifications.push(NotificationPayload {
                         id: AGENT_TASK_NOTIFICATION_ID,
                         title: with_short_code(task.short_code.as_deref(), heading),
                         body: single_line_preview(&task.spec.title, 120),
-                        detail,
                         avatar: avatar_for_task_worker(task, NotificationAvatar::MuseLink),
                         long_duration: true,
                         action: NotificationAction::OpenTasks {
@@ -985,16 +894,6 @@ mod tests {
         assert_eq!(windows_aumid(false), PROD_AUMID);
         assert_eq!(windows_aumid(true), DEV_AUMID);
         assert_ne!(windows_aumid(false), windows_aumid(true));
-    }
-
-    #[test]
-    fn format_plugin_body_combines_optional_detail_cleanly() {
-        assert_eq!(format_plugin_body("Title", None), "Title");
-        assert_eq!(format_plugin_body("Title", Some("   ")), "Title");
-        assert_eq!(
-            format_plugin_body("Title", Some("Muse · repo")),
-            "Title\nMuse · repo"
-        );
     }
 
     #[test]
@@ -1142,7 +1041,7 @@ mod tests {
         let emitted = tracker.collect_transitions(Language::English, std::slice::from_ref(&t1));
         assert_eq!(emitted.len(), 1);
         assert_eq!(emitted[0].avatar, NotificationAvatar::Muse);
-        assert_eq!(emitted[0].detail.as_deref(), Some("All checks passed."));
+        assert_eq!(emitted[0].body, "All checks passed.");
     }
 
     #[cfg(windows)]
