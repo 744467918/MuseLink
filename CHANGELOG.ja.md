@@ -19,6 +19,8 @@
   - `core/cli_runner.rs::run_managed_cli` に独立した `tokio::select!` タイムアウト分岐を追加し、`service.rs` へトークン緊急無効化によるプロセスツリー停止および受領済み `agy` ソフト拒否（終了コード `0`）の結合テストを拡充。`src/lib/cli-tools.ts` を新設し、`local-mcp-card.tsx`・`task-detail.tsx`・`tasks.tsx`・`lib.rs::pick_executable` と 4 言語 UI 文言を同期しました。
 - **ファイルアクセス範囲の可視性向上と遠隔承認フローの表記統一**：「接続」画面のトークン一覧で実際の全体範囲（フォルダー数またはディスク全体）をそのまま表示し、初回セットアップでディスク全体アクセスを保存する際の確認ダイアログと実行ログ記録を追加しました。あわせて遠隔承認コンソールとデスクトップの「権限」「Agent に接続」画面でコマンド自動実行と連携タスク承認の境界を明確化し、未設定時はタスク確認設定からワンクリックで遠隔承認画面へ移動できるようにしています。
   - `agent-connection.tsx` で全体範囲トークンの表記を実フォルダー数または `ディスク全体` に置き換え、`file-access-panel.tsx` に初回ディスク全体保存時の `confirm` 確認、`service.rs::save_file_access_edit` に範囲変更ログ記録（ディスク全体化・拡張時は `warn`）を追加。`remote_approval_assets/app.js`・`roots.tsx`・`local-mcp-card.tsx`・`App.tsx`・4 言語 `messages.ts` の表記を統一しました。
+- **ファイルアクセス 403 拒否時の PC 側内部診断ログを追加**（[#67](https://github.com/Aenvo/MuseLink/issues/67) の調査支援）：外部への HTTP レスポンスは従来どおり統一の `403 "file access denied"` を維持しつつ（パス存在推測を防止）、PC ローカルのログに拒否理由コード・クエリ文字列の有無・安全に切り詰めた `root`/`path` 概要を記録し、セッション間差異やエンコード起因の 403 を即座に特定できるようにしました。
+  - `core/api.rs::resolve_file_request` に `log_file_access_denied` を組み込み、ローカル専用の `RuntimeLogCategory::Internal` チャンネルへ `endpoint`・`op`・`reason`（`unknown_root` / `not_authorized` / `protected_path` / `reparse_point` / `legacy_policy`）・`has_query`・`token_id` および切り詰め済み `root`/`path` を記録（`/agent/v1/logs` には非公開）し、回帰単体テストを追加しました。
 
 ### 修正
 - **管理下 CLI が独立コピー作成前に主リポジトリで起動していた隔離漏れを修正し、主リポジトリへの意図しない書き込み検知と UI 表示崩れを解消**：Claude Code・Codex・Antigravity を起動する前にタスク専用の独立 Git Worktree を事前作成するよう改め、自動編集やサンドボックスの書き込み境界が主リポジトリではなく独立コピーへ直接適用されるようにしました。あわせて Claude のワンクリック MCP 登録コマンドを `--scope user` に更新し、独立コピー外で主リポジトリが変更された場合の納品時ドリフト警告を追加するとともに、英語／韓国語の実行権限ドロップダウン文字切れおよび右下トーストによる固定アクションボタンの重なりを修正しました。

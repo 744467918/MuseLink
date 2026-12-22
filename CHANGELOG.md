@@ -19,6 +19,8 @@
   - 在 `core/cli_runner.rs` 的 `run_managed_cli` 中以独立 `tokio::select!` 分支加入认领前超时与总运行硬超时，并通过 `service.rs` 补齐紧急停用令牌杀树与已认领 `soft-deny` 退出码 `0` 集成回归测试；前端新增 `src/lib/cli-tools.ts`，统一清理 `local-mcp-card.tsx`、`task-detail.tsx`、`tasks.tsx` 与 `lib.rs::pick_executable` 中的硬编码分支，同步更新中、英、日、韩四语文案。
 - **提升文件授权范围可见性并理顺远程审批主流程表述**：在「连接」页令牌列表中直接显示实际全局范围（区分具体文件夹数量或整机磁盘），首次启用整机磁盘保存时增加二次确认并在运行日志中留痕；同时将跨设备远程审批网页与桌面端「权限」「连接 Agent」页的命令/协作任务审批边界表述对齐，未开启手机远程审批时可在任务确认方式处一键直达开启。
   - 在 `agent-connection.tsx` 中将未限目录令牌的全局范围摘要直接替换为实际文件夹数或 `整机磁盘`；在 `file-access-panel.tsx` 补齐首次保存整机磁盘时的 `confirm` 确认，并在 `service.rs::save_file_access_edit` 中记录授权模式与范围变更运行日志（切入或扩大至整机磁盘记 `warn`）；在 `remote_approval_assets/app.js`、`roots.tsx`、`local-mcp-card.tsx`、`App.tsx` 与四语 `messages.ts` 同步对齐远程审批副标题、空态监听提示与「允许 Muse 自动执行命令」命名。
+- **补充文件访问 403 拒绝时的 PC 端内部诊断日志**（关联排查 [#67](https://github.com/Aenvo/MuseLink/issues/67)）：保持对外 HTTP 响应仍为统一 `403 "file access denied"`（不向远端暴露路径存在性）的同时，现在会在 PC 本地日志中记录拒绝原因码、是否收到查询串及截断后的 `root`/`path` 摘要，方便快速定位跨会话或编码异常引发的 403 问题。
+  - 在 `core/api.rs::resolve_file_request` 中接入 `log_file_access_denied`，经仅本机可见的 `RuntimeLogCategory::Internal` 通道记录 `endpoint`、`op`、`reason`（`unknown_root` / `not_authorized` / `protected_path` / `reparse_point` / `legacy_policy`）、`has_query`、`token_id` 与安全截断后的 `root`/`path`，确保不通过 `/agent/v1/logs` 回传给远端 Agent，并补充回归单测验证。
 
 ### 修复
 - **修复托管 CLI 在隔离副本创建前以主仓库启动导致的权限隔离失效，并新增主仓库意外改动检测**：现在在拉起 Claude Code、Codex 或 Antigravity 前会先幂等预创建本次任务的独立 Git 副本，使工具从启动起即在独立副本内执行与受限编辑，避免将写边界锁定在原项目主仓库；同时将 Claude 一键接入命令更新为用户级 `--scope user`，并在交付验收时额外比对原仓库是否出现意外写入并弹出警示，一并修复英文/韩文运行权限下拉文字截断与右下角通知提示遮挡底部操作按钮的问题。

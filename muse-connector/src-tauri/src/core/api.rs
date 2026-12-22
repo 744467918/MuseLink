@@ -38,8 +38,8 @@ use super::agent_tasks::{
 };
 use super::agent_tokens::{AgentPrincipal, IdentityUpdateError};
 use super::audit::{
-    AgentLogKind, Audit, AuditEntry, DEFAULT_AGENT_LOGS_LIMIT, MAX_AGENT_LOGS_LIMIT, now_iso,
-    query_agent_logs,
+    AgentLogKind, Audit, AuditEntry, DEFAULT_AGENT_LOGS_LIMIT, MAX_AGENT_LOGS_LIMIT,
+    RuntimeLogCategory, now_iso, query_agent_logs,
 };
 use super::config::BridgeConfig;
 use super::exec_policy::ExecRequest;
@@ -3132,6 +3132,49 @@ fn reject_read_only(
     }
 }
 
+fn truncate_diag_preview(raw: &str, max_chars: usize) -> String {
+    let mut iter = raw.char_indices();
+    let Some((cut_byte, _)) = iter.nth(max_chars) else {
+        return raw.to_owned();
+    };
+    let dropped = 1 + iter.count();
+    format!("{}...[+{dropped}]", &raw[..cut_byte])
+}
+
+fn log_file_access_denied(
+    state: &ApiState,
+    parts: &axum::http::request::Parts,
+    reason_code: &'static str,
+    operation: Operation,
+    root: &str,
+    relative: &str,
+    token_id: Option<&str>,
+) {
+    let Some(logs) = state.runtime_logs() else {
+        return;
+    };
+    let endpoint = parts
+        .extensions
+        .get::<OriginalUri>()
+        .map_or(parts.uri.path(), |original| original.0.path());
+    let op_str = match operation {
+        Operation::Search => "search",
+        Operation::Read => "read",
+        Operation::Write => "write",
+    };
+    let has_query = parts.uri.query().is_some_and(|q| !q.is_empty());
+    let root_preview = truncate_diag_preview(root, 128);
+    let path_preview = truncate_diag_preview(relative, 240);
+    let token_part = token_id.unwrap_or("legacy");
+    logs.runtime_event(
+        RuntimeLogCategory::Internal,
+        "warning",
+        &format!(
+            "file access denied (403): endpoint={endpoint} op={op_str} reason={reason_code} has_query={has_query} token={token_part} root={root_preview:?} path={path_preview:?}"
+        ),
+    );
+}
+
 fn resolve_file_request(
     state: &ApiState,
     parts: &axum::http::request::Parts,
@@ -3153,8 +3196,27 @@ fn resolve_file_request(
             });
         match result {
             Err(
-                ERR_NOT_AUTHORIZED | ERR_PROTECTED | ERR_REPARSE | path_guard::ERR_UNKNOWN_ROOT,
+                reason @ (ERR_NOT_AUTHORIZED
+                | ERR_PROTECTED
+                | ERR_REPARSE
+                | path_guard::ERR_UNKNOWN_ROOT),
             ) => {
+                let reason_code = match reason {
+                    ERR_NOT_AUTHORIZED => "not_authorized",
+                    ERR_PROTECTED => "protected_path",
+                    ERR_REPARSE => "reparse_point",
+                    path_guard::ERR_UNKNOWN_ROOT => "unknown_root",
+                    _ => "denied",
+                };
+                log_file_access_denied(
+                    state,
+                    parts,
+                    reason_code,
+                    operation,
+                    root,
+                    relative,
+                    Some(&principal.token_id),
+                );
                 return Err(access_denied(state, parts));
             }
             Err(path_guard::ERR_ROOT_UNAVAILABLE) => {
@@ -3182,6 +3244,15 @@ fn resolve_file_request(
             .as_ref()
             .is_ok_and(|path| !state.permits_target(&path.path, writing))
         {
+            log_file_access_denied(
+                state,
+                parts,
+                "legacy_policy",
+                operation,
+                root,
+                relative,
+                None,
+            );
             return Err(access_denied(state, parts));
         }
         result
@@ -7880,5 +7951,186 @@ mod tests {
         assert_eq!(recent[0]["outcome"], "completed");
         assert_eq!(recent[0]["summary"], "All done");
         assert_eq!(recent[0]["summary_truncated"], false);
+    }
+
+    #[tokio::test]
+    async fn agent_file_access_denied_records_internal_diagnostic_without_exposing_to_agent_logs() {
+        use super::super::access::{AccessPolicy, GrantScope, ScopeMode};
+        use super::super::access_runtime::AccessRuntime;
+        use super::super::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+        use super::super::audit::Audit;
+        use crate::profile::{ProfileKind, RuntimeProfile};
+
+        let e = setup(false, default_opts());
+        let home = std::env::temp_dir().join(format!("muse-403-diag-{}", token::generate()));
+        let work = home.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("hello.txt"), "hi").unwrap();
+
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        };
+        let (access, err) = AccessRuntime::open(&profile);
+        assert!(err.is_none());
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [("work".into(), work)].into(),
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            ..Default::default()
+        };
+        access.validate(&policy).unwrap();
+        access.save(policy, false).unwrap();
+        e.state.attach_access(access.clone());
+
+        let runtime_logs = Arc::new(Audit::runtime(home.join("server.log")));
+        e.state.attach_runtime_logs(runtime_logs.clone());
+
+        let tok_read_logs = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "reader".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: false,
+                        exec: false,
+                        agent_tasks: false,
+                    },
+                    agent_task_inbox_mode: Default::default(),
+                    roots: None,
+                },
+                false,
+                |s| {
+                    e.state.audit().protect_secret(s);
+                    runtime_logs.protect_secret(s);
+                },
+            )
+            .unwrap();
+        let tok_no_read = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "no-read".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: false,
+                        write: true,
+                        exec: false,
+                        agent_tasks: false,
+                    },
+                    agent_task_inbox_mode: Default::default(),
+                    roots: None,
+                },
+                false,
+                |s| {
+                    e.state.audit().protect_secret(s);
+                    runtime_logs.protect_secret(s);
+                },
+            )
+            .unwrap();
+
+        // 1. GET /agent/v1/list with missing query string -> 403 + internal diagnostic with has_query=false & unknown_root
+        let (code, body, _) = call(
+            &e.app,
+            "GET",
+            "/agent/v1/list",
+            Some(&tok_read_logs.secret),
+            "",
+        )
+        .await;
+        assert_eq!(code, 403);
+        assert_eq!(body, json!({"error": "file access denied"}));
+
+        // 2. GET /agent/v1/read with unknown root -> 403 + internal diagnostic with has_query=true & received root/path
+        let (code, body, _) = call(
+            &e.app,
+            "GET",
+            "/agent/v1/read?root=missing&path=sub/file.md",
+            Some(&tok_read_logs.secret),
+            "",
+        )
+        .await;
+        assert_eq!(code, 403);
+        assert_eq!(body, json!({"error": "file access denied"}));
+
+        // 3. GET /agent/v1/read with token lacking read scope -> 403 + internal diagnostic with not_authorized
+        let (code, body, _) = call(
+            &e.app,
+            "GET",
+            "/agent/v1/read?root=work&path=hello.txt",
+            Some(&tok_no_read.secret),
+            "",
+        )
+        .await;
+        assert_eq!(code, 403);
+        assert_eq!(body, json!({"error": "file access denied"}));
+
+        // Verify PC-local internal runtime logs captured all 3 reasons and received parameters.
+        let batch = runtime_logs.recent(None, 20);
+        let messages: Vec<String> = batch
+            .entries
+            .iter()
+            .filter_map(|rec| {
+                let v: Value = serde_json::from_str(&rec.text).ok()?;
+                if v.get("category").and_then(Value::as_str) == Some("internal")
+                    && v.get("level").and_then(Value::as_str) == Some("warning")
+                {
+                    v.get("message").and_then(Value::as_str).map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            messages.iter().any(|m| {
+                m.contains("endpoint=/agent/v1/list")
+                    && m.contains("op=read")
+                    && m.contains("reason=unknown_root")
+                    && m.contains("has_query=false")
+                    && m.contains(&format!("token={}", tok_read_logs.token.id))
+                    && m.contains("root=\"\"")
+            }),
+            "missing empty-query diagnostic in internal logs: {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| {
+                m.contains("endpoint=/agent/v1/read")
+                    && m.contains("reason=unknown_root")
+                    && m.contains("has_query=true")
+                    && m.contains("root=\"missing\"")
+                    && m.contains("path=\"sub/file.md\"")
+            }),
+            "missing unknown-root diagnostic in internal logs: {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| {
+                m.contains("endpoint=/agent/v1/read")
+                    && m.contains("reason=not_authorized")
+                    && m.contains(&format!("token={}", tok_no_read.token.id))
+                    && m.contains("root=\"work\"")
+                    && m.contains("path=\"hello.txt\"")
+            }),
+            "missing not-authorized diagnostic in internal logs: {messages:?}"
+        );
+
+        // Verify /agent/v1/logs NEVER leaks Internal runtime diagnostics to remote agents.
+        let (code, agent_logs_body, _) = call(
+            &e.app,
+            "GET",
+            "/agent/v1/logs?kind=all&limit=50",
+            Some(&tok_read_logs.secret),
+            "",
+        )
+        .await;
+        assert_eq!(code, 200);
+        let serialized = agent_logs_body.to_string();
+        assert!(!serialized.contains("unknown_root"));
+        assert!(!serialized.contains("not_authorized"));
+        assert!(!serialized.contains("has_query="));
+
+        let _ = std::fs::remove_dir_all(home);
     }
 }
