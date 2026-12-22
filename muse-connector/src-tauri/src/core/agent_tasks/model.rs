@@ -1046,7 +1046,6 @@ pub(crate) fn is_decision_event(kind: &str) -> bool {
             | "assistant_advised"
     )
 }
-
 pub(crate) fn deserialize_max_handoffs<'de, D>(deserializer: D) -> Result<u32, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1113,6 +1112,8 @@ pub struct TaskRecord {
     pub space_id: String,
     pub token_id: String,
     pub token_label: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub token_rotation_epoch: u64,
     pub spec: TaskSpec,
     pub spec_hash: String,
     pub status: AgentTaskStatus,
@@ -1230,6 +1231,34 @@ pub struct TaskApprovalView {
     pub require_plan_review: bool,
     pub created_at: String,
     pub expires_in_sec: u64,
+}
+
+/// 已确认发送、等待 Muse 签收的反向交接（供远程审批台与 MuseDisplay 提示用户提醒 Muse）。
+#[derive(Debug, Clone, Serialize)]
+pub struct MuseHandoffNoticeView {
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_code: Option<String>,
+    pub title: String,
+    pub token_id: String,
+    pub token_label: String,
+    pub to: TaskEndpoint,
+    pub created_at: String,
+}
+
+/// 最近由 Muse 交回结果的反向交接（供远程审批台与 MuseDisplay 提示用户结果已返回）。
+#[derive(Debug, Clone, Serialize)]
+pub struct MuseResultNoticeView {
+    pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_code: Option<String>,
+    pub title: String,
+    pub token_id: String,
+    pub token_label: String,
+    pub outcome: MuseResultOutcome,
+    pub summary: String,
+    pub summary_truncated: bool,
+    pub submitted_at: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

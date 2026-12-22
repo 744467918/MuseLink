@@ -368,6 +368,11 @@ fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice
         )
     };
 
+    let (pending_task_approvals, awaiting_muse_handoffs, recent_muse_results) = state
+        .agent_tasks()
+        .map(|t| t.remote_approval_views())
+        .unwrap_or_default();
+
     json!({
         "authenticated": true,
         "device": {
@@ -388,10 +393,9 @@ fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice
         "revision": revision,
         "server_now_ms": views.server_now_ms,
         "pending_approvals": views.pending_approvals,
-        "pending_task_approvals": state
-            .agent_tasks()
-            .map(|t| t.pending_approvals())
-            .unwrap_or_default(),
+        "pending_task_approvals": pending_task_approvals,
+        "awaiting_muse_handoffs": awaiting_muse_handoffs,
+        "recent_muse_results": recent_muse_results,
         "timed_grants": views.timed_grants,
         "sessions": views.sessions,
         "tokens": tokens,
