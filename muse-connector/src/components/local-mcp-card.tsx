@@ -19,6 +19,7 @@ import { toast } from "sonner";
 import { useLanguage, type Language, type Translate } from "@/lib/i18n";
 import { CopyLabel } from "@/components/copy-label";
 import { AgentBrandLogo } from "@/components/tasks/brand-logos";
+import { ModelDefaults } from "@/components/tasks/cli-model";
 import { cliToolMeta } from "@/lib/cli-tools";
 import type { Confirmation } from "@/components/feedback";
 import { Badge } from "@/components/ui/badge";
@@ -423,13 +424,14 @@ export function LocalMcpPage({
     );
   };
 
+  const [modelRefresh, setModelRefresh] = useState(0);
   const refreshCliTools = () => {
     void bridge.run(
       t("正在检测本机工具"),
       "refresh_local_cli_tools",
       undefined,
       t("已完成本机工具检测"),
-    );
+    ).then(result => { if (result.ok) setModelRefresh(n => n + 1); });
   };
 
   const pickCliExecutable = async (tool: LocalCliTool) => {
@@ -1207,6 +1209,13 @@ export function LocalMcpPage({
                           </SelectContent>
                         </Select>
                       </div>
+
+                      <ModelDefaults
+                        bridge={bridge}
+                        tools={availableCliTools}
+                        primary={autoRunTool}
+                        refresh={modelRefresh}
+                      />
 
                       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
                         <div className="flex min-w-0 flex-1 flex-col gap-0.5">

@@ -1,3 +1,4 @@
+import { ModelHistory, modelSummary, type LaunchChoice } from "./cli-model";
 import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -60,7 +61,7 @@ import {
   isReverseHandoff,
   isTerminal,
   orderClarificationOptions,
-  statusMeta,
+  taskStatusMeta,
   trashCopy,
 } from "@/components/tasks/task-meta";
 import {
@@ -102,6 +103,9 @@ export function TaskDetail({
   defaultCliTool = null,
   cliRun = null,
   onRunWithCli,
+  onSelectModel,
+  savedModels,
+  nextRun,
   onStopCliRun,
   mcpClientsCount,
   hasRecentMcpClient,
@@ -145,7 +149,10 @@ export function TaskDetail({
   availableCliTools?: DetectedCliTool[];
   defaultCliTool?: LocalCliTool | null;
   cliRun?: CliRunView | null;
-  onRunWithCli?: (task: TaskDetailView, tool: LocalCliTool) => void;
+  onSelectModel: (choice: LaunchChoice) => void;
+  savedModels: Partial<Record<LocalCliTool, string>>;
+  nextRun: LaunchChoice | null;
+  onRunWithCli?: (task: TaskDetailView, tool: LocalCliTool, model?: string) => void;
   onStopCliRun?: (task: TaskDetailView) => void;
   mcpClientsCount?: number;
   hasRecentMcpClient?: boolean;
@@ -165,7 +172,7 @@ export function TaskDetail({
   const [troubleshootOpen, setTroubleshootOpen] = useState(false);
   const [troubleshootCopied, setTroubleshootCopied] = useState(false);
   const [rejectionCopied, setRejectionCopied] = useState(false);
-  const [cliMenuOpen, setCliMenuOpen] = useState(false);
+  const recordsRef = useRef<HTMLDetailsElement>(null);
   const [summaryExpanded, setSummaryExpanded] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [selectedClarification, setSelectedClarification] = useState<{
@@ -307,12 +314,8 @@ export function TaskDetail({
     );
   }
 
-  const rawMeta = statusMeta(t, task.status);
+  const meta = taskStatusMeta(t, task);
   const shortCodeLabel = formatTaskShortCode(task.short_code);
-  const isPendingHandoff = Boolean(task.previous_attempt && task.status === "queued");
-  const meta = isPendingHandoff
-    ? { label: t("待接手"), variant: "warning" as const, textClass: "text-status-warning" }
-    : rawMeta;
   const reverse = isReverseHandoff(task);
   const museLabel = formatEndpointLabel(t, reverse ? task.to : task.from, task.token_label);
   const showWaitingPickup =
@@ -333,6 +336,10 @@ export function TaskDetail({
   const isCanvas = mode === "canvas";
   const canArchive = isArchivable(task.status);
   const canRequeue = canRequeueTask(task);
+  const launches = task.cli_executions ?? [];
+  const lastLaunch = launches[launches.length - 1];
+  const showLaunchError = task.status === "queued" &&
+    (!lastLaunch || lastLaunch.handoff === (task.handoff_count ?? 0));
   const canPostMessage = !isTerminal(task.status) && task.status !== "awaiting_approval";
   const messages = task.messages ?? [];
   const approvalAcceptLabel = reverse ? t("确认发送") : t("确认任务");
@@ -506,8 +513,11 @@ export function TaskDetail({
     : workerLabel
       ? `${museLabel} → ${workerLabel}`
       : museLabel;
-  const subtitleText = shortProject ? `${routeText} · ${shortProject}` : routeText;
+  const model = modelSummary(task, t);
+  const history = (task.cli_executions?.length ?? 0) > 1;
+  const subtitleText = [routeText, model?.label, shortProject].filter(Boolean).join(" · ");
   const subtitleTitle = [
+    model?.title,
     task.task_id,
     task.effective_cwd || task.source_cwd,
     task.worker
@@ -516,6 +526,25 @@ export function TaskDetail({
   ]
     .filter(Boolean)
     .join(" · ");
+
+  const subtitle = (
+    <div className={cn("flex min-w-0 items-center gap-2 leading-snug text-muted-foreground", isCanvas ? "text-[11px]" : "text-xs")}>
+      <span className="min-w-0 truncate" title={subtitleTitle}>{subtitleText}</span>
+      {model || history ? (
+        <button type="button" title={model?.title}
+          className="shrink-0 cursor-pointer rounded text-link-accent hover:underline focus-visible:outline-2"
+          onClick={() => {
+            const records = recordsRef.current;
+            if (!records) return;
+            records.open = true;
+            records.querySelector("summary")?.focus({ preventScroll: true });
+            records.scrollIntoView({ block: "nearest" });
+          }}>
+          {history ? t("执行历史") : model?.switched ? t("模型已切换") : t("模型记录")}
+        </button>
+      ) : null}
+    </div>
+  );
 
   const formatMessageSender = (role: string, label: string) => {
     if (role === "user") return t("你");
@@ -550,7 +579,7 @@ export function TaskDetail({
       {upstreamDeps.length > 0 ? (
         <div className="flex flex-col gap-1.5">
           {upstreamDeps.map(({ id, record }) => {
-            const depMeta = record ? statusMeta(t, record.status) : null;
+            const depMeta = record ? taskStatusMeta(t, record) : null;
             return record && onSelectDependencyTask ? (
               <div
                 key={id}
@@ -1209,92 +1238,33 @@ export function TaskDetail({
         ) : null;
 
       if (primaryCliTool && onRunWithCli) {
+        const choice: LaunchChoice = nextRun ?? { tool: primaryCliTool.tool };
+        const tool = cliToolMeta(choice.tool);
+        const name = (choice.model ?? savedModels[choice.tool]) || t("跟随 CLI 默认");
+        const selection = tool.label + " · " + name;
+        const missing = !availableCliTools.some(item => item.tool === choice.tool);
         return (
-          <div className="flex flex-col gap-2">
+          <div className="flex min-w-0 flex-col gap-2">
             {mcpSetupHintBanner}
-            <div className={stickyRowClass}>
-              <span className="min-w-0 text-xs text-muted-foreground">
-                {task.previous_attempt
-                  ? t("可直接启动本机工具接续上次进度，或复制指令给其他 Agent")
-                  : t("可直接启动本机工具开始执行，或复制指令给其他 Agent")}
-              </span>
-              <div className={cn("flex flex-wrap items-center gap-2", !isCanvas && "shrink-0")}>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className={stickyBtnClass}
-                  onClick={() => void copyPickupPrompt()}
-                >
-                  {pickupCopied ? (
-                    <Check data-icon="inline-start" className="size-3.5" />
-                  ) : (
-                    <Copy data-icon="inline-start" className="size-3.5" />
-                  )}
-                  {pickupCopied ? t("已复制") : t("复制任务指令")}
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+              <Button size="sm" variant="ghost" className={stickyBtnClass} onClick={() => void copyPickupPrompt()}>
+                {pickupCopied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                {pickupCopied ? t("已复制") : t("复制任务指令")}
+              </Button>
+              <div className="flex min-w-0 max-w-full flex-1 basis-64 items-center justify-end gap-2">
+                <Button size="sm" variant="outline" disabled={busy} title={selection}
+                  aria-label={t("选择工具和模型") + " · " + selection}
+                  className={cn(stickyBtnClass, "min-w-0 max-w-72 shrink font-normal")}
+                  onClick={() => onSelectModel(choice)}>
+                  <AgentBrandLogo brand={tool.brand} className="size-3.5 shrink-0" />
+                  <span className="truncate">{selection}</span>
+                  <ChevronDown className="size-3.5 shrink-0" />
                 </Button>
-                {availableCliTools.length > 1 ? (
-                  <div className="inline-flex items-center">
-                    <Button
-                      size="sm"
-                      disabled={busy}
-                      className={cn(stickyBtnClass, "rounded-r-none")}
-                      onClick={() => onRunWithCli(task, primaryCliTool.tool)}
-                    >
-                      <Play data-icon="inline-start" className="size-3.5" />
-                      {t("立即执行（{0}）", primaryCliTool.label)}
-                    </Button>
-                    <Popover open={cliMenuOpen} onOpenChange={setCliMenuOpen}>
-                      <PopoverTrigger asChild>
-                        <Button
-                          size="sm"
-                          disabled={busy}
-                          aria-label={t("选择执行工具")}
-                          className={cn(
-                            stickyBtnClass,
-                            "rounded-l-none border-l border-primary-foreground/20 px-1.5",
-                          )}
-                        >
-                          <ChevronDown className="size-3.5" />
-                        </Button>
-                      </PopoverTrigger>
-                      <PopoverContent
-                        align="end"
-                        sideOffset={6}
-                        className="w-[180px] rounded-lg border-border bg-popover p-1.5"
-                      >
-                        <div className="flex flex-col gap-0.5 text-xs">
-                          {availableCliTools.map((item) => (
-                            <button
-                              key={item.tool}
-                              type="button"
-                              onClick={() => {
-                                setCliMenuOpen(false);
-                                onRunWithCli(task, item.tool);
-                              }}
-                              className="flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
-                            >
-                              <AgentBrandLogo
-                                brand={cliToolMeta(item.tool).brand}
-                                className="size-3.5 shrink-0"
-                              />
-                              <span>{t("用 {0} 执行", item.label)}</span>
-                            </button>
-                          ))}
-                        </div>
-                      </PopoverContent>
-                    </Popover>
-                  </div>
-                ) : (
-                  <Button
-                    size="sm"
-                    disabled={busy}
-                    className={stickyBtnClass}
-                    onClick={() => onRunWithCli(task, primaryCliTool.tool)}
-                  >
-                    <Play data-icon="inline-start" className="size-3.5" />
-                    {t("立即执行（{0}）", primaryCliTool.label)}
-                  </Button>
-                )}
+                <Button size="sm" disabled={busy || missing} className={stickyBtnClass}
+                  onClick={() => onRunWithCli(task, choice.tool, choice.model)}>
+                  <Play data-icon="inline-start" className="size-3.5" />
+                  {t("立即执行")}
+                </Button>
               </div>
             </div>
           </div>
@@ -1457,10 +1427,14 @@ export function TaskDetail({
         </div>
       );
     }
-    if (task.host_restarted_stale && !isTerminal(task.status) && canRequeue) {
+    if ((task.cli_interrupted || task.host_restarted_stale) && !isTerminal(task.status) && canRequeue) {
       return (
         <div className={stickyRowClass}>
-          <span className="text-xs text-status-warning">{t("应用或电脑曾重启，原 Agent 会话可能已断开")}</span>
+          <span role="status" className="text-xs text-status-warning">
+            {task.cli_interrupted
+              ? t("{0} 已退出，尚未提交结果。", workerLabel)
+              : t("应用或电脑曾重启，原 Agent 会话可能已断开")}
+          </span>
           <Button
             size="sm"
             variant="warning"
@@ -1469,7 +1443,7 @@ export function TaskDetail({
             onClick={() => onRequeue(task)}
           >
             <RotateCcw data-icon="inline-start" className="size-3.5" />
-            {t("更换 Agent 接手")}
+            {task.cli_interrupted ? t("重新开放接手") : t("更换 Agent 接手")}
           </Button>
         </div>
       );
@@ -1525,7 +1499,8 @@ export function TaskDetail({
 
   const stickyHasRequeue =
     canRequeue &&
-    ((task.host_restarted_stale && !isTerminal(task.status)) ||
+    (task.cli_interrupted ||
+      (task.host_restarted_stale && !isTerminal(task.status)) ||
       task.status === "running" ||
       task.status === "timed_out" ||
       task.status === "failed" ||
@@ -1653,15 +1628,14 @@ export function TaskDetail({
         </div>
       ) : null}
 
-      {cliRun?.state === "failed" && task.status === "queued" ? (
+      {cliRun?.state === "failed" && (task.cli_interrupted || showLaunchError) ? (
         <div className="flex flex-col gap-1.5 rounded-[10px] border border-status-error/40 bg-status-error/10 p-3 text-xs text-status-error">
           <span className="inline-flex items-center gap-1.5 font-medium">
             <AlertTriangle className="size-4 shrink-0" />
             <span>
-              {t(
-                "启动 {0} 执行未成功",
-                cliToolMeta(cliRun.tool).label,
-              )}
+              {task.cli_interrupted
+                ? t("执行进程异常")
+                : t("启动 {0} 执行未成功", cliToolMeta(cliRun.tool).label)}
             </span>
           </span>
           {cliRun.error ? (
@@ -1694,8 +1668,13 @@ export function TaskDetail({
             cliRun?.state === "starting" ||
             cliRun?.state === "running" ||
             cliRun?.state === "stopped";
+          const previousWorker = task.previous_attempt.worker?.worker_id;
+          const previousCliExited = previousWorker && launches.some(
+            (run) => run.claimed && run.finished_at && run.worker_id === previousWorker &&
+              run.handoff + 1 === task.handoff_count,
+          );
           const showExternalStopHint =
-            task.status === "queued" && !releasedByWorker && !managedCliHandled;
+            task.status === "queued" && !releasedByWorker && !managedCliHandled && !previousCliExited;
           const externalAgentLabel = getExternalAgentLabel(task);
           return (
             <div className="flex flex-col gap-2.5 rounded-[10px] border border-border bg-card/60 p-3 text-xs">
@@ -2084,7 +2063,7 @@ export function TaskDetail({
             {!isDependencyBlockedFocus && upstreamDeps.length > 0 ? (
               <div className="flex flex-wrap items-center gap-1.5">
                 {upstreamDeps.map(({ id, record }) => {
-                  const depMeta = record ? statusMeta(t, record.status) : null;
+                  const depMeta = record ? taskStatusMeta(t, record) : null;
                   return record && onSelectDependencyTask ? (
                     <button
                       key={id}
@@ -2124,16 +2103,17 @@ export function TaskDetail({
       ) : null}
 
       {/* 8. 事件时间线与工作区技术详情（默认折叠收纳） */}
-      {task.events.length > 0 || task.effective_cwd ? (
-        <details className="group rounded-[10px] border border-border/80 bg-card/40 px-3 py-2">
+      {task.events.length > 0 || task.effective_cwd || task.cli_executions?.length ? (
+        <details ref={recordsRef} className="group rounded-[10px] border border-border/80 bg-card/40 px-3 py-2">
           <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground">
             <span className="inline-flex items-center gap-1.5">
               <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
               {t("执行记录与目录")}
             </span>
-            <span className="text-[11px] tabular-nums opacity-75">{task.events.length}</span>
+            {task.events.length > 0 && <span className="text-[11px] tabular-nums opacity-75">{task.events.length}</span>}
           </summary>
           <div className="mt-2 flex flex-col gap-2 border-t border-border/60 pt-2 text-xs text-muted-foreground">
+            <ModelHistory task={task} />
             {task.effective_cwd ? (
               <div className="flex flex-col gap-0.5 rounded bg-muted/35 px-2 py-1.5 font-mono text-[11px]">
                 <span className="select-text break-all text-foreground/85">{task.effective_cwd}</span>
@@ -2235,12 +2215,7 @@ export function TaskDetail({
                 ) : null}
                 {task.spec.title}
               </h3>
-              <p
-                title={subtitleTitle}
-                className="truncate font-mono text-[11px] leading-snug text-muted-foreground"
-              >
-                {subtitleText}
-              </p>
+              {subtitle}
             </div>
             {bodyContent}
           </div>
@@ -2358,12 +2333,7 @@ export function TaskDetail({
                 </Badge>
               ) : null}
             </div>
-            <p
-              title={subtitleTitle}
-              className="truncate font-mono text-xs leading-snug text-muted-foreground"
-            >
-              {subtitleText}
-            </p>
+            {subtitle}
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             {canRequeue && !stickyHasRequeue ? (

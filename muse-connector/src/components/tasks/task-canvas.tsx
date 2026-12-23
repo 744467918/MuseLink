@@ -1,3 +1,4 @@
+import { ModelLabel } from "./cli-model";
 import {
   useCallback,
   useEffect,
@@ -30,7 +31,7 @@ import {
   formatTaskShortCode,
   hasPendingWorktreeMerge,
   isReverseHandoff,
-  statusMeta,
+  taskStatusMeta,
 } from "@/components/tasks/task-meta";
 import type { TaskDetailView } from "@/lib/use-bridge";
 import { cn } from "@/lib/utils";
@@ -1093,11 +1094,8 @@ export function TaskCanvas({
                 })()}
 
                 {positionedNodes.map(({ task, x, y }) => {
-                  const meta = statusMeta(t, task.status);
+                  const meta = taskStatusMeta(t, task);
                   const shortCodeLabel = formatTaskShortCode(task.short_code);
-                  const isPendingHandoff = Boolean(task.previous_attempt && task.status === "queued");
-                  const statusLabel = isPendingHandoff ? t("待接手") : meta.label;
-                  const statusVariant = isPendingHandoff ? "warning" : meta.variant;
                   const reverse = isReverseHandoff(task);
                   const museLabel = formatEndpointLabel(
                     t,
@@ -1126,7 +1124,7 @@ export function TaskCanvas({
                   const pendingMerge = task.status === "completed" && hasPendingWorktreeMerge(task);
                   const warningRing =
                     !selected &&
-                    (task.status === "blocked_by_dependency" || Boolean(task.host_restarted_stale));
+                    (task.status === "blocked_by_dependency" || task.cli_interrupted || task.host_restarted_stale);
 
                   const hasTags =
                     Boolean(task.worktree_branch && !task.worktree_cleaned) ||
@@ -1189,8 +1187,8 @@ export function TaskCanvas({
                           ) : null}
                           {task.spec.title}
                         </span>
-                        <Badge variant={statusVariant} className="shrink-0 px-[7px] py-[2px] text-[10px] leading-none">
-                          {statusLabel}
+                        <Badge variant={meta.variant} className="shrink-0 px-[7px] py-[2px] text-[10px] leading-none">
+                          {meta.label}
                         </Badge>
                       </div>
 
@@ -1220,6 +1218,7 @@ export function TaskCanvas({
                                     workerName={task.worker.worker_name}
                                     className="size-3.5 text-foreground/90"
                                   />
+                                  <ModelLabel task={task} />
                                 </>
                               ) : showWaitingPickup ? (
                                 <>

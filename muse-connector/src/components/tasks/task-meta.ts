@@ -172,11 +172,21 @@ export function statusMeta(
   }
 }
 
+export function taskStatusMeta(t: Translate, task: TaskDetailView): ReturnType<typeof statusMeta> {
+  if (task.cli_interrupted) {
+    return { label: t("执行中断"), variant: "warning", textClass: "text-status-warning" };
+  }
+  if (task.previous_attempt && task.status === "queued") {
+    return { label: t("待接手"), variant: "warning", textClass: "text-status-warning" };
+  }
+  return statusMeta(t, task.status);
+}
+
 export function sortActiveTasks(tasks: TaskDetailView[]): TaskDetailView[] {
   const attention: TaskDetailView[] = [];
   const others: TaskDetailView[] = [];
   for (const task of tasks) {
-    if (needsUserAttention(task.status, task.host_restarted_stale)) attention.push(task);
+    if (task.cli_interrupted || needsUserAttention(task.status, task.host_restarted_stale)) attention.push(task);
     else others.push(task);
   }
   return [...attention, ...others];

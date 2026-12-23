@@ -813,6 +813,12 @@ impl TaskRecord {
     pub fn needs_local_attention(&self) -> bool {
         (self.status.needs_attention() && self.status != AgentTaskStatus::AwaitingMuseAck)
             || (self.host_restarted_stale && self.status.is_active())
+            || crate::core::cli_model::interrupted(
+                self.status,
+                self.worker.as_ref(),
+                self.handoff_count,
+                &self.cli_executions,
+            )
     }
 
     pub(super) fn expires_at_ms(&self) -> Option<i64> {
@@ -863,6 +869,8 @@ where
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRecord {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cli_executions: Vec<crate::core::cli_model::Execution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_attempt: Option<PreviousAttempt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

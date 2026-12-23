@@ -1,3 +1,4 @@
+import { ModelLabel } from "./cli-model";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -32,7 +33,7 @@ import {
   isReverseHandoff,
   isTerminal,
   sortActiveTasks,
-  statusMeta,
+  taskStatusMeta,
 } from "@/components/tasks/task-meta";
 import type { TaskDetailView, TaskSpaceSummary } from "@/lib/use-bridge";
 import { cn } from "@/lib/utils";
@@ -47,11 +48,8 @@ function TaskTreeItem({
   onSelect: () => void;
 }) {
   const { t } = useLanguage();
-  const meta = statusMeta(t, task.status);
+  const meta = taskStatusMeta(t, task);
   const shortCodeLabel = formatTaskShortCode(task.short_code);
-  const isPendingHandoff = Boolean(task.previous_attempt && task.status === "queued");
-  const statusLabel = isPendingHandoff ? t("待接手") : meta.label;
-  const statusTextClass = isPendingHandoff ? "text-status-warning" : meta.textClass;
   const reverse = isReverseHandoff(task);
   const pendingMerge = task.status === "completed" && hasPendingWorktreeMerge(task);
   const museLabel = formatEndpointLabel(t, reverse ? task.to : task.from, task.token_label);
@@ -104,10 +102,10 @@ function TaskTreeItem({
           <span
             className={cn(
               "text-[10px] leading-[15px] font-medium whitespace-nowrap",
-              statusTextClass,
+              meta.textClass,
             )}
           >
-            {statusLabel}
+            {meta.label}
           </span>
         </div>
       </div>
@@ -138,6 +136,7 @@ function TaskTreeItem({
                     workerName={task.worker.worker_name}
                     className="size-3.5 text-foreground/90"
                   />
+                  <ModelLabel task={task} />
                 </>
               ) : showWaitingPickup ? (
                 <>
@@ -163,7 +162,7 @@ function TaskTreeItem({
         ) : pendingMerge ? (
           <Tooltip>
             <TooltipTrigger asChild>
-              <span className="ml-auto inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[10px] text-link-accent">
+              <span className="ml-auto inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-muted px-1.5 py-0.5 text-[10px] text-link-accent">
                 <GitBranch className="size-3" />
                 {t("待合并")}
               </span>

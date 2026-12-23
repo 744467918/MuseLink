@@ -6,6 +6,14 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+### Added
+- **Local execution models** — Save defaults for Claude Code, Codex, and Antigravity. Review the tool and model for one run before starting it. Find model details under **Activity & workspace**.
+
+### Fixed
+- Tasks show **Interrupted** when a local tool exits after claiming a task without submitting a result. You can reopen the task after confirmation.
+- Antigravity now prefers built-in file tools in the background to avoid interruptions when terminal commands require confirmation.
+- Claude Code model names ending in `[1M]` and `[1m]` no longer trigger a false mismatch. The pending merge label stays on one line even with long model names.
+
 ## [v0.7.3] - 2026-12-22
 
 ### Added

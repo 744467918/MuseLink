@@ -52,7 +52,7 @@ async function setup(t, remote = false, patch = {}) {
     const path = new URL(route.request().url()).pathname;
     const body = assets.get(path);
     if (!body) return route.abort();
-    const contentType = path.endsWith(".png") ? "image/png" : path.endsWith(".css") ? "text/css" : path.endsWith(".js") ? "text/javascript" : "text/html";
+    const contentType = path.endsWith(".svg") ? "image/svg+xml" : path.endsWith(".png") ? "image/png" : path.endsWith(".css") ? "text/css" : path.endsWith(".js") ? "text/javascript" : "text/html";
     return route.fulfill({ contentType: contentType + "; charset=utf-8", body });
   });
   const state = { authenticated: true, csrf_token: "fake", seq: 10, exec_enabled: true,
@@ -1215,4 +1215,208 @@ test("remote handoff reminder stays dismissed across poll and reload, and resets
   await page.locator("#logout-btn").click();
   await page.locator("#pair-view").waitFor({ state: "visible" });
   assert.equal(await page.evaluate(() => sessionStorage.getItem("ml_approval_dismissed_handoffs")), null);
+});
+
+const modelTools = ["codex", "claude", "antigravity"].map((tool, index) => ({
+  tool, label: ["Codex", "Claude Code", "Antigravity"][index], available: true, source: "auto",
+}));
+const modelState = {
+  language: "en", desktop: {agent_task_cli_models: {codex: "saved-model"}},
+  remote_approval: {enabled: false},
+  cli_runner: {detected_tools: modelTools, runs: [], auto_run_tool: "codex"},
+  agent_tasks: {enabled: true, mcp_running: true, pending_approvals: [], mcp_clients: [],
+    spaces: [{space_id: "default", name: "default", active_tasks: 1, total_tasks: 1}]},
+};
+const modelTask = {
+  task_id: "qa", space_id: "default", token_label: "Muse", status: "queued", workspace_mode: "inplace",
+  effective_cwd: "demo", handoff_files: [], disk_usage: {total_bytes: 0}, revision: 1,
+  clarifications: [], revisions: [], events: [], created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z",
+  spec: {title: "Demo", goal: "Example", root: "demo", cwd: "", acceptance_criteria: [],
+    out_of_scope: [], scope_paths: [], context_refs: [], depends_on: [], timeout_sec: 600, max_revisions: 3},
+};
+
+test("model manager stays compact and saves edits together", async t => {
+  const {page, calls} = await setup(t, false, {...modelState, view: "connect"});
+  const manage = page.getByRole("button", {name: "Manage models"});
+  assert.equal(await manage.getAttribute("aria-expanded"), "false");
+  await manage.click();
+  await page.getByRole("button", {name: /Codex · Model/}).click();
+  await page.getByRole("button", {name: "Use CLI default", exact:true}).click();
+  await page.getByRole("button", {name: /Antigravity · Model/}).click();
+  await page.getByRole("button", {name: "Load models from agy"}).click();
+  await page.getByRole("button", {name: "model-two",exact:true}).click();
+  assert.equal((await calls()).length, 0);
+  await page.getByRole("button", {name:"Save changes"}).click();
+  assert.deepEqual((await calls()).at(-1), {command:"set_cli_models",args:{changes:{codex:"",antigravity:"model-two"}}});
+  await page.getByText("Codex · Use CLI default", {exact:true}).waitFor();
+});
+
+test("choosing a model never starts a task and overrides last one run", async t => {
+  const {page, calls} = await setup(t, false, {...modelState, view:"page", taskRows:[modelTask]});
+  const choose = page.getByRole("button", {name:/Choose tool and model/});
+  const run = page.getByRole("button", {name:"Run now",exact:true});
+  for (const model of ["manual-model",""]) {
+    await choose.click();
+    await page.getByRole("button", {name:/Codex · Model · Use MuseLink default/}).click();
+    const search = page.getByRole("textbox", {name:"Search or enter a model ID"});
+    if (model) {
+      await search.fill(model);
+      await search.press("Enter");
+    } else {
+      await search.press("ArrowDown");
+      await page.keyboard.press("ArrowDown");
+      await page.keyboard.press("Enter");
+    }
+    const before = (await calls()).length;
+    await page.getByRole("button", {name:"Apply selection"}).click();
+    assert.equal((await calls()).length, before);
+    assert.ok((await choose.innerText()).includes(model || "CLI default"));
+    await run.click();
+    assert.deepEqual((await calls()).at(-1), {command:"run_agent_task_with_cli",args:{taskId:"qa", tool:"codex", model}});
+    await page.getByText("Codex · saved-model", {exact:true}).waitFor();
+  }
+});
+
+test("model search matches existing names and lets users cancel or change tools", async t => {
+  const {page, calls} = await setup(t, false, {...modelState, view:"page", taskRows:[modelTask]});
+  await page.setViewportSize({width:680, height:500});
+  const choose = page.getByRole("button", {name:/Choose tool and model/});
+  const apply = page.getByRole("button", {name:"Apply selection"});
+  await choose.click();
+  await page.getByRole("button", {name:/Codex · Model/}).click();
+  const search = page.getByRole("textbox", {name:"Search or enter a model ID"});
+  await search.click();
+  const beforeFilter = await search.boundingBox();
+  await search.fill("x".repeat(129));
+  await search.press("Enter");
+  await page.getByText("Model IDs can have up to 128 characters").waitFor();
+  assert.equal(await search.getAttribute("aria-invalid"), "true");
+  assert.deepEqual(await search.boundingBox(), beforeFilter);
+  await search.fill("custom");
+  await search.press("Enter");
+  await page.getByRole("button", {name:/Codex · Model · custom\/model/}).waitFor();
+  await page.keyboard.press("Escape");
+  await apply.waitFor({state:"hidden"});
+  assert.match(await choose.innerText(), /saved-model/);
+  await choose.click();
+  await page.getByRole("dialog").getByRole("combobox").click();
+  await page.getByRole("option", {name:"Claude Code"}).click();
+  await page.getByRole("button", {name:/Claude Code · Model · Use CLI default/}).click();
+  const name = "test-model-" + "a".repeat(110);
+  await search.fill(name);
+  await search.press("Enter");
+  await apply.click();
+  assert.equal((await calls()).length, 0);
+  assert.equal(await choose.getAttribute("title"), "Claude Code · " + name);
+  const run = page.getByRole("button", {name:"Run now",exact:true});
+  const bounds = await run.boundingBox();
+  assert.ok(bounds.x + bounds.width <= 680 && bounds.y + bounds.height <= 500);
+  await run.click();
+  assert.deepEqual((await calls()).at(-1), {command:"run_agent_task_with_cli",args:{taskId:"qa",tool:"claude",model:name}});
+});
+
+test("task model summaries distinguish requests from reports and hide stale claims", async t => {
+  const record = {run_id:"1", started_at:modelTask.created_at, claimed:true, worker_id:"w", handoff:0,
+    tool:"codex", source:"once", requested:"test-model", configured:{name:"local-profile", source:"user"}, reported:[]};
+  const task = {...modelTask, status:"running", worker:{worker_id:"w",worker_kind:"codex"},cli_executions:[record]};
+  const {page, update} = await setup(t, false, {...modelState, view:"page", taskRows:[task]});
+  await page.getByText(/Requested test-model/).first().waitFor();
+  assert.equal(await page.getByText(/local-profile/).first().isVisible(),false);
+  await page.getByRole("button",{name:"Model details"}).click();
+  await page.getByText(/local-profile/).first().waitFor();
+  await update({revision:2, taskRows:[{...task,cli_executions:[{...record,reported:["first","second"]}]}]});
+  await page.getByText(/Multiple models/).first().waitFor();
+  await update({revision:3,taskRows:[{...task,handoff_count:1}]});
+  await page.getByText(/Multiple models/).first().waitFor({state:"hidden"});
+  assert.equal(await page.getByText(/Requested test-model/).count(),0);
+  await update({revision:4, taskRows:[{...task, cli_executions:[{...record,requested:null,configured:null}]}]});
+  await page.getByText("Model details", {exact:true}).first().waitFor({state:"hidden"});
+  assert.equal(await page.getByText(/local-profile/).count(),0);
+});
+
+const endedRun = {
+  run_id: "finished", tool: "claude", source: "once", requested: "DeepSeek-V4-Pro[1M]",
+  reported: ["DeepSeek-V4-Pro[1m]"], started_at: modelTask.created_at, finished_at: modelTask.updated_at,
+  worker_id: "test-worker", claimed: true, handoff: 0, outcome: "exited",
+};
+const claimedTask = {
+  ...modelTask, worker: {worker_id: "test-worker", worker_name: "Claude Code", worker_kind: "claude"},
+  cli_executions: [endedRun], status: "running", handoff_count: 0, last_change_seq: 42,
+};
+
+test("interrupted launch replaces running in list and canvas and requires confirmation to reopen", async t => {
+  const task = {...claimedTask, cli_interrupted:true, cli_executions:[{...endedRun, outcome:"failed", reported:[]}]};
+  const run = {task_id:task.task_id, tool:"claude", state:"failed", error:"Command unavailable"};
+  const {page, calls} = await setup(t, false, {...modelState, view:"page", taskRows:[task],
+    cli_runner:{...modelState.cli_runner, runs:[run]}});
+  await page.setViewportSize({width:1050,height:700});
+  await page.getByRole("button",{name:/Default space/}).first().click();
+  const interrupted = page.getByText("Interrupted", {exact:true});
+  await interrupted.nth(1).waitFor();
+  assert.equal(await page.getByText("Running",{exact:true}).count(),0);
+  await page.getByText("Claude Code exited without submitting a result.").waitFor();
+  await page.getByText("Command unavailable").waitFor();
+  const reopen = page.getByRole("button",{name:"Reopen task",exact:true});
+  await reopen.click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button",{name:"Cancel"}).click();
+  assert.deepEqual(await calls(),[]);
+  await page.getByText("Canvas view",{exact:true}).click();
+  await interrupted.nth(1).waitFor();
+  await reopen.click();
+  await dialog.getByRole("button",{name:"Reopen task"}).click();
+  const actions = await calls();
+  assert.equal(actions.length,1);
+  assert.equal(actions[0].command,"requeue_agent_task");
+  assert.equal(actions[0].args.expectedChangeSeq,42);
+});
+
+test("reopened tasks keep the stop reminder unless the previous local worker has exited", async t => {
+  const task = {...claimedTask, status:"queued", worker:null, handoff_count:1,
+    previous_attempt:{worker:claimedTask.worker, changed_files:[], reason:"Retry", released_by:"user"}};
+  const {page, update} = await setup(t,false,{...modelState,view:"page",taskRows:[task]});
+  await page.getByText("Retry",{exact:true}).first().waitFor();
+  const hint = page.getByText(/MuseLink cannot stop it remotely/);
+  assert.equal(await hint.count(),0);
+  for (const [index, patch] of [{worker_id:"other"},{handoff:1},{finished_at:null},{claimed:false}].entries()) {
+    await update({revision:index+2,taskRows:[{...task,cli_executions:[{...endedRun,...patch}]}]});
+    await hint.first().waitFor();
+  }
+});
+
+test("model history normalizes Claude context notation only, without hiding model changes", async t => {
+  const {page, update} = await setup(t, false, {...modelState,view:"page",taskRows:[claimedTask]});
+  await page.getByRole("button",{name:"Model details"}).click();
+  const warning = page.getByText("CLI reported a different model", {exact:true});
+  await page.getByText(/Reported by CLI · DeepSeek/).first().waitFor();
+  assert.equal(await warning.count(),0);
+  assert.equal(await page.getByText(/This run · DeepSeek/).count(),0);
+  for (const [index, reported] of ["DeepSeek-V4-Pro[200k]","deepseek-V4-Pro[1m]","Other[1m]"].entries()) {
+    await update({revision:index+2,taskRows:[{...claimedTask,cli_executions:[{...endedRun,reported:[reported]}]}]});
+    await page.getByText("Reported by CLI · "+reported,{exact:true}).waitFor();
+    assert.equal(await warning.count(),1);
+  }
+  await update({revision:6,taskRows:[{...claimedTask,cli_executions:[{...endedRun,tool:"codex"}]}]});
+  await page.getByText(/Reported by CLI · DeepSeek/).first().waitFor();
+  assert.equal(await warning.count(),1);
+});
+
+test("model sidebar keeps the merge label on one line with long model names", async t => {
+  const task = {...claimedTask, status:"completed", worktree_has_unmerged:true, worktree_branch:"qa",
+    cli_executions:[{...endedRun, reported:["extra-long-model-".repeat(7)]}]};
+  const {page} = await setup(t, false, {...modelState,language:"zh-CN",view:"page",taskRows:[task]});
+  await page.setViewportSize({width:920,height:650});
+  await page.getByRole("button",{name:/默认空间/}).first().click();
+  const merge = page.getByText("待合并",{exact:true}).first();
+  await merge.waitFor();
+  const label = page.getByTitle("Claude Code · CLI 自报 · " + task.cli_executions[0].reported[0], {exact:true});
+  await label.waitFor();
+  assert.equal(await label.evaluate(el => el.querySelector(".sr-only")?.textContent.trim()), "Claude Code ·");
+  const result = await merge.evaluate(el => {
+    const r = document.createRange();
+    r.selectNodeContents(el.lastChild);
+    const row = el.closest('[role="button"]');
+    return { lines:r.getClientRects().length, fits:row.scrollWidth <= row.clientWidth+1 };
+  });
+  assert.deepEqual(result,{lines:1, fits:true});
 });

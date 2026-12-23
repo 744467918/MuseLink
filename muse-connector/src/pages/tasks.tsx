@@ -1,3 +1,4 @@
+import { RunModelDialog, type LaunchChoice } from "@/components/tasks/cli-model";
 import {
   useCallback,
   useEffect,
@@ -25,7 +26,7 @@ import {
   isReverseHandoff,
   isTerminal,
   mayHaveActiveExternalAgent,
-  statusMeta,
+  taskStatusMeta,
   trashCopy,
 } from "@/components/tasks/task-meta";
 import { TaskSidebar } from "@/components/tasks/task-sidebar";
@@ -133,6 +134,8 @@ export default function TasksPage({
     nonce: number;
   } | null>(null);
   const [allTasks, setAllTasks] = useState<TaskDetailView[]>([]);
+  const [modelDialog, setModelDialog] = useState<LaunchChoice | null>(null);
+  const [nextRun, setNextRun] = useState<LaunchChoice | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [mobileShowDetail, setMobileShowDetail] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -219,9 +222,10 @@ export default function TasksPage({
     }
   }, [diagnostic]);
 
+  const runRevision = snap?.cli_runner?.runs.map(run => [run.task_id,run.state,run.finished_at].join("/")).join("|");
   useEffect(() => {
     void loadTasks();
-  }, [loadTasks, snap?.revision]);
+  }, [loadTasks, snap?.revision, runRevision]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -293,6 +297,14 @@ export default function TasksPage({
     const pool = viewMode === "canvas" ? canvasTasks : visibleActiveTasks;
     return pool.find((item) => item.task_id === selectedTaskId) ?? null;
   }, [viewMode, canvasTasks, visibleActiveTasks, selectedTaskId]);
+
+  const launchKey = selectedTask?.status === "queued"
+    ? [selectedTask.task_id, selectedTask.handoff_count, selectedTask.cli_executions?.length].join("/")
+    : null;
+  useEffect(() => {
+    setNextRun(null);
+    setModelDialog(null);
+  }, [launchKey]);
 
   // 选中已完成且尚未标记合并的受管工作副本任务时，主动同步单条详情，确保外部手动解冲突提交后立即反映到列表与详情页。
   const selectedNeedsWorktreeSync = Boolean(
@@ -855,16 +867,18 @@ export default function TasksPage({
     });
   };
 
-  const handleRunWithCli = (task: TaskDetailView, tool: LocalCliTool) => {
+  const savedModels = snap.desktop.agent_task_cli_models ?? {};
+  const handleRunWithCli = async (task: TaskDetailView, tool: LocalCliTool, model?: string) => {
     const label = cliToolMeta(tool).label;
-    void bridge
+    const result = await bridge
       .run(
         t("正在启动 {0} 接手任务", label),
         "run_agent_task_with_cli",
-        { taskId: task.task_id, tool },
+        { taskId: task.task_id, tool, model },
         t("已启动 {0} 执行任务", label),
-      )
-      .then(() => void loadTasks());
+      );
+    if (result.ok) setNextRun(null);
+    void loadTasks();
   };
 
   const handleStopCliRun = (task: TaskDetailView) => {
@@ -945,6 +959,9 @@ export default function TasksPage({
       availableCliTools={availableCliTools}
       defaultCliTool={defaultCliTool}
       cliRun={selectedCliRun}
+      onSelectModel={setModelDialog}
+      nextRun={nextRun}
+      savedModels={savedModels}
       onRunWithCli={handleRunWithCli}
       onStopCliRun={handleStopCliRun}
       mcpClientsCount={mcpClientsCount}
@@ -1157,6 +1174,9 @@ export default function TasksPage({
             availableCliTools={availableCliTools}
             defaultCliTool={defaultCliTool}
             cliRun={selectedCliRun}
+            onSelectModel={setModelDialog}
+            nextRun={nextRun}
+            savedModels={savedModels}
             onRunWithCli={handleRunWithCli}
             onStopCliRun={handleStopCliRun}
             mcpClientsCount={mcpClientsCount}
@@ -1177,6 +1197,11 @@ export default function TasksPage({
         </div>
       )}
 
+      {modelDialog && launchKey && (
+        <RunModelDialog saved={savedModels} tools={availableCliTools} initial={modelDialog}
+          onClose={() => setModelDialog(null)}
+          onApply={choice => { setNextRun(choice); setModelDialog(null); }} />
+      )}
       {/* 新建 / 编辑空间与上下文说明弹窗 */}
       <Dialog open={spaceDialog !== null} onOpenChange={(open) => { if (!open) setSpaceDialog(null); }}>
         <DialogContent className="max-w-lg rounded-xl">
@@ -1256,9 +1281,13 @@ export default function TasksPage({
       >
         <DialogContent className="max-w-lg rounded-xl">
           <DialogHeader>
-            <DialogTitle>{t("更换执行此任务的 Agent？")}</DialogTitle>
+            <DialogTitle>{requeueDialog?.task.cli_interrupted ? t("重新开放接手") : t("更换执行此任务的 Agent？")}</DialogTitle>
             <DialogDescription>
-              {t("会断开当前 Agent 的连接并重新开放接取；已有代码改动、方案与沟通记录会完整保留，方便新 Agent 接着做。")}
+              {requeueDialog?.task.cli_interrupted
+                ? cliRunner?.auto_run_enabled
+                  ? t("已有改动会保留。已开启自动执行，任务可能由默认工具接手。")
+                  : t("已有改动会保留。确认后可重新选择工具和模型执行。")
+                : t("会断开当前 Agent 的连接并重新开放接取；已有代码改动、方案与沟通记录会完整保留，方便新 Agent 接着做。")}
             </DialogDescription>
           </DialogHeader>
           {requeueDialog ? (
@@ -1270,7 +1299,7 @@ export default function TasksPage({
                         "任务状态或执行者刚刚发生变化（当前：{0}），请确认最新状态后再继续。",
                         [
                           getExternalAgentLabel(liveRequeueTask),
-                          statusMeta(t, liveRequeueTask.status).label,
+                          taskStatusMeta(t, liveRequeueTask).label,
                           (liveRequeueTask.handoff_count ?? 0) > 0
                             ? t(
                                 "交接 {0}/{1}",
@@ -1309,7 +1338,7 @@ export default function TasksPage({
                       ) ?? null;
                     const managedCliActive =
                       requeueCliRun?.state === "starting" || requeueCliRun?.state === "running";
-                    if (!mayHaveActiveExternalAgent(requeueDialog.task, managedCliActive)) {
+                    if (requeueDialog.task.cli_interrupted || !mayHaveActiveExternalAgent(requeueDialog.task, managedCliActive)) {
                       return null;
                     }
                     const externalAgentLabel = getExternalAgentLabel(requeueDialog.task);
@@ -1366,7 +1395,7 @@ export default function TasksPage({
                 disabled={busy || requeueTaskChanged}
                 onClick={() => void confirmRequeueDialog()}
               >
-                {t("确认更换")}
+                {requeueDialog?.task.cli_interrupted ? t("重新开放接手") : t("确认更换")}
               </Button>
             )}
           </DialogFooter>

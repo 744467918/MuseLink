@@ -1443,6 +1443,7 @@ impl AgentTaskRuntime {
         let short_code = st.allocate_short_code();
         let token_rotation_epoch = self.access.token_rotation_epoch(&principal.token_id);
         let mut record = TaskRecord {
+            cli_executions: Vec::new(),
             previous_attempt: None,
             short_code,
             failed_attempts: Vec::new(),
@@ -3089,11 +3090,81 @@ impl AgentTaskRuntime {
     }
 
     /// CAS 原子认领任务：防止多客户端/Orca 多 Bot 抢单；按需创建隔离 Worktree 并拍摄 Git 基线。
+    // These snapshots never create task events, change auto-dispatch keys or
+    // expose local settings to the worker. A failed metadata write is nonfatal.
+    pub(crate) fn record_execution(&self, id: &str, mut run: crate::core::cli_model::Execution) {
+        let mut st = self.state.lock().unwrap();
+        let Some(task) = st.tasks.get(id) else { return };
+        let mut next = task.clone();
+        if let Some(prev) = next
+            .cli_executions
+            .iter_mut()
+            .find(|r| r.run_id == run.run_id)
+        {
+            run.claimed = prev.claimed;
+            run.worker_id = prev.worker_id.clone();
+            run.handoff = prev.handoff;
+            *prev = run;
+        } else {
+            run.handoff = next.handoff_count;
+            next.cli_executions.push(run);
+        }
+        if self.store.save_task_meta(&next).is_ok() {
+            st.committed_tasks.insert(id.to_owned(), next.clone());
+            st.tasks.insert(id.to_owned(), next);
+        }
+    }
+
+    pub(crate) fn recent_models(
+        &self,
+    ) -> std::collections::BTreeMap<crate::core::cli_runner::LocalCliTool, Vec<String>> {
+        let mut recent = std::collections::BTreeMap::<_, Vec<String>>::new();
+        let st = self.state.lock().unwrap();
+        let mut runs = st
+            .tasks
+            .values()
+            .filter(|task| !task.archived)
+            .flat_map(|t| t.cli_executions.iter())
+            .filter(|r| r.claimed)
+            .collect::<Vec<_>>();
+        runs.sort_unstable_by(|a, b| b.started_at.cmp(&a.started_at));
+        for run in runs {
+            let names = recent.entry(run.tool).or_default();
+            for name in run.requested.iter().chain(run.reported.iter()) {
+                if names.len() < 8 && !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
+        }
+        recent
+    }
+
+    pub(crate) fn executions(&self, id: &str) -> Vec<crate::core::cli_model::Execution> {
+        self.state
+            .lock()
+            .unwrap()
+            .tasks
+            .get(id)
+            .map(|t| t.cli_executions.clone())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
     pub fn claim_task(
+        &self,
+        task_id: &str,
+        worker: WorkerIdentity,
+        external_worktree_path: Option<&str>,
+    ) -> Result<McpClaimPayload, TaskError> {
+        self.claim_with_run(task_id, worker, external_worktree_path, None)
+    }
+
+    pub fn claim_with_run(
         &self,
         task_id: &str,
         mut worker: WorkerIdentity,
         external_worktree_path: Option<&str>,
+        cli_run_id: Option<&str>,
     ) -> Result<McpClaimPayload, TaskError> {
         worker.validate().map_err(TaskError::Invalid)?;
 
@@ -3335,6 +3406,14 @@ impl AgentTaskRuntime {
             AgentTaskStatus::Running
         };
         record.status = next_status;
+        if let Some(run) = record.cli_executions.last_mut()
+            && Some(run.run_id.as_str()) == cli_run_id
+            && run.finished_at.is_none()
+            && run.handoff == record.handoff_count
+        {
+            run.claimed = true;
+            run.worker_id = Some(worker.worker_id.clone());
+        }
         record.workspace_mode = final_mode;
         record.effective_cwd = effective_cwd.clone();
         record.managed_worktree = managed_wt;
@@ -5805,6 +5884,96 @@ mod tests {
     }
 
     #[test]
+    fn local_model_history_is_private_and_never_redispatches() {
+        use crate::core::{cli_model::Execution, cli_runner::LocalCliTool};
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let v = post(&rt, &p, "private-history", &[]);
+        let id = &v.task_id;
+        let mut run = Execution {
+            run_id: "first".into(),
+            tool: LocalCliTool::Codex,
+            started_at: now_iso(),
+            finished_at: None,
+            outcome: "running".into(),
+            requested: Some("private-test-model".into()),
+            source: "once".into(),
+            configured: None,
+            reported: vec![],
+            claimed: false,
+            worker_id: None,
+            handoff: 0,
+        };
+        rt.record_execution(id, run.clone());
+        run.finished_at = Some(now_iso());
+        rt.record_execution(id, run.clone());
+        run.run_id = "second".into();
+        run.finished_at = None;
+        rt.record_execution(id, run.clone());
+        assert_eq!(
+            rt.get_task_detail(id).unwrap().last_change_seq,
+            v.last_change_seq
+        );
+        let claim = rt
+            .claim_with_run(id, worker(), None, Some("second"))
+            .unwrap();
+        assert_eq!(rt.snapshot().in_progress_count, 1);
+        let claimed_seq = rt.get_task_detail(id).unwrap().last_change_seq;
+        run.finished_at = Some(now_iso());
+        run.outcome = "failed".into();
+        rt.record_execution(id, run);
+        assert_eq!(rt.snapshot().in_progress_count, 0);
+        assert_eq!(rt.snapshot().needs_attention_count, 1);
+        assert_eq!(rt.attention_counts(), (0, 1));
+        assert_eq!(rt.get_task_detail(id).unwrap().last_change_seq, claimed_seq);
+        let disk: TaskRecord = serde_json::from_slice(
+            &std::fs::read(rt.store.task_dir(id).join("meta.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(disk.cli_executions.len(), 2);
+        assert!(!disk.cli_executions[0].claimed);
+        assert!(disk.cli_executions[1].claimed);
+        assert!(disk.needs_local_attention());
+        assert!(!disk.needs_attention());
+        let mut other = disk.clone();
+        other.handoff_count += 1;
+        assert!(!other.needs_local_attention());
+        other.handoff_count = disk.handoff_count;
+        other.worker.as_mut().unwrap().worker_id = "external".into();
+        assert!(!other.needs_local_attention());
+        for outcome in ["stopped", "exited"] {
+            let mut ended = disk.clone();
+            ended.cli_executions[1].outcome = outcome.into();
+            assert!(ended.needs_local_attention());
+        }
+        rt.submit_result(id, "worker-1", result_input()).unwrap();
+        let reopened = AgentTaskRuntime::new(
+            &base.join("home"),
+            true,
+            WorkspaceMode::Inplace,
+            AgentTaskInboxMode::NotifyDirect,
+            rt.access.clone(),
+        );
+        assert_eq!(reopened.executions(id).len(), 2);
+        let reviewed = reopened.get_task_detail(id).unwrap();
+        assert!(!crate::core::cli_model::interrupted(
+            reviewed.status,
+            reviewed.worker.as_ref(),
+            reviewed.handoff_count,
+            &reopened.executions(id)
+        ));
+        for out in [
+            serde_json::to_string(&claim).unwrap(),
+            serde_json::to_string(&rt.get_status_for(&p.token_id, id).unwrap()).unwrap(),
+            serde_json::to_string(&rt.get_result_for(&p.token_id, id).unwrap()).unwrap(),
+            serde_json::to_string(&rt.get_task_for_mcp(id).unwrap()).unwrap(),
+            serde_json::to_string(&rt.get_task_detail(id).unwrap()).unwrap(),
+        ] {
+            assert!(!out.contains("private-test-model") && !out.contains("cli_executions"));
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn legacy_record_infers_endpoints_and_restart_preserves_cursor() {
         let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
         let v = post(&rt, &p, "legacy", &[]);
@@ -5825,6 +5994,7 @@ mod tests {
         }
         let mut old: TaskRecord = serde_json::from_value(data).unwrap();
         assert_eq!(old.direction, TaskDirection::MuseToAgent);
+        assert!(old.cli_executions.is_empty());
         assert!(old.messages.is_empty());
         assert_eq!(old.last_change_seq, 0);
         assert!(old.previous_attempt.is_none());
@@ -8863,6 +9033,7 @@ mod tests {
                             archived: bool| {
             let created_iso = created_at.to_rfc3339();
             TaskRecord {
+                cli_executions: Vec::new(),
                 previous_attempt: None,
                 short_code: Some(short_code.to_owned()),
                 failed_attempts: Vec::new(),

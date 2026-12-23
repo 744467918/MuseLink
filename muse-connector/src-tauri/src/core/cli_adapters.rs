@@ -534,7 +534,7 @@ struct EditorCandidateSpec {
     settings_path: Option<PathBuf>,
 }
 
-fn user_home_dir() -> Option<PathBuf> {
+pub(super) fn user_home_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         std::env::var_os("USERPROFILE")
