@@ -28,7 +28,7 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Toaster } from "@/components/ui/sonner";
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { AppTooltip, Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Spinner } from "@/components/ui/spinner";
 import { StatusBadge } from "@/components/status-badge";
 import { ConfirmAction, Notice, type Confirmation } from "@/components/feedback";
@@ -829,8 +829,7 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
                           side="bottom"
                           align="start"
                           sideOffset={8}
-                          className="w-80 rounded-xl border border-border bg-popover p-3 text-popover-foreground shadow-lg"
-                          arrowClassName="bg-popover fill-popover"
+                          className="w-80 max-w-80 rounded-xl border border-tooltip-border bg-tooltip-bg p-3 text-tooltip-fg shadow-lg"
                         >
                           <div className="flex flex-col gap-2">
                             <div className="flex items-center justify-between gap-2 border-b border-border pb-2 text-xs">
@@ -889,14 +888,15 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
                   ) : (
                     <>
                       <span className="whitespace-pre">{singleBefore}</span>
-                      <button
-                        type="button"
-                        onClick={() => navigate("roots", "auto-exec-section")}
-                        className="inline-block max-w-44 cursor-pointer truncate border-b border-current/80 pb-px leading-4 align-bottom transition-colors hover:border-current focus-visible:outline-none"
-                        title={leadGrant.token_label}
-                      >
-                        {leadGrant.token_label}
-                      </button>
+                      <AppTooltip content={leadGrant.token_label}>
+                        <button
+                          type="button"
+                          onClick={() => navigate("roots", "auto-exec-section")}
+                          className="inline-block max-w-44 cursor-pointer truncate border-b border-current/80 pb-px leading-4 align-bottom transition-colors hover:border-current focus-visible:outline-none"
+                        >
+                          {leadGrant.token_label}
+                        </button>
+                      </AppTooltip>
                       <span className="whitespace-pre">{singleAfter}</span>
                     </>
                   )}

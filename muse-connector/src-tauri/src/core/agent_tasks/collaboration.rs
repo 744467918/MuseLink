@@ -551,6 +551,7 @@ impl AgentTaskRuntime {
             });
         }
         t.to = Some(TaskEndpoint::agent(None));
+        t.mcp_reported_model = None;
         t.host_restarted_stale = false;
         if t.max_handoffs == 0 {
             t.max_handoffs = DEFAULT_MAX_HANDOFFS;

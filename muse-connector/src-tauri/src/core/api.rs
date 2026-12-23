@@ -8133,4 +8133,69 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(home);
     }
+
+    #[tokio::test]
+    async fn agent_task_result_strips_self_reported_model_and_effort_from_remote_api() {
+        let e = CollaborationEnv::new();
+        let a = &e.a.secret;
+        let b = &e.b.secret;
+        let task = e.submit("privacy-usage", json!([])).await;
+        let id = task["task_id"].as_str().unwrap();
+
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id": id, "worker_id": "w-priv", "worker_kind": "codex"}),
+            true,
+        )
+        .await;
+
+        let submit_resp = e
+            .rpc(
+                "muselink_submit_result",
+                json!({
+                    "task_id": id,
+                    "worker_id": "w-priv",
+                    "summary": "completed cleanly",
+                    "self_reported_usage": {
+                        "model": "qa-self-v1",
+                        "model_id": "qa-self-id",
+                        "effort": "xhigh",
+                        "nested": { "model": "nested-secret", "tokens": 9 },
+                        "tokens": 7,
+                        "duration_ms": 1234
+                    }
+                }),
+                true,
+            )
+            .await;
+        let submit_text = submit_resp.to_string();
+        assert!(!submit_text.contains("qa-self-v1"), "{submit_text}");
+        assert!(!submit_text.contains("qa-self-id"), "{submit_text}");
+        assert!(!submit_text.contains("xhigh"), "{submit_text}");
+        assert!(!submit_text.contains("nested-secret"), "{submit_text}");
+
+        // Local desktop ledger still retains the MCP self-reported model.
+        let tasks = e.env.state.agent_tasks().unwrap();
+        assert_eq!(tasks.mcp_reported_model(id).as_deref(), Some("qa-self-v1"));
+
+        // Remote endpoints for owner A must strip model/effort while keeping numeric counters.
+        let result = e.http(a, &format!("/{id}/result"), None, 200).await;
+        let result_text = result.to_string();
+        assert!(!result_text.contains("qa-self-v1"), "{result_text}");
+        assert!(!result_text.contains("qa-self-id"), "{result_text}");
+        assert!(!result_text.contains("xhigh"), "{result_text}");
+        assert!(!result_text.contains("nested-secret"), "{result_text}");
+        assert_eq!(result["self_reported_usage"]["tokens"], 7);
+        assert_eq!(result["self_reported_usage"]["duration_ms"], 1234);
+
+        let status = e.http(a, &format!("/{id}"), None, 200).await;
+        assert!(!status.to_string().contains("qa-self-v1"));
+        let list = e.http(a, "", None, 200).await;
+        assert!(!list.to_string().contains("qa-self-v1"));
+        let feed = e.http(a, "/feed?since_seq=0", None, 200).await;
+        assert!(!feed.to_string().contains("qa-self-v1"));
+
+        // Non-owner B must still get 404.
+        let _ = e.http(b, &format!("/{id}/result"), None, 404).await;
+    }
 }

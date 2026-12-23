@@ -10,6 +10,9 @@
   --card-foreground: #fafafa;
   --popover: #141416;
   --popover-foreground: #fafafa;
+  --tooltip-bg: #0a0a0c;
+  --tooltip-fg: #fafafa;
+  --tooltip-border: rgba(255, 255, 255, 0.24);
   --primary: #ededed;
   --primary-foreground: #101010;
   --secondary: #1d1d20;
@@ -65,6 +68,9 @@
   --color-card-foreground: var(--card-foreground);
   --color-popover: var(--popover);
   --color-popover-foreground: var(--popover-foreground);
+  --color-tooltip-bg: var(--tooltip-bg);
+  --color-tooltip-fg: var(--tooltip-fg);
+  --color-tooltip-border: var(--tooltip-border);
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-foreground);
   --color-secondary: var(--secondary);

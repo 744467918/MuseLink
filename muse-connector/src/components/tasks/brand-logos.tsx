@@ -149,7 +149,7 @@ export function AgentBrandLogo({
 }) {
   const uid = useId();
   const key = brand ?? resolveAgentBrand(workerKind, workerName);
-  const cls = cn("shrink-0", className);
+  const cls = cn("block shrink-0", className);
 
   switch (key) {
     case "claude":

@@ -12,6 +12,7 @@ import { Field, FieldContent, FieldDescription, FieldGroup, FieldLabel } from "@
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { AppTooltip } from "@/components/ui/tooltip";
 import type { AgentTokenView, BridgeModel, LogBatch, LogRecord } from "@/lib/use-bridge";
 
 export const logLimit = 1000;
@@ -863,9 +864,11 @@ function ExportSession({
               <Badge variant="outline">{selectedTokenLabel}</Badge>
             ) : null}
           </div>
-          <span className="truncate font-mono text-[11px] text-muted-foreground" title={previewFileName}>
-            {canExport ? previewFileName : "\u00A0"}
-          </span>
+          <AppTooltip content={canExport ? previewFileName : undefined} className="max-w-sm break-all">
+            <span className="truncate font-mono text-[11px] text-muted-foreground">
+              {canExport ? previewFileName : "\u00A0"}
+            </span>
+          </AppTooltip>
         </div>
 
         <DialogFooter className="shrink-0 gap-2 pt-1">

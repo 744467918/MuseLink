@@ -95,6 +95,15 @@ pub struct PreparedCliWorkspace {
     pub workspace_mode: WorkspaceMode,
 }
 
+struct WorktreeSetup {
+    mode: WorkspaceMode,
+    effective_cwd: PathBuf,
+    managed_worktree: Option<ManagedWorktreeState>,
+    baseline: GitBaseline,
+    inheritance: Option<String>,
+    fallback: Option<&'static str>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PlanSubmitInput {
     pub summary: String,
@@ -1444,6 +1453,7 @@ impl AgentTaskRuntime {
         let token_rotation_epoch = self.access.token_rotation_epoch(&principal.token_id);
         let mut record = TaskRecord {
             cli_executions: Vec::new(),
+            mcp_reported_model: None,
             previous_attempt: None,
             short_code,
             failed_attempts: Vec::new(),
@@ -1628,10 +1638,13 @@ impl AgentTaskRuntime {
         if !record.visible_for(token_id) {
             return Err(TaskError::NotFound);
         }
-        record
+        let mut result = record
             .latest_result
             .clone()
-            .ok_or_else(|| TaskError::Conflict("task result is not available yet".to_owned()))
+            .ok_or_else(|| TaskError::Conflict("task result is not available yet".to_owned()))?;
+        result.self_reported_usage =
+            crate::core::cli_model::sanitize_public_usage(result.self_reported_usage);
+        Ok(result)
     }
 
     pub fn reply_task(
@@ -2942,8 +2955,23 @@ impl AgentTaskRuntime {
 
         // Phase 2: Create managed worktree & capture both worktree and primary-repo baselines outside lock.
         let _ = self.store.ensure_handoff_dir(task_id);
-        let (final_mode, effective_cwd, managed_wt, baseline, inheritance, _fallback) =
-            self.create_managed_worktree_for_task(task_id, &source_cwd, dep_count, &upstreams);
+        let WorktreeSetup {
+            mode: final_mode,
+            effective_cwd,
+            managed_worktree: managed_wt,
+            baseline,
+            inheritance,
+            fallback: _fallback,
+        } = match self.create_managed_worktree_for_task(task_id, &source_cwd, dep_count, &upstreams)
+        {
+            Ok(prepared) => prepared,
+            Err(reason) => {
+                self.current_state().preparing.remove(task_id);
+                return Err(TaskError::Conflict(format!(
+                    "failed to prepare isolated git worktree: {reason}"
+                )));
+            }
+        };
 
         // Phase 3: Commit prepared workspace while task remains Queued.
         let mut st = self.current_state();
@@ -3005,14 +3033,7 @@ impl AgentTaskRuntime {
         source_cwd: &Path,
         dep_count: usize,
         upstreams: &[TaskRecord],
-    ) -> (
-        WorkspaceMode,
-        PathBuf,
-        Option<ManagedWorktreeState>,
-        GitBaseline,
-        Option<String>,
-        Option<&'static str>,
-    ) {
+    ) -> Result<WorktreeSetup, String> {
         let mut inheritance = None;
         let mut fallback = None;
         let wt_dir = self.store.worktree_path_for(task_id);
@@ -3065,27 +3086,31 @@ impl AgentTaskRuntime {
                 let mut base = git_ops::capture_baseline(&wt_state.effective_cwd);
                 base.source_preexisting_dirty_files = git_ops::capture_dirty_files(source_cwd);
                 let eff = wt_state.effective_cwd.clone();
-                (
-                    WorkspaceMode::ManagedWorktree,
-                    eff,
-                    Some(wt_state),
-                    base,
+                Ok(WorktreeSetup {
+                    mode: WorkspaceMode::ManagedWorktree,
+                    effective_cwd: eff,
+                    managed_worktree: Some(wt_state),
+                    baseline: base,
                     inheritance,
                     fallback,
-                )
+                })
             }
-            Err(_) => {
-                // Non-git repository or no initial commit: gracefully fall back to inplace.
+            Err(
+                git_ops::WorktreeCreateError::NotGitRepo
+                | git_ops::WorktreeCreateError::NoHeadCommit,
+            ) => {
+                // Non-git repository or unborn empty repo: gracefully fall back to inplace.
                 let base = git_ops::capture_baseline(source_cwd);
-                (
-                    WorkspaceMode::Inplace,
-                    source_cwd.to_path_buf(),
-                    None,
-                    base,
-                    None,
+                Ok(WorktreeSetup {
+                    mode: WorkspaceMode::Inplace,
+                    effective_cwd: source_cwd.to_path_buf(),
+                    managed_worktree: None,
+                    baseline: base,
+                    inheritance: None,
                     fallback,
-                )
+                })
             }
+            Err(git_ops::WorktreeCreateError::Failed(reason)) => Err(reason),
         }
     }
 
@@ -3093,6 +3118,7 @@ impl AgentTaskRuntime {
     // These snapshots never create task events, change auto-dispatch keys or
     // expose local settings to the worker. A failed metadata write is nonfatal.
     pub(crate) fn record_execution(&self, id: &str, mut run: crate::core::cli_model::Execution) {
+        const MAX_CLI_EXECUTIONS: usize = 32;
         let mut st = self.state.lock().unwrap();
         let Some(task) = st.tasks.get(id) else { return };
         let mut next = task.clone();
@@ -3104,15 +3130,36 @@ impl AgentTaskRuntime {
             run.claimed = prev.claimed;
             run.worker_id = prev.worker_id.clone();
             run.handoff = prev.handoff;
+            for existing in &prev.reported {
+                if !run.reported.iter().any(|m| m == existing) && run.reported.len() < 16 {
+                    run.reported.push(existing.clone());
+                }
+            }
+            if run.reported_effort.is_none() {
+                run.reported_effort = prev.reported_effort.clone();
+            }
             *prev = run;
         } else {
             run.handoff = next.handoff_count;
             next.cli_executions.push(run);
+            if next.cli_executions.len() > MAX_CLI_EXECUTIONS {
+                let excess = next.cli_executions.len() - MAX_CLI_EXECUTIONS;
+                next.cli_executions.drain(..excess);
+            }
         }
         if self.store.save_task_meta(&next).is_ok() {
             st.committed_tasks.insert(id.to_owned(), next.clone());
             st.tasks.insert(id.to_owned(), next);
         }
+    }
+
+    pub(crate) fn mcp_reported_model(&self, id: &str) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .tasks
+            .get(id)
+            .and_then(|t| t.mcp_reported_model.clone())
     }
 
     pub(crate) fn recent_models(
@@ -3320,12 +3367,27 @@ impl AgentTaskRuntime {
                 )
             }
             WorkspaceMode::ManagedWorktree => {
-                let (mode, eff, wt_opt, base, inh, fb) = self.create_managed_worktree_for_task(
+                let WorktreeSetup {
+                    mode,
+                    effective_cwd: eff,
+                    managed_worktree: wt_opt,
+                    baseline: base,
+                    inheritance: inh,
+                    fallback: fb,
+                } = match self.create_managed_worktree_for_task(
                     task_id,
                     &source_cwd,
                     dep_count,
                     &upstreams,
-                );
+                ) {
+                    Ok(prepared) => prepared,
+                    Err(reason) => {
+                        self.rollback_claim(task_id);
+                        return Err(TaskError::Conflict(format!(
+                            "failed to prepare isolated git worktree: {reason}"
+                        )));
+                    }
+                };
                 inheritance = inh;
                 fallback = fb;
                 (mode, eff, wt_opt, base)
@@ -3802,6 +3864,39 @@ impl AgentTaskRuntime {
         record.irreversible_side_effects_dropped = record
             .irreversible_side_effects_dropped
             .saturating_add(dropped_irrev);
+        let reported_model =
+            crate::core::cli_model::extract_mcp_reported_model(input.self_reported_usage.as_ref());
+        let reported_effort =
+            crate::core::cli_model::extract_mcp_reported_effort(input.self_reported_usage.as_ref());
+        if let Some(reported) = reported_model {
+            record.mcp_reported_model = Some(reported.clone());
+            if let Some(run) = record.cli_executions.iter_mut().rev().find(|r| {
+                r.claimed
+                    && r.handoff == record.handoff_count
+                    && r.worker_id.as_deref() == Some(worker_id)
+            }) {
+                if !run.reported.iter().any(|m| m == &reported) && run.reported.len() < 16 {
+                    run.reported.push(reported);
+                }
+                if run.reported_effort.is_none()
+                    && let Some(ref eff) = reported_effort
+                {
+                    run.reported_effort = Some(eff.clone());
+                }
+            }
+        } else if let Some(eff) = reported_effort
+            && let Some(run) = record.cli_executions.iter_mut().rev().find(|r| {
+                r.claimed
+                    && r.handoff == record.handoff_count
+                    && r.worker_id.as_deref() == Some(worker_id)
+            })
+            && run.reported_effort.is_none()
+        {
+            run.reported_effort = Some(eff);
+        }
+
+        let public_usage = crate::core::cli_model::sanitize_public_usage(input.self_reported_usage);
+
         let result = TaskResult {
             task_id: record.task_id.clone(),
             status: AgentTaskStatus::AwaitingReview,
@@ -3817,7 +3912,7 @@ impl AgentTaskRuntime {
             summary,
             summary_truncated,
             full_log_rel_path: Some(self.store.full_log_rel_path(task_id)),
-            self_reported_usage: input.self_reported_usage,
+            self_reported_usage: public_usage,
             submitted_at: now.clone(),
         };
 
@@ -4997,7 +5092,11 @@ impl AgentTaskRuntime {
             plan: record.plan.clone(),
             clarifications: record.clarifications.clone(),
             revisions: record.revisions.clone(),
-            latest_result: record.latest_result.clone(),
+            latest_result: record.latest_result.clone().map(|mut res| {
+                res.self_reported_usage =
+                    crate::core::cli_model::sanitize_public_usage(res.self_reported_usage);
+                res
+            }),
             terminal_reason: record.terminal_reason.clone(),
             events: self.store.read_events(&record.task_id),
             created_at: record.created_at.clone(),
@@ -5897,8 +5996,11 @@ mod tests {
             outcome: "running".into(),
             requested: Some("private-test-model".into()),
             source: "once".into(),
+            requested_effort: Some("high".into()),
+            effort_source: Some("once".into()),
             configured: None,
             reported: vec![],
+            reported_effort: None,
             claimed: false,
             worker_id: None,
             handoff: 0,
@@ -5945,7 +6047,28 @@ mod tests {
             ended.cli_executions[1].outcome = outcome.into();
             assert!(ended.needs_local_attention());
         }
-        rt.submit_result(id, "worker-1", result_input()).unwrap();
+        let mut res_input = result_input();
+        res_input.self_reported_usage = Some(serde_json::json!({ "model": "mcp-reported-v1" }));
+        rt.submit_result(id, "worker-1", res_input).unwrap();
+        // A late finish_run update must not wipe the MCP-reported model already recorded on the run.
+        let mut late_finish = Execution {
+            run_id: "second".into(),
+            tool: LocalCliTool::Codex,
+            started_at: now_iso(),
+            finished_at: Some(now_iso()),
+            outcome: "exited".into(),
+            requested: Some("private-test-model".into()),
+            source: "once".into(),
+            requested_effort: Some("high".into()),
+            effort_source: Some("once".into()),
+            configured: None,
+            reported: vec!["cli-reported-v1".into()],
+            reported_effort: Some("high".into()),
+            claimed: false,
+            worker_id: None,
+            handoff: 0,
+        };
+        rt.record_execution(id, late_finish.clone());
         let reopened = AgentTaskRuntime::new(
             &base.join("home"),
             true,
@@ -5953,7 +6076,22 @@ mod tests {
             AgentTaskInboxMode::NotifyDirect,
             rt.access.clone(),
         );
-        assert_eq!(reopened.executions(id).len(), 2);
+        let reopened_runs = reopened.executions(id);
+        assert_eq!(reopened_runs.len(), 2);
+        assert_eq!(
+            reopened_runs[1].reported,
+            vec!["cli-reported-v1".to_owned(), "mcp-reported-v1".to_owned()]
+        );
+        assert_eq!(
+            reopened.mcp_reported_model(id).as_deref(),
+            Some("mcp-reported-v1")
+        );
+        // Execution history is capped at 32 entries.
+        for i in 0..40 {
+            late_finish.run_id = format!("cap-{i}");
+            reopened.record_execution(id, late_finish.clone());
+        }
+        assert_eq!(reopened.executions(id).len(), 32);
         let reviewed = reopened.get_task_detail(id).unwrap();
         assert!(!crate::core::cli_model::interrupted(
             reviewed.status,
@@ -5964,11 +6102,14 @@ mod tests {
         for out in [
             serde_json::to_string(&claim).unwrap(),
             serde_json::to_string(&rt.get_status_for(&p.token_id, id).unwrap()).unwrap(),
-            serde_json::to_string(&rt.get_result_for(&p.token_id, id).unwrap()).unwrap(),
             serde_json::to_string(&rt.get_task_for_mcp(id).unwrap()).unwrap(),
             serde_json::to_string(&rt.get_task_detail(id).unwrap()).unwrap(),
         ] {
-            assert!(!out.contains("private-test-model") && !out.contains("cli_executions"));
+            assert!(
+                !out.contains("private-test-model")
+                    && !out.contains("cli_executions")
+                    && !out.contains("mcp_reported_model")
+            );
         }
         let _ = std::fs::remove_dir_all(base);
     }
@@ -9034,6 +9175,7 @@ mod tests {
             let created_iso = created_at.to_rfc3339();
             TaskRecord {
                 cli_executions: Vec::new(),
+                mcp_reported_model: None,
                 previous_attempt: None,
                 short_code: Some(short_code.to_owned()),
                 failed_attempts: Vec::new(),
@@ -9913,6 +10055,429 @@ mod tests {
             !prepared.effective_cwd.exists(),
             "empty pre-prepared worktree should be removed on unclaimed cancel"
         );
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn git_repo_worktree_creation_failure_fails_closed_instead_of_inplace() {
+        let (base, project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let (_, created) = rt
+            .submit_task(
+                &principal,
+                AgentTaskSubmitRequest {
+                    title: "Fail-closed worktree collision test".into(),
+                    goal: "Ensure managed_worktree never falls back to inplace on git repo error"
+                        .into(),
+                    root: "work".into(),
+                    cwd: "repo".into(),
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["none".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::ManagedWorktree),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(300),
+                    max_revisions: Some(1),
+                    idempotency_key: "idem-worktree-fail-closed-1".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        let task_id = created.task_id;
+
+        // Pre-create a regular file at the exact managed worktree path so `git worktree add` fails.
+        let colliding_path = rt.store.worktree_path_for(&task_id);
+        std::fs::create_dir_all(colliding_path.parent().unwrap()).unwrap();
+        std::fs::write(&colliding_path, "collision blocker").unwrap();
+
+        let prep_err = rt
+            .prepare_managed_worktree_for_cli(&task_id)
+            .expect_err("git worktree failure in valid git repo must fail closed");
+        assert!(
+            matches!(prep_err, TaskError::Conflict(_)),
+            "expected Conflict error, got: {prep_err:?}"
+        );
+        let detail = rt.get_task_detail(&task_id).unwrap();
+        assert_eq!(detail.status, AgentTaskStatus::Queued);
+        assert_eq!(detail.workspace_mode, WorkspaceMode::ManagedWorktree);
+        assert!(detail.worktree_branch.is_none());
+
+        // Direct claim must also fail closed and roll back to Queued instead of falling back to Inplace.
+        let claim_err = rt
+            .claim_task(
+                &task_id,
+                WorkerIdentity {
+                    worker_kind: "codex".into(),
+                    worker_id: "codex-fail-closed-1".into(),
+                    worker_name: Some("Codex".into()),
+                    worker_session_id: None,
+                    external_ref: None,
+                    identity_verified: false,
+                    identity_source: "self_reported".into(),
+                },
+                None,
+            )
+            .expect_err("claim must fail closed when managed worktree fails on valid git repo");
+        assert!(matches!(claim_err, TaskError::Conflict(_)));
+        let detail_after_claim = rt.get_task_detail(&task_id).unwrap();
+        assert_eq!(detail_after_claim.status, AgentTaskStatus::Queued);
+        assert_eq!(
+            detail_after_claim.workspace_mode,
+            WorkspaceMode::ManagedWorktree
+        );
+        assert!(detail_after_claim.worker.is_none());
+        assert!(project_dir.is_dir());
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn legacy_result_self_reported_usage_is_sanitized_on_read() {
+        let (base, _project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let (_, created) = rt
+            .submit_task(
+                &principal,
+                AgentTaskSubmitRequest {
+                    title: "Legacy usage read sanitization".into(),
+                    goal: "Ensure get_result_for strips model/effort from legacy stored usage"
+                        .into(),
+                    root: "work".into(),
+                    cwd: "repo".into(),
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["none".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::Inplace),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(300),
+                    max_revisions: Some(1),
+                    idempotency_key: "idem-legacy-usage-read-1".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        let task_id = created.task_id;
+
+        rt.claim_task(
+            &task_id,
+            WorkerIdentity {
+                worker_kind: "codex".into(),
+                worker_id: "codex-legacy-1".into(),
+                worker_name: Some("Codex".into()),
+                worker_session_id: None,
+                external_ref: None,
+                identity_verified: false,
+                identity_source: "self_reported".into(),
+            },
+            None,
+        )
+        .unwrap();
+        rt.submit_result(
+            &task_id,
+            "codex-legacy-1",
+            ResultSubmitInput {
+                summary: "done".into(),
+                self_reported_usage: Some(serde_json::json!({
+                    "model": "secret-model-v1",
+                    "effort": "xhigh",
+                    "tokens": 500
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Simulate a legacy on-disk record that still had raw model/effort in latest_result.
+        {
+            let mut st = rt.state.lock().unwrap();
+            let rec = st.tasks.get_mut(&task_id).unwrap();
+            rec.latest_result.as_mut().unwrap().self_reported_usage = Some(serde_json::json!({
+                "model": "legacy-leaked-model",
+                "effort": "max",
+                "duration_ms": 4200
+            }));
+        }
+
+        let public_result = rt.get_result_for(&principal.token_id, &task_id).unwrap();
+        let usage = public_result
+            .self_reported_usage
+            .expect("duration_ms should remain");
+        let obj = usage.as_object().unwrap();
+        assert_eq!(obj.get("duration_ms").and_then(|v| v.as_u64()), Some(4200));
+        assert!(obj.get("model").is_none());
+        assert!(obj.get("effort").is_none());
+
+        // Local MCP detail (muselink_get_task) must also strip legacy private usage fields.
+        let mcp_detail = rt.get_task_for_mcp(&task_id).unwrap();
+        let mcp_usage = mcp_detail
+            .latest_result
+            .as_ref()
+            .and_then(|r| r.self_reported_usage.as_ref())
+            .and_then(|v| v.as_object())
+            .expect("mcp detail keeps numeric duration_ms");
+        assert_eq!(
+            mcp_usage.get("duration_ms").and_then(|v| v.as_u64()),
+            Some(4200)
+        );
+        assert!(mcp_usage.get("model").is_none());
+        assert!(mcp_usage.get("effort").is_none());
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn record_execution_preserves_mcp_reported_effort_when_process_finish_has_none() {
+        let (base, _project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let (_, created) = rt
+            .submit_task(
+                &principal,
+                AgentTaskSubmitRequest {
+                    title: "Preserve MCP reported effort on CLI finish".into(),
+                    goal: "Ensure process finish snapshot without effort preserves MCP reported effort"
+                        .into(),
+                    root: "work".into(),
+                    cwd: "repo".into(),
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["none".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::Inplace),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(300),
+                    max_revisions: Some(1),
+                    idempotency_key: "idem-preserve-effort-1".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        let task_id = created.task_id;
+        let run_id = "run-effort-keep-1".to_owned();
+
+        let initial_run = crate::core::cli_model::Execution {
+            run_id: run_id.clone(),
+            tool: crate::core::cli_runner::LocalCliTool::Codex,
+            started_at: now_iso(),
+            finished_at: None,
+            outcome: "running".into(),
+            requested: Some("gpt-6.3-astra".into()),
+            source: "once".into(),
+            requested_effort: None,
+            effort_source: Some("cli".into()),
+            configured: None,
+            reported: vec![],
+            reported_effort: None,
+            claimed: false,
+            worker_id: None,
+            handoff: 0,
+        };
+        rt.record_execution(&task_id, initial_run.clone());
+
+        rt.claim_with_run(
+            &task_id,
+            WorkerIdentity {
+                worker_kind: "codex".into(),
+                worker_id: "codex-effort-1".into(),
+                worker_name: Some("Codex".into()),
+                worker_session_id: None,
+                external_ref: None,
+                identity_verified: false,
+                identity_source: "self_reported".into(),
+            },
+            None,
+            Some(run_id.as_str()),
+        )
+        .unwrap();
+
+        rt.submit_result(
+            &task_id,
+            "codex-effort-1",
+            ResultSubmitInput {
+                summary: "done".into(),
+                self_reported_usage: Some(serde_json::json!({
+                    "model": "gpt-6.3-astra",
+                    "reasoning_effort": "xhigh",
+                    "tokens": 120
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Simulate CLI process exit writing a finished snapshot without process-side effort.
+        let mut finished_run = initial_run;
+        finished_run.finished_at = Some(now_iso());
+        finished_run.outcome = "exited".into();
+        finished_run.reported_effort = None;
+        rt.record_execution(&task_id, finished_run);
+
+        let execs = rt.executions(&task_id);
+        assert_eq!(execs.len(), 1);
+        assert_eq!(execs[0].reported_effort.as_deref(), Some("xhigh"));
+        assert!(execs[0].reported.iter().any(|m| m == "gpt-6.3-astra"));
+
+        // Verify persisted meta.json on disk also retains reported_effort.
+        let (reloaded, _) = rt
+            .store
+            .load_single_task(&task_id)
+            .unwrap()
+            .expect("persisted task record");
+        assert_eq!(
+            reloaded.cli_executions[0].reported_effort.as_deref(),
+            Some("xhigh")
+        );
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn corrupt_head_in_git_repo_fails_closed_while_empty_repo_falls_back_inplace() {
+        let (base, project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+
+        // 1. Corrupt HEAD in a repo that already has commits -> must fail closed (Conflict).
+        std::fs::write(
+            project_dir.join(".git").join("HEAD"),
+            "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n",
+        )
+        .unwrap();
+        let (_, corrupt_created) = rt
+            .submit_task(
+                &principal,
+                AgentTaskSubmitRequest {
+                    title: "Corrupt HEAD fail-closed".into(),
+                    goal: "Ensure corrupt detached HEAD never falls back to inplace".into(),
+                    root: "work".into(),
+                    cwd: "repo".into(),
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["none".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::ManagedWorktree),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(300),
+                    max_revisions: Some(1),
+                    idempotency_key: "idem-corrupt-head-1".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        let corrupt_id = corrupt_created.task_id;
+        assert!(matches!(
+            rt.prepare_managed_worktree_for_cli(&corrupt_id),
+            Err(TaskError::Conflict(_))
+        ));
+        assert!(matches!(
+            rt.claim_task(
+                &corrupt_id,
+                WorkerIdentity {
+                    worker_kind: "codex".into(),
+                    worker_id: "codex-corrupt-1".into(),
+                    worker_name: Some("Codex".into()),
+                    worker_session_id: None,
+                    external_ref: None,
+                    identity_verified: false,
+                    identity_source: "self_reported".into(),
+                },
+                None,
+            ),
+            Err(TaskError::Conflict(_))
+        ));
+        let corrupt_detail = rt.get_task_detail(&corrupt_id).unwrap();
+        assert_eq!(corrupt_detail.status, AgentTaskStatus::Queued);
+        assert_eq!(
+            corrupt_detail.workspace_mode,
+            WorkspaceMode::ManagedWorktree
+        );
+
+        // 2. Genuinely empty unborn git repo -> gracefully falls back to Inplace.
+        let work_root = project_dir.parent().unwrap();
+        let empty_repo = work_root.join("empty_repo");
+        std::fs::create_dir_all(&empty_repo).unwrap();
+        let init_status = std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(&empty_repo)
+            .status()
+            .unwrap();
+        assert!(init_status.success());
+
+        let (_, empty_created) = rt
+            .submit_task(
+                &principal,
+                AgentTaskSubmitRequest {
+                    title: "Empty unborn git repo inplace fallback".into(),
+                    goal: "Ensure genuinely empty git repo still falls back to inplace".into(),
+                    root: "work".into(),
+                    cwd: "empty_repo".into(),
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["none".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::ManagedWorktree),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(300),
+                    max_revisions: Some(1),
+                    idempotency_key: "idem-empty-repo-1".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        let prepared_empty = rt
+            .prepare_managed_worktree_for_cli(&empty_created.task_id)
+            .unwrap();
+        assert_eq!(prepared_empty.workspace_mode, WorkspaceMode::Inplace);
+
+        // 3. Plain non-git folder -> gracefully falls back to Inplace.
+        let plain_dir = work_root.join("plain_dir");
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        let (_, plain_created) = rt
+            .submit_task(
+                &principal,
+                AgentTaskSubmitRequest {
+                    title: "Plain directory inplace fallback".into(),
+                    goal: "Ensure non-git directory falls back to inplace".into(),
+                    root: "work".into(),
+                    cwd: "plain_dir".into(),
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["none".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::ManagedWorktree),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(300),
+                    max_revisions: Some(1),
+                    idempotency_key: "idem-plain-dir-1".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        let prepared_plain = rt
+            .prepare_managed_worktree_for_cli(&plain_created.task_id)
+            .unwrap();
+        assert_eq!(prepared_plain.workspace_mode, WorkspaceMode::Inplace);
 
         let _ = std::fs::remove_dir_all(base);
     }

@@ -872,6 +872,8 @@ pub struct TaskRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cli_executions: Vec<crate::core::cli_model::Execution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_reported_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_attempt: Option<PreviousAttempt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_code: Option<String>,

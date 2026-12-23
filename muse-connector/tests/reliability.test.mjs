@@ -936,8 +936,16 @@ for (const remote of [false, true]) {
     const text = await summary.innerText();
     assert(text.includes("Workstation Alpha"), text);
     assert(text.includes("等 3 个 Muse"), text);
-    const targetTitle = await page.locator(remote ? "#tm-target" : '[data-slot="grant-summary"] > span:first-child').getAttribute("title");
-    assert(targetTitle?.includes("Workstation Alpha Very Long Name") && targetTitle?.includes("Research Gamma Build Runner"), targetTitle);
+    if (remote) {
+      const targetTitle = await page.locator("#tm-target").getAttribute("title");
+      assert(targetTitle?.includes("Workstation Alpha Very Long Name") && targetTitle?.includes("Research Gamma Build Runner"), targetTitle);
+    } else {
+      await page.locator('[data-slot="grant-summary"] > span:first-child').hover();
+      const tip = page.getByRole("tooltip");
+      await tip.waitFor();
+      const targetTitle = await tip.innerText();
+      assert(targetTitle.includes("Workstation Alpha Very Long Name") && targetTitle.includes("Research Gamma Build Runner"), targetTitle);
+    }
   });
 }
 
@@ -1126,7 +1134,8 @@ test("macOS mounted folder picker confirms the selected subfolder before saving"
   const badgeStyle = await offline.getAttribute("class");
   assert.equal(await offline.locator(".bg-status-warning").count(), 1);
   const finder = page.getByRole("button", { name: "打开访达" });
-  const rowItems = [page.getByTitle(path), offline, finder,
+  const pathLabel = page.getByText(path, { exact: true }).first();
+  const rowItems = [pathLabel, offline, finder,
     page.getByRole("button", { name: "移除目录 Design" })];
   const centers = await Promise.all(rowItems.map(async item => {
     const { y, height } = await item.boundingBox();
@@ -1135,6 +1144,9 @@ test("macOS mounted folder picker confirms the selected subfolder before saving"
   assert(Math.max(...centers) - Math.min(...centers) < 2);
   await finder.hover();
   await page.getByRole("tooltip").filter({ hasText: "⌘K" }).waitFor();
+  await offline.hover();
+  await pathLabel.hover();
+  await page.getByRole("tooltip").filter({ hasText: path }).waitFor();
   await update({ mounts: [["/Volumes/NAS", "smbfs"]] });
   await page.getByRole("button", { name: "刷新" }).click();
   const mounted = page.getByText("已挂载", { exact: true });
@@ -1242,24 +1254,29 @@ test("model manager stays compact and saves edits together", async t => {
   await manage.click();
   await page.getByRole("button", {name: /Codex · Model/}).click();
   await page.getByRole("button", {name: "Use CLI default", exact:true}).click();
+  await page.getByRole("combobox", {name: /Codex · Reasoning effort/}).click();
+  await page.getByRole("option", {name: "High", exact:true}).click();
   await page.getByRole("button", {name: /Antigravity · Model/}).click();
   await page.getByRole("button", {name: "Load models from agy"}).click();
-  await page.getByRole("button", {name: "model-two",exact:true}).click();
+  await page.getByRole("button", {name: /Model Two/}).click();
   assert.equal((await calls()).length, 0);
   await page.getByRole("button", {name:"Save changes"}).click();
-  assert.deepEqual((await calls()).at(-1), {command:"set_cli_models",args:{changes:{codex:"",antigravity:"model-two"}}});
-  await page.getByText("Codex · Use CLI default", {exact:true}).waitFor();
+  assert.deepEqual((await calls()).at(-1), {
+    command:"set_cli_models",
+    args:{changes:{codex:"",antigravity:"model-two"}, effortChanges:{codex:"high"}},
+  });
+  await page.getByText("Codex · Use CLI default · High", {exact:true}).waitFor();
 });
 
-test("choosing a model never starts a task and overrides last one run", async t => {
+test("choosing a model directly from the dropdown never starts a task and overrides last one run", async t => {
   const {page, calls} = await setup(t, false, {...modelState, view:"page", taskRows:[modelTask]});
   const choose = page.getByRole("button", {name:/Choose tool and model/});
   const run = page.getByRole("button", {name:"Run now",exact:true});
   for (const model of ["manual-model",""]) {
     await choose.click();
-    await page.getByRole("button", {name:/Codex · Model · Use MuseLink default/}).click();
     const search = page.getByRole("textbox", {name:"Search or enter a model ID"});
     if (model) {
+      await page.getByRole("group", {name:"Reasoning effort"}).getByRole("button", {name:"High", exact:true}).click();
       await search.fill(model);
       await search.press("Enter");
     } else {
@@ -1267,23 +1284,24 @@ test("choosing a model never starts a task and overrides last one run", async t 
       await page.keyboard.press("ArrowDown");
       await page.keyboard.press("Enter");
     }
-    const before = (await calls()).length;
-    await page.getByRole("button", {name:"Apply selection"}).click();
-    assert.equal((await calls()).length, before);
+    assert.equal((await calls()).length, model ? 0 : 1);
     assert.ok((await choose.innerText()).includes(model || "CLI default"));
     await run.click();
-    assert.deepEqual((await calls()).at(-1), {command:"run_agent_task_with_cli",args:{taskId:"qa", tool:"codex", model}});
+    const expectedArgs = model
+      ? {taskId:"qa", tool:"codex", model, effort:"high"}
+      : {taskId:"qa", tool:"codex", model};
+    assert.deepEqual((await calls()).at(-1), {command:"run_agent_task_with_cli",args:expectedArgs});
     await page.getByText("Codex · saved-model", {exact:true}).waitFor();
   }
 });
 
-test("model search matches existing names and lets users cancel or change tools", async t => {
+test("model dropdown searches local candidates, cancels cleanly, and switches tools inline", async t => {
   const {page, calls} = await setup(t, false, {...modelState, view:"page", taskRows:[modelTask]});
   await page.setViewportSize({width:680, height:500});
   const choose = page.getByRole("button", {name:/Choose tool and model/});
-  const apply = page.getByRole("button", {name:"Apply selection"});
   await choose.click();
-  await page.getByRole("button", {name:/Codex · Model/}).click();
+  // Codex cached candidate is visible immediately without an extra network round-trip.
+  await page.getByRole("button", {name:"gpt-6.3-astra", exact:true}).waitFor();
   const search = page.getByRole("textbox", {name:"Search or enter a model ID"});
   await search.click();
   const beforeFilter = await search.boundingBox();
@@ -1292,22 +1310,21 @@ test("model search matches existing names and lets users cancel or change tools"
   await page.getByText("Model IDs can have up to 128 characters").waitFor();
   assert.equal(await search.getAttribute("aria-invalid"), "true");
   assert.deepEqual(await search.boundingBox(), beforeFilter);
-  await search.fill("custom");
-  await search.press("Enter");
-  await page.getByRole("button", {name:/Codex · Model · custom\/model/}).waitFor();
   await page.keyboard.press("Escape");
-  await apply.waitFor({state:"hidden"});
+  await search.waitFor({state:"hidden"});
   assert.match(await choose.innerText(), /saved-model/);
   await choose.click();
-  await page.getByRole("dialog").getByRole("combobox").click();
-  await page.getByRole("option", {name:"Claude Code"}).click();
-  await page.getByRole("button", {name:/Claude Code · Model · Use CLI default/}).click();
+  await search.fill("custom");
+  await search.press("Enter");
+  assert.equal(await choose.getAttribute("aria-label"), "Choose tool and model · Codex · custom/model");
+  await choose.click();
+  await page.getByRole("group", {name:"Execution tool"}).getByRole("button", {name:"Claude Code", exact:true}).click();
+  await page.getByRole("button", {name:"sonnet", exact:true}).waitFor();
   const name = "test-model-" + "a".repeat(110);
   await search.fill(name);
   await search.press("Enter");
-  await apply.click();
   assert.equal((await calls()).length, 0);
-  assert.equal(await choose.getAttribute("title"), "Claude Code · " + name);
+  assert.equal(await choose.getAttribute("aria-label"), "Choose tool and model · Claude Code · " + name);
   const run = page.getByRole("button", {name:"Run now",exact:true});
   const bounds = await run.boundingBox();
   assert.ok(bounds.x + bounds.width <= 680 && bounds.y + bounds.height <= 500);
@@ -1315,23 +1332,31 @@ test("model search matches existing names and lets users cancel or change tools"
   assert.deepEqual((await calls()).at(-1), {command:"run_agent_task_with_cli",args:{taskId:"qa",tool:"claude",model:name}});
 });
 
-test("task model summaries distinguish requests from reports and hide stale claims", async t => {
+test("task model summaries show configured, alias, MCP self-report, and Unknown for legacy tasks", async t => {
   const record = {run_id:"1", started_at:modelTask.created_at, claimed:true, worker_id:"w", handoff:0,
-    tool:"codex", source:"once", requested:"test-model", configured:{name:"local-profile", source:"user"}, reported:[]};
+    tool:"codex", source:"once", requested:"test-model", requested_effort:"high", configured:{name:"local-profile", source:"user", alias:false}, reported:[]};
   const task = {...modelTask, status:"running", worker:{worker_id:"w",worker_kind:"codex"},cli_executions:[record]};
   const {page, update} = await setup(t, false, {...modelState, view:"page", taskRows:[task]});
-  await page.getByText(/Requested test-model/).first().waitFor();
-  assert.equal(await page.getByText(/local-profile/).first().isVisible(),false);
+  await page.getByText(/test-model · High/).first().waitFor();
+  assert.equal(await page.getByText(/local-profile/).count(), 0);
   await page.getByRole("button",{name:"Model details"}).click();
   await page.getByText(/local-profile/).first().waitFor();
+  await page.keyboard.press("Escape");
   await update({revision:2, taskRows:[{...task,cli_executions:[{...record,reported:["first","second"]}]}]});
   await page.getByText(/Multiple models/).first().waitFor();
-  await update({revision:3,taskRows:[{...task,handoff_count:1}]});
-  await page.getByText(/Multiple models/).first().waitFor({state:"hidden"});
-  assert.equal(await page.getByText(/Requested test-model/).count(),0);
-  await update({revision:4, taskRows:[{...task, cli_executions:[{...record,requested:null,configured:null}]}]});
-  await page.getByText("Model details", {exact:true}).first().waitFor({state:"hidden"});
-  assert.equal(await page.getByText(/local-profile/).count(),0);
+  // Configured-only run (with alias) displays model and Alias badge.
+  await update({revision:3, taskRows:[{...task,cli_executions:[{...record,requested:null,requested_effort:null,reported:[],configured:{name:"opusplan",source:"user",alias:true}}]}]});
+  await page.getByText("opusplan", {exact:true}).first().waitFor();
+  await page.getByText("Alias", {exact:true}).first().waitFor();
+  // Executed task with empty config/report shows Unknown in detail.
+  await update({revision:4, taskRows:[{...task, cli_executions:[{...record,requested:null,requested_effort:null,configured:null,reported:[]}]}]});
+  await page.getByText("Unknown", {exact:true}).first().waitFor();
+  // Legacy v0.7.2 task (no cli_executions, no mcp_reported_model) opens cleanly and shows Unknown.
+  await update({revision:5, taskRows:[{...task, cli_executions:undefined, mcp_reported_model:undefined}]});
+  await page.getByText("Unknown", {exact:true}).first().waitFor();
+  // External MCP self-reported model shows even without cli_executions.
+  await update({revision:6, taskRows:[{...task, cli_executions:undefined, mcp_reported_model:"claude-external-v1"}]});
+  await page.getByText("claude-external-v1", {exact:true}).first().waitFor();
 });
 
 const endedRun = {
@@ -1388,17 +1413,20 @@ test("model history normalizes Claude context notation only, without hiding mode
   const {page, update} = await setup(t, false, {...modelState,view:"page",taskRows:[claimedTask]});
   await page.getByRole("button",{name:"Model details"}).click();
   const warning = page.getByText("CLI reported a different model", {exact:true});
-  await page.getByText(/Reported by CLI · DeepSeek/).first().waitFor();
+  const popoverWarning = page.locator("[data-slot='popover-content']").getByText("CLI reported a different model", {exact:true});
+  await page.getByText(/Reported by CLI/).first().waitFor();
   assert.equal(await warning.count(),0);
-  assert.equal(await page.getByText(/This run · DeepSeek/).count(),0);
+  assert.equal(await page.getByText(/This run/).count(),0);
   for (const [index, reported] of ["DeepSeek-V4-Pro[200k]","deepseek-V4-Pro[1m]","Other[1m]"].entries()) {
     await update({revision:index+2,taskRows:[{...claimedTask,cli_executions:[{...endedRun,reported:[reported]}]}]});
-    await page.getByText("Reported by CLI · "+reported,{exact:true}).waitFor();
-    assert.equal(await warning.count(),1);
+    await page.locator("[data-slot='popover-content']").getByText(reported,{exact:true}).waitFor();
+    assert.equal(await popoverWarning.count(),1);
+    assert.equal(await warning.count(),2);
   }
   await update({revision:6,taskRows:[{...claimedTask,cli_executions:[{...endedRun,tool:"codex"}]}]});
-  await page.getByText(/Reported by CLI · DeepSeek/).first().waitFor();
-  assert.equal(await warning.count(),1);
+  await page.locator("[data-slot='popover-content']").getByText("DeepSeek-V4-Pro[1m]",{exact:true}).waitFor();
+  assert.equal(await popoverWarning.count(),1);
+  assert.equal(await warning.count(),2);
 });
 
 test("model sidebar keeps the merge label on one line with long model names", async t => {
@@ -1409,7 +1437,13 @@ test("model sidebar keeps the merge label on one line with long model names", as
   await page.getByRole("button",{name:/默认空间/}).first().click();
   const merge = page.getByText("待合并",{exact:true}).first();
   await merge.waitFor();
-  const label = page.getByTitle("Claude Code · CLI 自报 · " + task.cli_executions[0].reported[0], {exact:true});
+  const label = page.locator(
+    '[data-model-label="' +
+      "Claude Code · CLI 自报 · " +
+      task.cli_executions[0].reported[0] +
+      " · CLI 自报与指定模型不同" +
+      '"]',
+  );
   await label.waitFor();
   assert.equal(await label.evaluate(el => el.querySelector(".sr-only")?.textContent.trim()), "Claude Code ·");
   const result = await merge.evaluate(el => {
@@ -1419,4 +1453,36 @@ test("model sidebar keeps the merge label on one line with long model names", as
     return { lines:r.getClientRects().length, fits:row.scrollWidth <= row.clientWidth+1 };
   });
   assert.deepEqual(result,{lines:1, fits:true});
+});
+
+test("switching to a model that does not support the current effort clears incompatible effort before launch and save", async t => {
+  // 1. LaunchModelPopover: Codex medium -> gpt-6.3-astra (supports low/high/xhigh/persistent, not medium)
+  const {page, calls} = await setup(t, false, {...modelState, view:"page", taskRows:[modelTask]});
+  const choose = page.getByRole("button", {name:/Choose tool and model/});
+  const run = page.getByRole("button", {name:"Run now", exact:true});
+  await choose.click();
+  await page.getByRole("group", {name:"Reasoning effort"}).getByRole("button", {name:"Medium", exact:true}).click();
+  assert.match(await choose.innerText(), /Medium/);
+  await page.getByRole("button", {name:"gpt-6.3-astra", exact:true}).click();
+  assert.ok(!(await choose.innerText()).includes("Medium"), "incompatible effort should be cleared from trigger");
+  await run.click();
+  assert.deepEqual((await calls()).at(-1), {
+    command: "run_agent_task_with_cli",
+    args: {taskId:"qa", tool:"codex", model:"gpt-6.3-astra"},
+  });
+
+  // 2. DefaultEditor: selecting medium then switching to gpt-6.3-astra resets effort to CLI default
+  const {page: connectPage, calls: connectCalls} = await setup(t, false, {
+    ...modelState,
+    view: "connect",
+    desktop: {agent_task_cli_models: {codex: "saved-model"}, agent_task_cli_efforts: {codex: "medium"}},
+  });
+  await connectPage.getByRole("button", {name:"Manage models"}).click();
+  await connectPage.getByRole("button", {name:/Codex · Model/}).click();
+  await connectPage.getByRole("button", {name:"gpt-6.3-astra", exact:true}).click();
+  await connectPage.getByRole("button", {name:"Save changes"}).click();
+  assert.deepEqual((await connectCalls()).at(-1), {
+    command: "set_cli_models",
+    args: {changes:{codex:"gpt-6.3-astra"}, effortChanges:{codex:""}},
+  });
 });

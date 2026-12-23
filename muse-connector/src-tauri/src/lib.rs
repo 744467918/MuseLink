@@ -477,14 +477,23 @@ async fn refresh_local_cli_tools(
 }
 #[tauri::command]
 async fn set_cli_models(
-    changes: std::collections::BTreeMap<core::cli_runner::LocalCliTool, String>,
+    changes: Option<std::collections::BTreeMap<core::cli_runner::LocalCliTool, String>>,
+    effort_changes: Option<std::collections::BTreeMap<core::cli_runner::LocalCliTool, String>>,
     state: tauri::State<'_, Services>,
 ) -> Result<(), String> {
-    state.set_cli_models(changes)
+    let controller = state.inner().clone();
+    let model_changes = changes.unwrap_or_default();
+    let efforts = effort_changes.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || controller.set_cli_models(model_changes, efforts))
+        .await
+        .map_err(|_| "failed to save CLI model settings".to_owned())?
 }
 #[tauri::command]
-async fn agy_models(state: tauri::State<'_, Services>) -> Result<Vec<String>, String> {
-    Ok(state.agy_models().await)
+async fn agy_models(
+    refresh: Option<bool>,
+    state: tauri::State<'_, Services>,
+) -> Result<Vec<core::cli_model::AgyModelEntry>, String> {
+    Ok(state.agy_models(refresh.unwrap_or(false)).await)
 }
 #[tauri::command]
 async fn cli_model_config(
@@ -498,13 +507,14 @@ async fn cli_model_config(
 #[tauri::command]
 async fn run_agent_task_with_cli(
     model: Option<String>,
+    effort: Option<String>,
     task_id: String,
     tool: Option<core::cli_runner::LocalCliTool>,
     state: tauri::State<'_, Services>,
 ) -> Result<core::cli_runner::CliRunView, String> {
     let controller = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        controller.run_agent_task_with_cli(model.as_deref(), &task_id, tool)
+        controller.run_agent_task_with_cli(model.as_deref(), effort.as_deref(), &task_id, tool)
     })
     .await
     .map_err(|_| "failed to run task with local CLI".to_owned())?

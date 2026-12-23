@@ -37,8 +37,25 @@ window.__TAURI_INTERNALS__ = {
       return !window.unreadableStore;
     }
     if (command === "list_agent_tasks") return state.taskRows;
-    if (command === "cli_model_config") return [{codex:{name:"local-profile",source:"user"}},{codex:["custom/model"]}];
-    if (command === "agy_models") return ["model-one", "model-two"];
+    if (command === "cli_model_config") {
+      return {
+        configured: { codex: { name: "local-profile", source: "user", alias: false, effort: "medium" } },
+        recent: { codex: ["custom/model"] },
+        available: { codex: ["gpt-6.3-astra"], claude: ["sonnet", "opus"] },
+        model_labels: { antigravity: { "model-one": "Model One (High)" } },
+        effort_options: {
+          codex: { "gpt-6.3-astra": ["low", "high", "xhigh", "persistent"], "__default__": ["low", "medium", "high"] },
+          claude: { "__default__": ["low", "medium", "high", "xhigh", "max"] },
+          antigravity: { "__default__": ["none", "low", "medium", "high", "xhigh", "max"] },
+        },
+      };
+    }
+    if (command === "agy_models") {
+      return [
+        { id: "model-one", label: "Model One" },
+        { id: "model-two", label: "Model Two" },
+      ];
+    }
     if (command === "check_legacy") return null;
     if (command === "get_snapshot") return new Promise(resolve => window.pendingSnapshots.push(resolve));
     if (command === "list_network_mounts") {
@@ -132,11 +149,22 @@ window.renderQA = (patch) => {
       }
       if (command === "set_cli_models") {
         const models = { ...state.desktop.agent_task_cli_models };
-        for (const [tool, name] of Object.entries(args.changes)) {
+        const efforts = { ...state.desktop.agent_task_cli_efforts };
+        for (const [tool, name] of Object.entries(args.changes ?? {})) {
           if (name) models[tool] = name;
           else delete models[tool];
         }
-        window.renderQA({ desktop: { ...state.desktop, agent_task_cli_models: models } });
+        for (const [tool, level] of Object.entries(args.effortChanges ?? {})) {
+          if (level) efforts[tool] = level;
+          else delete efforts[tool];
+        }
+        window.renderQA({
+          desktop: {
+            ...state.desktop,
+            agent_task_cli_models: models,
+            agent_task_cli_efforts: efforts,
+          },
+        });
       }
       if (command === "save_search_backend") {
         if (state.failSearchBackend) return { ok: false, error: "invalid executable" };

@@ -7,7 +7,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -244,19 +247,37 @@ fn managed_invocation(
     mode: CliPermissionMode,
     timeout: Duration,
     model: Option<&str>,
+    effort: Option<&str>,
 ) -> CliInvocation {
     let mut args = cli_adapters::build_tool_args(tool, mode, timeout);
     if tool == LocalCliTool::Claude {
         args.extend(["--output-format".into(), "json".into()]);
     }
-    if let Some(name) = model {
-        // Keep the Codex stdin sentinel last, before any Windows batch quoting.
-        let pos = if tool == LocalCliTool::Codex {
-            args.len() - 1
+    let insert_pos = |args: &[String]| {
+        if tool == LocalCliTool::Codex {
+            args.len().saturating_sub(1)
         } else {
             args.len()
-        };
+        }
+    };
+    if let Some(name) = model {
+        // Keep the Codex stdin sentinel last, before any Windows batch quoting.
+        let pos = insert_pos(&args);
         args.splice(pos..pos, ["--model".into(), name.into()]);
+    }
+    if let Some(level) = effort {
+        let pos = insert_pos(&args);
+        match tool {
+            LocalCliTool::Codex => {
+                args.splice(
+                    pos..pos,
+                    ["-c".into(), format!("model_reasoning_effort={level}")],
+                );
+            }
+            LocalCliTool::Claude | LocalCliTool::Antigravity => {
+                args.splice(pos..pos, ["--effort".into(), level.into()]);
+            }
+        }
     }
     wrap_invocation(executable, args)
 }
@@ -864,6 +885,11 @@ struct RunnerInner {
     auto_preflight_failures: HashMap<(String, u64), u32>,
 }
 
+struct CachedAgyModels {
+    executable: PathBuf,
+    entries: Vec<cli_model::AgyModelEntry>,
+}
+
 pub(crate) struct CliRunner {
     inner: Arc<Mutex<RunnerInner>>,
     on_change: Arc<dyn Fn() + Send + Sync>,
@@ -873,6 +899,8 @@ pub(crate) struct CliRunner {
     protect_secret: Arc<Mutex<Option<SecretProtectFn>>>,
     pre_claim_timeout: Arc<Mutex<Duration>>,
     auth_cooldown_until: Arc<Mutex<HashMap<LocalCliTool, Instant>>>,
+    agy_models_cache: Arc<Mutex<Option<CachedAgyModels>>>,
+    agy_models_gen: Arc<AtomicU64>,
 }
 
 impl CliRunner {
@@ -896,6 +924,8 @@ impl CliRunner {
             protect_secret: Arc::new(Mutex::new(None)),
             pre_claim_timeout: Arc::new(Mutex::new(DEFAULT_PRE_CLAIM_TIMEOUT)),
             auth_cooldown_until: Arc::new(Mutex::new(HashMap::new())),
+            agy_models_cache: Arc::new(Mutex::new(None)),
+            agy_models_gen: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -1034,6 +1064,11 @@ impl CliRunner {
         };
         guard.detected_cache = Some(final_tools.clone());
         drop(guard);
+        {
+            let mut cache = self.agy_models_cache.lock().unwrap();
+            self.agy_models_gen.fetch_add(1, Ordering::SeqCst);
+            *cache = None;
+        }
         (self.on_change)();
         final_tools
     }
@@ -1047,6 +1082,11 @@ impl CliRunner {
         guard.custom_paths = custom_paths;
         guard.detected_cache = Some(fresh.clone());
         drop(guard);
+        {
+            let mut cache = self.agy_models_cache.lock().unwrap();
+            self.agy_models_gen.fetch_add(1, Ordering::SeqCst);
+            *cache = None;
+        }
         (self.on_change)();
         fresh
     }
@@ -1083,11 +1123,38 @@ impl CliRunner {
             .insert((task_id.to_owned(), change_seq))
     }
 
-    pub(crate) async fn agy_models(&self) -> Vec<String> {
+    pub(crate) fn cached_agy_models(&self) -> Option<Vec<cli_model::AgyModelEntry>> {
+        let current_exec = self
+            .cached_detected_tools()
+            .into_iter()
+            .find(|t| t.tool == LocalCliTool::Antigravity)
+            .and_then(|t| t.executable)
+            .map(PathBuf::from);
+        let guard = self.agy_models_cache.lock().unwrap();
+        let cached = guard.as_ref()?;
+        (current_exec.as_ref() == Some(&cached.executable)).then(|| cached.entries.clone())
+    }
+
+    pub(crate) async fn agy_models(&self, force_refresh: bool) -> Vec<cli_model::AgyModelEntry> {
         let tool = LocalCliTool::Antigravity;
+        let epoch = self.agy_models_gen.load(Ordering::SeqCst);
         let Ok(target) = self.resolve_executable_for_tool(tool) else {
+            let mut cache = self.agy_models_cache.lock().unwrap();
+            if self.agy_models_gen.load(Ordering::SeqCst) == epoch {
+                *cache = None;
+            }
             return vec![];
         };
+        if !force_refresh {
+            let guard = self.agy_models_cache.lock().unwrap();
+            if self.agy_models_gen.load(Ordering::SeqCst) == epoch
+                && let Some(cached) = guard.as_ref()
+                && cached.executable == target.executable
+                && !cached.entries.is_empty()
+            {
+                return cached.entries.clone();
+            }
+        }
         let invocation = wrap_invocation(&target.executable, vec!["models".into()]);
         let Ok((status, stdout, _)) = run_probe(tool, invocation, Duration::from_secs(20)).await
         else {
@@ -1096,17 +1163,36 @@ impl CliRunner {
         if !status.success() {
             return vec![];
         }
-        strip_ansi_escapes(&stdout)
+        let models: Vec<cli_model::AgyModelEntry> = strip_ansi_escapes(&stdout)
             .lines()
             .filter_map(|line| {
-                let (id, _) = line.split_once('\t')?;
+                let (id, raw_label) = line.split_once('\t')?;
                 if id.contains(' ') {
                     return None;
                 }
-                cli_model::clean(id)
+                let id = cli_model::clean(id)?;
+                let label = raw_label
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(128)
+                    .collect::<String>();
+                let label = if label.is_empty() { id.clone() } else { label };
+                Some(cli_model::AgyModelEntry { id, label })
             })
             .take(128)
-            .collect()
+            .collect();
+        let mut cache = self.agy_models_cache.lock().unwrap();
+        if self.agy_models_gen.load(Ordering::SeqCst) != epoch {
+            return vec![];
+        }
+        if !models.is_empty() {
+            *cache = Some(CachedAgyModels {
+                executable: target.executable,
+                entries: models.clone(),
+            });
+        }
+        models
     }
 
     fn resolve_executable_for_tool(&self, tool: LocalCliTool) -> Result<ResolvedCliTarget, String> {
@@ -1331,6 +1417,7 @@ impl CliRunner {
             permission_mode,
             run_timeout,
             selection.model.as_deref(),
+            selection.effort.as_deref(),
         );
 
         let mut extra_env: Vec<(String, String)> = Vec::new();
@@ -1340,6 +1427,14 @@ impl CliRunner {
                 cli_adapters::resolve_claude_plugin_env(target.editor_settings_path.as_deref());
             let protector = self.protect_secret.lock().unwrap().clone();
             for var in inherited {
+                // Never overwrite an explicitly set non-empty parent process environment variable
+                // (e.g. ANTHROPIC_MODEL) with editor plugin fallback values.
+                if std::env::var(&var.name)
+                    .ok()
+                    .is_some_and(|existing| !existing.trim().is_empty())
+                {
+                    continue;
+                }
                 if var.sensitive && !var.value.is_empty() {
                     if let Some(ref protect) = protector {
                         protect(&var.value);
@@ -1350,7 +1445,10 @@ impl CliRunner {
             }
         }
 
-        let execution = Execution::new(tool, selection, &cwd, &extra_env);
+        let execution = Execution::new(tool, selection, &cwd, &extra_env, &invocation.args);
+        if let Some(runtime) = ledger.upgrade() {
+            runtime.record_execution(&task_id, execution.clone());
+        }
         let prompt = if ledger.strong_count() > 0 {
             format!(
                 "{prompt}\n- Include cli_run_id \"{}\" in muselink_claim_task for this launch.",
@@ -1682,13 +1780,11 @@ async fn run_managed_cli(
             view.state = "running";
         }
     }
-    if let Some(runtime) = ledger.upgrade() {
-        runtime.record_execution(&task_id, execution.clone());
-    }
     (on_change)();
 
     let stdout_handle = child.stdout.take().map(|mut reader| {
         tauri::async_runtime::spawn(async move {
+            const MAX_CLAUDE_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
             let mut envelope = Vec::new();
             let mut tail = Vec::new();
             let mut chunk = [0u8; 2048];
@@ -1696,7 +1792,7 @@ async fn run_managed_cli(
                 if n == 0 {
                     break;
                 }
-                if tool == LocalCliTool::Claude && envelope.len() <= 1024 * 1024 {
+                if tool == LocalCliTool::Claude && envelope.len() <= MAX_CLAUDE_ENVELOPE_BYTES {
                     envelope.extend_from_slice(&chunk[..n]);
                 }
                 append_tail(&mut tail, &chunk[..n]);
@@ -1704,12 +1800,11 @@ async fn run_managed_cli(
             if tool == LocalCliTool::Claude
                 && let Some((models, result)) = cli_model::claude_result(&envelope)
             {
-                tail.clear();
-                append_tail(&mut tail, result.as_bytes());
+                if !result.trim().is_empty() {
+                    tail.clear();
+                    append_tail(&mut tail, result.as_bytes());
+                }
                 return (tail, models);
-            }
-            if envelope.starts_with(b"{") {
-                tail.clear();
             }
             (tail, Vec::new())
         })
@@ -1728,7 +1823,7 @@ async fn run_managed_cli(
                 }
                 append_tail(&mut tail, &chunk[..n]);
             }
-            (tail, summary.models)
+            (tail, summary.models, summary.effort)
         })
     });
 
@@ -1823,6 +1918,9 @@ async fn run_managed_cli(
     {
         stderr_raw = bytes.0;
         execution.reported.extend(bytes.1);
+        if execution.reported_effort.is_none() {
+            execution.reported_effort = bytes.2;
+        }
     }
     let stderr_tail = redact_sensitive_tail(tail_string(&stderr_raw), &sensitive_values);
     let mut combined = Vec::new();
@@ -2007,24 +2105,35 @@ mod tests {
                 CliPermissionMode::WorkspaceAuto,
                 CliPermissionMode::ToolDefault,
             ] {
-                let make = |model| {
+                let make = |model, effort| {
                     managed_invocation(
                         tool,
                         Path::new("tool"),
                         mode,
                         DEFAULT_CLI_RUN_TIMEOUT,
                         model,
+                        effort,
                     )
                     .args
                 };
-                let base = make(None);
-                let mut selected = make(Some("custom/model"));
+                let base = make(None, None);
+                let mut selected = make(Some("custom/model"), None);
                 let pos = selected.iter().position(|v| v == "--model").unwrap();
                 assert_eq!(selected[pos + 1], "custom/model");
                 selected.drain(pos..pos + 2);
                 assert_eq!(base, selected);
+                let with_effort = make(Some("custom/model"), Some("high"));
                 if tool == LocalCliTool::Codex {
                     assert_eq!(base.last().unwrap(), "-");
+                    assert_eq!(with_effort.last().unwrap(), "-");
+                    assert!(
+                        with_effort
+                            .iter()
+                            .any(|v| v == "model_reasoning_effort=high")
+                    );
+                } else {
+                    let epos = with_effort.iter().position(|v| v == "--effort").unwrap();
+                    assert_eq!(with_effort[epos + 1], "high");
                 }
             }
         }
@@ -2576,6 +2685,7 @@ mod tests {
                     CliPermissionMode::ToolDefault,
                     DEFAULT_CLI_RUN_TIMEOUT,
                     model,
+                    None,
                 );
                 let (status, out, err) =
                     run_probe(tool, inv, Duration::from_secs(5)).await.unwrap();
@@ -3052,6 +3162,155 @@ mod tests {
             .expect("run view");
         assert_eq!(run.state, "exited");
         assert!(run.error.is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn agy_models_cache_invalidates_when_custom_executable_changes() {
+        let base = std::env::temp_dir().join(format!(
+            "muse-cli-agy-cache-{}",
+            crate::core::token::generate()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let agy_a = write_test_script(
+            &base,
+            "agy-a",
+            "@echo off\r\n<nul set /p =gemini-alpha\tGemini Alpha\r\necho.\r\nexit /b 0\r\n",
+            "#!/bin/sh\nprintf 'gemini-alpha\\tGemini Alpha\\n'\nexit 0\n",
+        );
+        let agy_b = write_test_script(
+            &base,
+            "agy-b",
+            "@echo off\r\n<nul set /p =gemini-beta\tGemini Beta\r\necho.\r\nexit /b 0\r\n",
+            "#!/bin/sh\nprintf 'gemini-beta\\tGemini Beta\\n'\nexit 0\n",
+        );
+        #[cfg(windows)]
+        {
+            // PowerShell/cmd echo with literal tab character is cleaner via powershell or raw bytes.
+            std::fs::write(
+                &agy_a,
+                b"@echo off\r\necho gemini-alpha\tGemini Alpha\r\nexit /b 0\r\n",
+            )
+            .unwrap();
+            std::fs::write(
+                &agy_b,
+                b"@echo off\r\necho gemini-beta\tGemini Beta\r\nexit /b 0\r\n",
+            )
+            .unwrap();
+        }
+
+        let mut custom = BTreeMap::new();
+        custom.insert(
+            LocalCliTool::Antigravity,
+            agy_a.to_string_lossy().into_owned(),
+        );
+        let runner = CliRunner::new(custom, Arc::new(|| {}));
+        let first = runner.agy_models(false).await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, "gemini-alpha");
+        assert_eq!(runner.cached_agy_models().unwrap()[0].id, "gemini-alpha");
+
+        // Switch custom path to agy-b: cache must be invalidated immediately.
+        let mut custom_b = BTreeMap::new();
+        custom_b.insert(
+            LocalCliTool::Antigravity,
+            agy_b.to_string_lossy().into_owned(),
+        );
+        runner.set_custom_paths(custom_b);
+        assert!(runner.cached_agy_models().is_none());
+
+        let second = runner.agy_models(false).await;
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].id, "gemini-beta");
+        assert_eq!(runner.cached_agy_models().unwrap()[0].id, "gemini-beta");
+
+        // Refreshing detected tools also clears stale cache.
+        runner.refresh_detected_tools();
+        assert!(runner.cached_agy_models().is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn agy_models_slow_stale_probe_cannot_overwrite_newer_executable_cache() {
+        let base = std::env::temp_dir().join(format!(
+            "muse-cli-agy-race-{}",
+            crate::core::token::generate()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let started_marker = base.join("a-started.flag");
+        let agy_a = write_test_script(
+            &base,
+            "agy-slow-a",
+            "@echo off\r\nexit /b 0\r\n",
+            &format!(
+                "#!/bin/sh\necho started > '{}'\nsleep 1\nprintf 'gemini-alpha\\tGemini Alpha\\n'\nexit 0\n",
+                started_marker.display()
+            ),
+        );
+        let agy_b = write_test_script(
+            &base,
+            "agy-fast-b",
+            "@echo off\r\nexit /b 0\r\n",
+            "#!/bin/sh\nprintf 'gemini-beta\\tGemini Beta\\n'\nexit 0\n",
+        );
+        #[cfg(windows)]
+        {
+            let slow_bat = format!(
+                "@echo off\r\necho started>\"{}\"\r\nping -n 3 127.0.0.1 >nul\r\necho gemini-alpha\tGemini Alpha\r\nexit /b 0\r\n",
+                started_marker.display()
+            );
+            std::fs::write(&agy_a, slow_bat.as_bytes()).unwrap();
+            std::fs::write(
+                &agy_b,
+                b"@echo off\r\necho gemini-beta\tGemini Beta\r\nexit /b 0\r\n",
+            )
+            .unwrap();
+        }
+
+        let mut custom_a = BTreeMap::new();
+        custom_a.insert(
+            LocalCliTool::Antigravity,
+            agy_a.to_string_lossy().into_owned(),
+        );
+        let runner = Arc::new(CliRunner::new(custom_a, Arc::new(|| {})));
+
+        // Launch slow probe A in the background.
+        let runner_a = Arc::clone(&runner);
+        let slow_handle = tokio::spawn(async move { runner_a.agy_models(true).await });
+
+        // Wait until slow probe A has actually spawned before switching to B.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !started_marker.exists() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            started_marker.exists(),
+            "slow probe A did not start in time"
+        );
+
+        let mut custom_b = BTreeMap::new();
+        custom_b.insert(
+            LocalCliTool::Antigravity,
+            agy_b.to_string_lossy().into_owned(),
+        );
+        runner.set_custom_paths(custom_b);
+        let fast_b = runner.agy_models(false).await;
+        assert_eq!(fast_b.len(), 1);
+        assert_eq!(fast_b[0].id, "gemini-beta");
+
+        // Slow probe A finishes later: must return empty and must NOT overwrite B's cache.
+        let delayed_a = slow_handle.await.unwrap();
+        assert!(
+            delayed_a.is_empty(),
+            "stale probe A should be discarded, got: {delayed_a:?}"
+        );
+        let cached = runner
+            .cached_agy_models()
+            .expect("B cache must remain intact");
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].id, "gemini-beta");
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -3088,10 +3088,10 @@ impl ServiceController {
     }
 
     pub async fn set_agent_tasks_enabled(&self, enabled: bool) -> Result<(), String> {
-        let mut next = self.desktop_state();
-        next.agent_tasks_enabled = enabled;
-        self.profile.save_desktop(&next)?;
-        *self.desktop.write().unwrap() = next;
+        self.update_desktop(|next| {
+            next.agent_tasks_enabled = enabled;
+            Ok(true)
+        })?;
         self.agent_tasks.set_enabled(enabled);
         if enabled {
             self.start_local_mcp().await?;
@@ -3103,10 +3103,10 @@ impl ServiceController {
     }
 
     pub async fn set_agent_task_workspace_mode(&self, mode: WorkspaceMode) -> Result<(), String> {
-        let mut next = self.desktop_state();
-        next.agent_task_workspace_mode = mode;
-        self.profile.save_desktop(&next)?;
-        *self.desktop.write().unwrap() = next;
+        self.update_desktop(|next| {
+            next.agent_task_workspace_mode = mode;
+            Ok(true)
+        })?;
         self.agent_tasks.set_default_workspace_mode(mode);
         self.status.send_modify(|_| {});
         Ok(())
@@ -3116,10 +3116,10 @@ impl ServiceController {
         &self,
         mode: crate::core::agent_tokens::AgentTaskInboxMode,
     ) -> Result<(), String> {
-        let mut next = self.desktop_state();
-        next.agent_task_inbox_mode = mode;
-        self.profile.save_desktop(&next)?;
-        *self.desktop.write().unwrap() = next;
+        self.update_desktop(|next| {
+            next.agent_task_inbox_mode = mode;
+            Ok(true)
+        })?;
         self.agent_tasks.set_inbox_mode(mode);
         self.status.send_modify(|_| {});
         Ok(())
@@ -3131,7 +3131,6 @@ impl ServiceController {
         auto_run_tool: Option<LocalCliTool>,
         permission_mode: CliPermissionMode,
     ) -> Result<(), String> {
-        let mut next = self.desktop_state();
         let detected = self.cli_runner.detected_tools();
         let resolved_tool =
             auto_run_tool.or_else(|| detected.iter().find(|t| t.available).map(|t| t.tool));
@@ -3158,11 +3157,12 @@ impl ServiceController {
                 ));
             }
         }
-        next.agent_task_auto_run_enabled = auto_run_enabled;
-        next.agent_task_auto_run_tool = resolved_tool;
-        next.agent_task_cli_permission_mode = permission_mode;
-        self.profile.save_desktop(&next)?;
-        *self.desktop.write().unwrap() = next;
+        self.update_desktop(|next| {
+            next.agent_task_auto_run_enabled = auto_run_enabled;
+            next.agent_task_auto_run_tool = resolved_tool;
+            next.agent_task_cli_permission_mode = permission_mode;
+            Ok(true)
+        })?;
         self.status.send_modify(|_| {});
         if auto_run_enabled {
             self.schedule_auto_cli_dispatch();
@@ -3173,16 +3173,28 @@ impl ServiceController {
     pub fn set_cli_models(
         &self,
         changes: std::collections::BTreeMap<LocalCliTool, String>,
+        effort_changes: std::collections::BTreeMap<LocalCliTool, String>,
     ) -> Result<(), String> {
         // update_desktop only commits the draft after every edited tool validates.
         let changed = self.update_desktop(|next| {
             for (tool, raw) in changes {
-                let selection = crate::core::cli_model::select(None, Some(&raw))
-                    .map_err(|error| format!("{} · {error}", tool.label()))?;
+                let selection =
+                    crate::core::cli_model::select_with_effort(None, Some(&raw), None, None)
+                        .map_err(|error| format!("{} · {error}", tool.label()))?;
                 if let Some(name) = selection.model {
                     next.agent_task_cli_models.insert(tool, name);
                 } else {
                     next.agent_task_cli_models.remove(&tool);
+                }
+            }
+            for (tool, raw) in effort_changes {
+                let selection =
+                    crate::core::cli_model::select_with_effort(None, None, None, Some(&raw))
+                        .map_err(|error| format!("{} · {error}", tool.label()))?;
+                if let Some(level) = selection.effort {
+                    next.agent_task_cli_efforts.insert(tool, level);
+                } else {
+                    next.agent_task_cli_efforts.remove(&tool);
                 }
             }
             Ok(true)
@@ -3194,14 +3206,24 @@ impl ServiceController {
     }
 
     pub fn cli_model_config(&self) -> crate::core::cli_model::ModelChoices {
-        (
-            crate::core::cli_model::preview(&self.cli_runner.detected_tools()),
-            self.agent_tasks.recent_models(),
-        )
+        let preview = crate::core::cli_model::preview(
+            &self.cli_runner.detected_tools(),
+            self.cli_runner.cached_agy_models(),
+        );
+        crate::core::cli_model::ModelChoices {
+            configured: preview.configured,
+            recent: self.agent_tasks.recent_models(),
+            available: preview.available,
+            model_labels: preview.model_labels,
+            effort_options: preview.effort_options,
+        }
     }
 
-    pub async fn agy_models(&self) -> Vec<String> {
-        self.cli_runner.agy_models().await
+    pub async fn agy_models(
+        &self,
+        force_refresh: bool,
+    ) -> Vec<crate::core::cli_model::AgyModelEntry> {
+        self.cli_runner.agy_models(force_refresh).await
     }
 
     pub async fn set_agent_task_cli_path(
@@ -3227,34 +3249,37 @@ impl ServiceController {
         };
 
         let _save_guard = self.cli_path_save_lock.lock().await;
-        let mut next = self.desktop_state();
-        let old_paths = next.agent_task_cli_paths.clone();
-        if let Some(ref custom) = trimmed {
-            next.agent_task_cli_paths.insert(tool, custom.clone());
-        } else {
-            next.agent_task_cli_paths.remove(&tool);
-        }
-        let saved_paths = next.agent_task_cli_paths.clone();
         let current_detected = self.cli_runner.detected_tools();
-        // Protect the union of old + new custom CLI paths and detected editor plugins while persisting, then tighten.
-        let mut transition_paths =
-            protected_cli_write_paths_with_detected(&old_paths, &current_detected);
-        transition_paths.extend(protected_cli_write_paths_with_detected(
-            &saved_paths,
-            &current_detected,
-        ));
-        self.access.apply_cli_write_protection(transition_paths);
-        if let Err(err) = self.profile.save_desktop(&next) {
-            self.access
-                .apply_cli_write_protection(protected_cli_write_paths_with_detected(
-                    &old_paths,
+        let (saved_paths, should_dispatch) =
+            {
+                let mut current = self.desktop.write().unwrap();
+                let old_paths = current.agent_task_cli_paths.clone();
+                let mut next = current.clone();
+                if let Some(ref custom) = trimmed {
+                    next.agent_task_cli_paths.insert(tool, custom.clone());
+                } else {
+                    next.agent_task_cli_paths.remove(&tool);
+                }
+                let saved_paths = next.agent_task_cli_paths.clone();
+                // Protect the union of old + new custom CLI paths and detected editor plugins while persisting, then tighten.
+                let mut transition_paths =
+                    protected_cli_write_paths_with_detected(&old_paths, &current_detected);
+                transition_paths.extend(protected_cli_write_paths_with_detected(
+                    &saved_paths,
                     &current_detected,
                 ));
-            return Err(err);
-        }
-        let should_dispatch =
-            next.agent_task_auto_run_enabled && next.agent_task_auto_run_tool == Some(tool);
-        *self.desktop.write().unwrap() = next;
+                self.access.apply_cli_write_protection(transition_paths);
+                if let Err(err) = self.profile.save_desktop(&next) {
+                    self.access.apply_cli_write_protection(
+                        protected_cli_write_paths_with_detected(&old_paths, &current_detected),
+                    );
+                    return Err(err);
+                }
+                let should_dispatch =
+                    next.agent_task_auto_run_enabled && next.agent_task_auto_run_tool == Some(tool);
+                *current = next;
+                (saved_paths, should_dispatch)
+            };
         let tools = self.cli_runner.set_custom_paths(saved_paths.clone());
         self.access
             .apply_cli_write_protection(protected_cli_write_paths_with_detected(
@@ -3316,15 +3341,15 @@ impl ServiceController {
         ];
         if tool == LocalCliTool::Antigravity {
             lines.push(
-                "- This is a non-interactive agy run. Your first tool call must be muselink_claim_task. Use the built-in directory listing, file reading and editing tools in the working directory. Do not invoke Bash, a terminal, or shell commands for discovery, editing, or routine checks. Do not request additional permissions.".into(),
+                "- This is a non-interactive agy run. Your first tool call must be muselink_claim_task. Prefer built-in directory listing, file reading, and file editing tools over shell commands so headless permission prompts do not interrupt routine work.".into(),
             );
             if is_resume {
                 lines.push(
-                    "- Continue in the preserved worktree. Read previous_attempt, existing_handoff_files, plan and the affected files before editing. Preserve existing changes.".into(),
+                    "- Continue in the preserved worktree. Inspect previous_attempt, failed_attempts, side_effects, existing_handoff_files, plan, and existing git changes before editing, and preserve prior progress.".into(),
                 );
             }
             lines.push(
-                "- Respect require_plan_review and out_of_scope. Verify with file tools and report any checks you could not run in muselink_submit_result. If a command is essential to proceed, use muselink_ask_clarification instead of attempting an interactive prompt.".into(),
+                "- Respect require_plan_review and out_of_scope. Run verification commands only if allowed in your agy permissions; if a required command is blocked by headless policy, use muselink_ask_clarification or record any skipped checks in unverified when calling muselink_submit_result.".into(),
             );
         } else if is_resume {
             lines.push(
@@ -3396,6 +3421,7 @@ impl ServiceController {
     pub fn run_agent_task_with_cli(
         &self,
         model: Option<&str>,
+        effort: Option<&str>,
         task_id: &str,
         tool: Option<LocalCliTool>,
     ) -> Result<CliRunView, String> {
@@ -3421,8 +3447,21 @@ impl ServiceController {
                     "이 컴퓨터에서 Claude Code, Codex 또는 Antigravity CLI를 찾지 못했습니다",
                 )
             })?;
-        let selection =
-            crate::core::cli_model::select(desktop.agent_task_cli_models.get(&chosen), model)?;
+        let mut selection = crate::core::cli_model::select_with_effort(
+            desktop.agent_task_cli_models.get(&chosen),
+            model,
+            desktop.agent_task_cli_efforts.get(&chosen),
+            effort,
+        )?;
+        if let Some(validated) = crate::core::cli_model::validate_effort_for_launch(
+            chosen,
+            selection.model.as_deref(),
+            selection.effort.take(),
+        ) {
+            selection.effort = Some(validated);
+        } else {
+            selection.effort_source = "cli";
+        }
         self.launch_cli_for_task(
             selection,
             &task,
@@ -3479,11 +3518,23 @@ impl ServiceController {
             false,
         );
         let run_timeout = Duration::from_secs(candidate.timeout_sec.clamp(60, 7200));
-        let selection = crate::core::cli_model::select(
-            self.desktop_state().agent_task_cli_models.get(&tool),
+        let desktop_snap = self.desktop_state();
+        let mut selection = crate::core::cli_model::select_with_effort(
+            desktop_snap.agent_task_cli_models.get(&tool),
+            None,
+            desktop_snap.agent_task_cli_efforts.get(&tool),
             None,
         )
         .map_err(AutoStartError::Failed)?;
+        if let Some(validated) = crate::core::cli_model::validate_effort_for_launch(
+            tool,
+            selection.model.as_deref(),
+            selection.effort.take(),
+        ) {
+            selection.effort = Some(validated);
+        } else {
+            selection.effort_source = "cli";
+        }
         let view = self.cli_runner.start_auto_selected(
             selection,
             Arc::downgrade(&self.agent_tasks),
@@ -3597,6 +3648,7 @@ impl ServiceController {
 
     pub fn desktop_task(&self, task: TaskDetailView) -> crate::core::cli_model::DesktopTask {
         let cli_executions = self.agent_tasks.executions(&task.task_id);
+        let mcp_reported_model = self.agent_tasks.mcp_reported_model(&task.task_id);
         let cli_interrupted = crate::core::cli_model::interrupted(
             task.status,
             task.worker.as_ref(),
@@ -3606,6 +3658,7 @@ impl ServiceController {
         crate::core::cli_model::DesktopTask {
             cli_executions,
             cli_interrupted,
+            mcp_reported_model,
             task,
         }
     }
@@ -5037,12 +5090,18 @@ mod tests {
             };
             let agy = prompt(LocalCliTool::Antigravity);
             assert!(agy.contains("first tool call must be muselink_claim_task"));
-            assert!(agy.contains("Do not invoke Bash") && agy.contains("file reading and editing"));
+            assert!(
+                agy.contains("Prefer built-in directory listing")
+                    && agy.contains("blocked by headless policy")
+            );
+            assert!(!agy.contains("Do not invoke Bash"));
             assert!(agy.contains("muselink_submit_result") && agy.contains("require_plan_review"));
             assert_eq!(agy.contains("previous_attempt"), resume);
+            assert_eq!(agy.contains("failed_attempts"), resume);
+            assert_eq!(agy.contains("side_effects"), resume);
             for tool in [LocalCliTool::Claude, LocalCliTool::Codex] {
                 let other = prompt(tool);
-                assert!(!other.contains("Do not invoke Bash"));
+                assert!(!other.contains("non-interactive agy run"));
                 assert!(other.contains("muselink_claim_task"));
             }
         }
@@ -12380,10 +12439,16 @@ mod tests {
                 (LocalCliTool::Codex, "other-default".into()),
             ]
             .into(),
+            [(LocalCliTool::Codex, "high".into())].into(),
         )
         .unwrap();
-        ctrl.run_agent_task_with_cli(Some("test-model"), &task_id, Some(LocalCliTool::Claude))
-            .expect("should launch mock claude inside worktree");
+        ctrl.run_agent_task_with_cli(
+            Some("test-model"),
+            Some("medium"),
+            &task_id,
+            Some(LocalCliTool::Claude),
+        )
+        .expect("should launch mock claude inside worktree");
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while ctrl.cli_runner.active_count() > 0 && std::time::Instant::now() < deadline {
@@ -12394,11 +12459,16 @@ mod tests {
         let history = ctrl.agent_tasks.executions(&task_id);
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].requested.as_deref(), Some("test-model"));
+        assert_eq!(history[0].requested_effort.as_deref(), Some("medium"));
         assert_eq!(history[0].source, "once");
         assert!(!history[0].claimed);
         assert_eq!(
             ctrl.profile.load_desktop().unwrap().agent_task_cli_models[&LocalCliTool::Claude],
             "saved-name"
+        );
+        assert_eq!(
+            ctrl.profile.load_desktop().unwrap().agent_task_cli_efforts[&LocalCliTool::Codex],
+            "high"
         );
         assert!(
             ctrl.set_cli_models(
@@ -12406,7 +12476,8 @@ mod tests {
                     (LocalCliTool::Claude, "changed".into()),
                     (LocalCliTool::Codex, "--bad".into())
                 ]
-                .into()
+                .into(),
+                Default::default(),
             )
             .is_err()
         );
@@ -12414,18 +12485,31 @@ mod tests {
             ctrl.desktop_state().agent_task_cli_models[&LocalCliTool::Claude],
             "saved-name"
         );
-        ctrl.set_cli_models([(LocalCliTool::Claude, String::new())].into())
-            .unwrap();
+        ctrl.set_cli_models(
+            [(LocalCliTool::Claude, String::new())].into(),
+            Default::default(),
+        )
+        .unwrap();
         let saved = ctrl.profile.load_desktop().unwrap().agent_task_cli_models;
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[&LocalCliTool::Codex], "other-default");
-        ctrl.set_cli_models([(LocalCliTool::Codex, String::new())].into())
-            .unwrap();
+        ctrl.set_cli_models(
+            [(LocalCliTool::Codex, String::new())].into(),
+            [(LocalCliTool::Codex, String::new())].into(),
+        )
+        .unwrap();
         assert!(
             ctrl.profile
                 .load_desktop()
                 .unwrap()
                 .agent_task_cli_models
+                .is_empty()
+        );
+        assert!(
+            ctrl.profile
+                .load_desktop()
+                .unwrap()
+                .agent_task_cli_efforts
                 .is_empty()
         );
         let recorded_raw = std::fs::read_to_string(&recorded_cwd_file)

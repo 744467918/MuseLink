@@ -140,12 +140,33 @@ pub fn resolve_handoff_baseline(cwd: &Path, original: Option<&GitBaseline>) -> G
     capture_baseline(cwd)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeCreateError {
+    NotGitRepo,
+    NoHeadCommit,
+    Failed(String),
+}
+
+impl std::fmt::Display for WorktreeCreateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotGitRepo => f.write_str("target directory is not a git repository"),
+            Self::NoHeadCommit => f.write_str("git repository has no HEAD commit yet"),
+            Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+fn has_git_marker_ancestor(start: &Path) -> bool {
+    start.ancestors().any(|dir| dir.join(".git").exists())
+}
+
 /// 在受控目录创建独立 Git Worktree；若原 `source_cwd` 是仓库子目录，则保持相同的子目录相对路径。
 pub fn create_managed_worktree(
     source_cwd: &Path,
     worktree_dir: &Path,
     branch_name: &str,
-) -> Result<ManagedWorktreeState, String> {
+) -> Result<ManagedWorktreeState, WorktreeCreateError> {
     create_managed_worktree_from_ref(source_cwd, worktree_dir, branch_name, None)
 }
 
@@ -189,15 +210,61 @@ pub(super) fn verified_upstream_head(
     Ok(head)
 }
 
+fn is_unborn_empty_repo(source_cwd: &Path) -> bool {
+    let Ok(sym) = git_cmd(source_cwd, &["symbolic-ref", "-q", "HEAD"]) else {
+        return false;
+    };
+    if !sym.status.success() {
+        return false;
+    }
+    let sym_ref = String::from_utf8_lossy(&sym.stdout).trim().to_owned();
+    if sym_ref.is_empty() {
+        return false;
+    }
+    if git_cmd(source_cwd, &["show-ref", "--verify", "-q", &sym_ref])
+        .is_ok_and(|out| out.status.success())
+    {
+        return false;
+    }
+    git_cmd(source_cwd, &["rev-list", "--all", "-n", "1"])
+        .is_ok_and(|out| out.status.success() && out.stdout.is_empty())
+}
+
 pub fn create_managed_worktree_from_ref(
     source_cwd: &Path,
     worktree_dir: &Path,
     branch_name: &str,
     base_ref: Option<&str>,
-) -> Result<ManagedWorktreeState, String> {
-    let repo_root_str = git_stdout_trimmed(source_cwd, &["rev-parse", "--show-toplevel"])
-        .ok_or_else(|| "target directory is not a git repository".to_owned())?;
-    let base_commit = git_stdout_trimmed(
+) -> Result<ManagedWorktreeState, WorktreeCreateError> {
+    let repo_root_str = match git_cmd(source_cwd, &["rev-parse", "--show-toplevel"]) {
+        Ok(out) if out.status.success() => {
+            let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if trimmed.is_empty() {
+                return Err(WorktreeCreateError::NotGitRepo);
+            }
+            trimmed
+        }
+        Ok(out) => {
+            if has_git_marker_ancestor(source_cwd) {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                return Err(WorktreeCreateError::Failed(if stderr.is_empty() {
+                    "failed to inspect git repository".to_owned()
+                } else {
+                    format!("failed to inspect git repository: {stderr}")
+                }));
+            }
+            return Err(WorktreeCreateError::NotGitRepo);
+        }
+        Err(err) => {
+            if has_git_marker_ancestor(source_cwd) {
+                return Err(WorktreeCreateError::Failed(format!(
+                    "git is unavailable for git repository: {err}"
+                )));
+            }
+            return Err(WorktreeCreateError::NotGitRepo);
+        }
+    };
+    let verify_out = git_cmd(
         source_cwd,
         &[
             "rev-parse",
@@ -205,8 +272,36 @@ pub fn create_managed_worktree_from_ref(
             "--end-of-options",
             &format!("{}^{{commit}}", base_ref.unwrap_or("HEAD")),
         ],
-    )
-    .ok_or_else(|| "git repository has no HEAD commit yet".to_owned())?;
+    );
+    let base_commit = match verify_out {
+        Ok(out) if out.status.success() => {
+            let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if trimmed.is_empty() {
+                return Err(WorktreeCreateError::Failed(
+                    "git returned empty commit hash for base ref".to_owned(),
+                ));
+            }
+            trimmed
+        }
+        Ok(out) => {
+            if base_ref.is_none() && is_unborn_empty_repo(source_cwd) {
+                return Err(WorktreeCreateError::NoHeadCommit);
+            }
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(WorktreeCreateError::Failed(if base_ref.is_some() {
+                "requested base commit is unavailable".to_owned()
+            } else if stderr.is_empty() {
+                "git HEAD does not resolve to a valid commit".to_owned()
+            } else {
+                format!("git HEAD does not resolve to a valid commit: {stderr}")
+            }));
+        }
+        Err(err) => {
+            return Err(WorktreeCreateError::Failed(format!(
+                "failed to verify git HEAD commit: {err}"
+            )));
+        }
+    };
     let repo_root = PathBuf::from(&repo_root_str);
     let target_branch = git_stdout_trimmed(&repo_root, &["symbolic-ref", "--short", "-q", "HEAD"]);
 
@@ -224,24 +319,29 @@ pub fn create_managed_worktree_from_ref(
     };
 
     if let Some(parent) = worktree_dir.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to prepare worktree parent: {e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            WorktreeCreateError::Failed(format!("failed to prepare worktree parent: {e}"))
+        })?;
     }
     if worktree_dir.exists() {
-        return Err("managed worktree directory already exists".to_owned());
+        return Err(WorktreeCreateError::Failed(
+            "managed worktree directory already exists".to_owned(),
+        ));
     }
 
     let wt_str = worktree_dir
         .to_str()
-        .ok_or_else(|| "non-utf8 worktree path".to_owned())?;
+        .ok_or_else(|| WorktreeCreateError::Failed("non-utf8 worktree path".to_owned()))?;
     let out = git_cmd(
         &repo_root,
         &["worktree", "add", "-b", branch_name, wt_str, &base_commit],
     )
-    .map_err(|e| format!("failed to invoke git worktree add: {e}"))?;
+    .map_err(|e| WorktreeCreateError::Failed(format!("failed to invoke git worktree add: {e}")))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        return Err(format!("git worktree add failed: {stderr}"));
+        return Err(WorktreeCreateError::Failed(format!(
+            "git worktree add failed: {stderr}"
+        )));
     }
 
     let effective_cwd = if rel_sub.as_os_str().is_empty() {

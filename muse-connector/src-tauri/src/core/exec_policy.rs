@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_TIMEOUT_SEC: u64 = 60;
-pub const MAX_TIMEOUT_SEC: u64 = 300;
+pub const MAX_TIMEOUT_SEC: u64 = 1200;
 pub const DEFAULT_WAIT_MS: u64 = 3_000;
 pub const MAX_WAIT_MS: u64 = 10_000;
 const MAX_ARGS: usize = 128;
@@ -2262,5 +2262,26 @@ mod tests {
                 verdict.risk_tags
             );
         }
+    }
+
+    #[test]
+    fn timeout_sec_defaults_to_60_and_clamps_to_1200() {
+        let mut req = ExecRequest {
+            root: "work".into(),
+            cwd: Some("app".into()),
+            mode: ExecMode::Direct,
+            program: Some("git".into()),
+            args: vec!["status".into()],
+            ..Default::default()
+        };
+        assert_eq!(validate_request(req.clone()).unwrap().timeout_sec, 60);
+        req.timeout_sec = Some(0);
+        assert_eq!(validate_request(req.clone()).unwrap().timeout_sec, 1);
+        req.timeout_sec = Some(600);
+        assert_eq!(validate_request(req.clone()).unwrap().timeout_sec, 600);
+        req.timeout_sec = Some(1200);
+        assert_eq!(validate_request(req.clone()).unwrap().timeout_sec, 1200);
+        req.timeout_sec = Some(1800);
+        assert_eq!(validate_request(req).unwrap().timeout_sec, 1200);
     }
 }

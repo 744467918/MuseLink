@@ -16,6 +16,7 @@ import {
 } from "@/components/ui/dialog";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
+import { AppTooltip } from "@/components/ui/tooltip";
 
 interface ChangelogResponse {
   markdown: string;
@@ -786,15 +787,16 @@ export default function ChangelogDialog({
               <DialogTitle className="text-lg leading-7 font-bold">
                 {mode === "release" ? t("更新详情") : t("更新日志")}
               </DialogTitle>
-              <button
-                type="button"
-                aria-label={t("在 GitHub 查看")}
-                title={t("在 GitHub 查看")}
-                className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                onClick={() => openExternal(remoteUrl)}
-              >
-                <ExternalLink className="size-4" aria-hidden="true" />
-              </button>
+              <AppTooltip content={t("在 GitHub 查看")}>
+                <button
+                  type="button"
+                  aria-label={t("在 GitHub 查看")}
+                  className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  onClick={() => openExternal(remoteUrl)}
+                >
+                  <ExternalLink className="size-4" aria-hidden="true" />
+                </button>
+              </AppTooltip>
               {syncing ? <Spinner className="size-3.5 text-muted-foreground" aria-hidden="true" /> : null}
             </div>
             <DialogClose
@@ -868,17 +870,19 @@ export default function ChangelogDialog({
                             >
                               <span className="truncate">{release.version}</span>
                               {isUnreadLatest ? (
-                                <span
-                                  className="size-1.5 shrink-0 rounded-full bg-status-success"
-                                  title={t("最新版本")}
-                                  aria-label={t("最新版本")}
-                                />
+                                <AppTooltip content={t("最新版本")}>
+                                  <span
+                                    className="size-1.5 shrink-0 rounded-full bg-status-success"
+                                    aria-label={t("最新版本")}
+                                  />
+                                </AppTooltip>
                               ) : isCurrent ? (
-                                <span
-                                  className="size-1.5 shrink-0 rounded-full bg-muted-foreground"
-                                  title={t("当前版本")}
-                                  aria-label={t("当前版本")}
-                                />
+                                <AppTooltip content={t("当前版本")}>
+                                  <span
+                                    className="size-1.5 shrink-0 rounded-full bg-muted-foreground"
+                                    aria-label={t("当前版本")}
+                                  />
+                                </AppTooltip>
                               ) : null}
                             </button>
                           );
@@ -1029,16 +1033,17 @@ export default function ChangelogDialog({
                                   >
                                     <div className={cn("hidden shrink-0 justify-start pt-px sm:flex", badgeColClass)}>
                                       {row.isFirstInSection ? (
-                                        <Badge
-                                          variant={style.variant}
-                                          title={row.sectionTitle || categoryLabel}
-                                          className={cn(
-                                            "h-[18px] border-0 px-2 py-0.5 text-[11px] leading-none",
-                                            style.badgeClass,
-                                          )}
-                                        >
-                                          {categoryLabel}
-                                        </Badge>
+                                        <AppTooltip content={row.sectionTitle || categoryLabel}>
+                                          <Badge
+                                            variant={style.variant}
+                                            className={cn(
+                                              "h-[18px] border-0 px-2 py-0.5 text-[11px] leading-none",
+                                              style.badgeClass,
+                                            )}
+                                          >
+                                            {categoryLabel}
+                                          </Badge>
+                                        </AppTooltip>
                                       ) : null}
                                     </div>
 
@@ -1073,16 +1078,17 @@ export default function ChangelogDialog({
                                       >
                                         {row.isFirstInSection ? (
                                           <div className="sm:hidden">
-                                            <Badge
-                                              variant={style.variant}
-                                              title={row.sectionTitle || categoryLabel}
-                                              className={cn(
-                                                "h-[18px] border-0 px-2 py-0.5 text-[11px] leading-none",
-                                                style.badgeClass,
-                                              )}
-                                            >
-                                              {categoryLabel}
-                                            </Badge>
+                                            <AppTooltip content={row.sectionTitle || categoryLabel}>
+                                              <Badge
+                                                variant={style.variant}
+                                                className={cn(
+                                                  "h-[18px] border-0 px-2 py-0.5 text-[11px] leading-none",
+                                                  style.badgeClass,
+                                                )}
+                                              >
+                                                {categoryLabel}
+                                              </Badge>
+                                            </AppTooltip>
                                           </div>
                                         ) : null}
                                         <p className="min-w-0 break-words text-caption leading-[21px] text-muted-foreground [overflow-wrap:anywhere]">

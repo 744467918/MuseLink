@@ -18,6 +18,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { AppTooltip } from "@/components/ui/tooltip";
 import type { TaskFileDiff } from "@/lib/use-bridge";
 import { cn } from "@/lib/utils";
 
@@ -268,17 +269,18 @@ export function DiffViewer({
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
-            <Button
-              size="sm"
-              variant="ghost"
-              aria-label={t("刷新")}
-              title={t("刷新")}
-              disabled={loading}
-              onClick={() => void loadDiffs()}
-              className="size-7 rounded-md p-0 text-muted-foreground hover:text-foreground"
-            >
-              <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
-            </Button>
+            <AppTooltip content={t("刷新")}>
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-label={t("刷新")}
+                disabled={loading}
+                onClick={() => void loadDiffs()}
+                className="size-7 rounded-md p-0 text-muted-foreground hover:text-foreground"
+              >
+                <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
+              </Button>
+            </AppTooltip>
             <Button
               size="sm"
               variant="outline"

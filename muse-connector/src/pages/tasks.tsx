@@ -1,4 +1,4 @@
-import { RunModelDialog, type LaunchChoice } from "@/components/tasks/cli-model";
+import type { LaunchChoice } from "@/components/tasks/cli-model";
 import {
   useCallback,
   useEffect,
@@ -134,7 +134,6 @@ export default function TasksPage({
     nonce: number;
   } | null>(null);
   const [allTasks, setAllTasks] = useState<TaskDetailView[]>([]);
-  const [modelDialog, setModelDialog] = useState<LaunchChoice | null>(null);
   const [nextRun, setNextRun] = useState<LaunchChoice | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [mobileShowDetail, setMobileShowDetail] = useState(false);
@@ -303,7 +302,6 @@ export default function TasksPage({
     : null;
   useEffect(() => {
     setNextRun(null);
-    setModelDialog(null);
   }, [launchKey]);
 
   // 选中已完成且尚未标记合并的受管工作副本任务时，主动同步单条详情，确保外部手动解冲突提交后立即反映到列表与详情页。
@@ -868,13 +866,21 @@ export default function TasksPage({
   };
 
   const savedModels = snap.desktop.agent_task_cli_models ?? {};
-  const handleRunWithCli = async (task: TaskDetailView, tool: LocalCliTool, model?: string) => {
+  const savedEfforts = snap.desktop.agent_task_cli_efforts ?? {};
+  const handleRunWithCli = async (
+    task: TaskDetailView,
+    tool: LocalCliTool,
+    model?: string,
+    effort?: string,
+  ) => {
     const label = cliToolMeta(tool).label;
+    const args: Record<string, unknown> = { taskId: task.task_id, tool, model };
+    if (effort !== undefined) args.effort = effort;
     const result = await bridge
       .run(
         t("正在启动 {0} 接手任务", label),
         "run_agent_task_with_cli",
-        { taskId: task.task_id, tool, model },
+        args,
         t("已启动 {0} 执行任务", label),
       );
     if (result.ok) setNextRun(null);
@@ -959,9 +965,10 @@ export default function TasksPage({
       availableCliTools={availableCliTools}
       defaultCliTool={defaultCliTool}
       cliRun={selectedCliRun}
-      onSelectModel={setModelDialog}
+      onChangeNextRun={setNextRun}
       nextRun={nextRun}
       savedModels={savedModels}
+      savedEfforts={savedEfforts}
       onRunWithCli={handleRunWithCli}
       onStopCliRun={handleStopCliRun}
       mcpClientsCount={mcpClientsCount}
@@ -1174,9 +1181,10 @@ export default function TasksPage({
             availableCliTools={availableCliTools}
             defaultCliTool={defaultCliTool}
             cliRun={selectedCliRun}
-            onSelectModel={setModelDialog}
+            onChangeNextRun={setNextRun}
             nextRun={nextRun}
             savedModels={savedModels}
+            savedEfforts={savedEfforts}
             onRunWithCli={handleRunWithCli}
             onStopCliRun={handleStopCliRun}
             mcpClientsCount={mcpClientsCount}
@@ -1197,11 +1205,6 @@ export default function TasksPage({
         </div>
       )}
 
-      {modelDialog && launchKey && (
-        <RunModelDialog saved={savedModels} tools={availableCliTools} initial={modelDialog}
-          onClose={() => setModelDialog(null)}
-          onApply={choice => { setNextRun(choice); setModelDialog(null); }} />
-      )}
       {/* 新建 / 编辑空间与上下文说明弹窗 */}
       <Dialog open={spaceDialog !== null} onOpenChange={(open) => { if (!open) setSpaceDialog(null); }}>
         <DialogContent className="max-w-lg rounded-xl">

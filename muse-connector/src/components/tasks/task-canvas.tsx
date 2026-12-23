@@ -1,4 +1,4 @@
-import { ModelLabel } from "./cli-model";
+import { ModelLabel, modelSummary } from "./cli-model";
 import {
   useCallback,
   useEffect,
@@ -24,7 +24,7 @@ import {
 import { useLanguage } from "@/lib/i18n";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { AppTooltip, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AgentBrandLogo, MuseLogo } from "@/components/tasks/brand-logos";
 import {
   formatEndpointLabel,
@@ -1112,10 +1112,11 @@ export function TaskCanvas({
                     task.worker?.worker_name ??
                     task.worker?.worker_kind ??
                     (reverse ? t("本机 Agent") : showWaitingPickup ? t("等待接取") : "");
+                  const modelInfo = modelSummary(task, t);
                   const routeTooltip = reverse
                     ? `${workerLabel} → ${museLabel}`
                     : workerLabel
-                      ? `${museLabel} → ${workerLabel}`
+                      ? [`${museLabel} → ${workerLabel}`, modelInfo?.title].filter(Boolean).join(" · ")
                       : museLabel;
                   const selected = task.task_id === selectedTaskId;
                   const dragging = task.task_id === draggingTaskId;
@@ -1192,10 +1193,8 @@ export function TaskCanvas({
                         </Badge>
                       </div>
 
-                      <div
-                        className="flex items-center gap-1.5 text-[11px] leading-none text-muted-foreground"
-                        title={routeTooltip}
-                      >
+                      <AppTooltip content={routeTooltip} side="bottom">
+                        <div className="flex items-center gap-1.5 text-[11px] leading-none text-muted-foreground">
                         <span className="inline-flex min-w-0 items-center gap-1">
                           {reverse ? (
                             <>
@@ -1234,19 +1233,21 @@ export function TaskCanvas({
                         {task.revision > 1 ? (
                           <>
                             <span className="opacity-55">·</span>
-                            <span
-                              className="shrink-0 tabular-nums"
-                              title={t(
+                            <AppTooltip
+                              content={t(
                                 "当前第 {0} 轮修改，最多 {1} 轮",
                                 task.revision,
                                 task.spec.max_revisions,
                               )}
                             >
-                              {t("第 {0}/{1} 轮", task.revision, task.spec.max_revisions)}
-                            </span>
+                              <span className="shrink-0 tabular-nums">
+                                {t("第 {0}/{1} 轮", task.revision, task.spec.max_revisions)}
+                              </span>
+                            </AppTooltip>
                           </>
                         ) : null}
-                      </div>
+                        </div>
+                      </AppTooltip>
 
                       {hasTags ? (
                         <div className="flex flex-wrap items-center gap-1">
@@ -1309,14 +1310,15 @@ export function TaskCanvas({
               <TooltipContent side="top">{t("缩小画布")}</TooltipContent>
             </Tooltip>
 
-            <button
-              type="button"
-              onClick={resetView}
-              title={t("按住 Ctrl + 滚轮缩放，点击恢复 100%")}
-              className="inline-flex h-7 min-w-11 cursor-pointer items-center justify-center rounded-md px-1.5 font-mono text-[11px] font-medium tabular-nums text-foreground transition-colors hover:bg-muted/70"
-            >
-              {Math.round(zoom * 100)}%
-            </button>
+            <AppTooltip content={t("按住 Ctrl + 滚轮缩放，点击恢复 100%")} side="top">
+              <button
+                type="button"
+                onClick={resetView}
+                className="inline-flex h-7 min-w-11 cursor-pointer items-center justify-center rounded-md px-1.5 font-mono text-[11px] font-medium tabular-nums text-foreground transition-colors hover:bg-muted/70"
+              >
+                {Math.round(zoom * 100)}%
+              </button>
+            </AppTooltip>
 
             <Tooltip>
               <TooltipTrigger asChild>
