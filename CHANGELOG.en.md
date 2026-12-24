@@ -6,6 +6,15 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 
 ## [Unreleased]
 
+### Security
+- **Keep tasks isolated by token**. Replying to or cancelling a task outside the token’s scope no longer reveals whether the task or its isolated copy is being removed.
+
+### Fixed
+- **Fixed task refresh and approval status regressions** ([#73](https://github.com/Aenvo/MuseLink/issues/73)). Late list responses no longer bring back approval buttons after a decision. Opening an old notification for an archived task no longer triggers repeated refreshes.
+  - You can refresh the archive manually. Refreshing a selected task checks for external merges. Disk usage stays hidden until measured.
+- **Preserved cleanup choices when moving a task to Trash or Recycle Bin**. Late task details no longer turn cleanup back on. You can retry if details fail to load.
+  - Fixed conflicts when deletion overlaps with requeuing or token revocation. Git evidence is marked incomplete if filenames cannot be decoded losslessly.
+
 ## [v0.7.3] - 2026-12-23
 
 ### Added

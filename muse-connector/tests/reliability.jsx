@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { useState } from "react";
 import { flushSync } from "react-dom";
 import Tasks from "@/pages/tasks";
+import ArchivedCollabDialog from "@/components/archived-collab-dialog";
 import Connect from "@/components/local-mcp-card";
 import Roots from "@/pages/roots";
 import Logs from "@/pages/logs";
@@ -38,16 +39,25 @@ window.__TAURI_INTERNALS__ = {
     }
     if (command === "list_agent_tasks") {
       window.listTaskCalls = (window.listTaskCalls ?? 0) + 1;
-      if (window.deferListTasks) {
-        return new Promise((resolve) => {
+      window.lastListOptions = args;
+      if (window.deferListTasks || state.deferLists) {
+        return new Promise((resolve, reject) => {
           window.pendingListTasks = window.pendingListTasks ?? [];
-          window.pendingListTasks.push(() => resolve(state.taskRows));
+          window.pendingListTasks.push((rows = state.taskRows, error) =>
+            error ? reject(new Error(error)) : resolve(rows),
+          );
         });
       }
       return state.taskRows;
     }
     if (command === "get_agent_task") {
       window.getTaskCalls = (window.getTaskCalls ?? 0) + 1;
+      if (state.deferDetails) {
+        return new Promise((resolve, reject) => {
+          window.pendingDetails ??= [];
+          window.pendingDetails.push({ resolve, reject });
+        });
+      }
       return (
         state.taskDetails?.[args.taskId] ??
         (state.taskRows ?? []).find((t) => t.task_id === args.taskId) ??
@@ -256,7 +266,19 @@ function TasksTest({ bridge }) {
   return (
     <>
       <div className="flex h-screen">
-        <Tasks bridge={bridge} confirm={setConfirmation} />
+        {state.archiveView ? (
+          <ArchivedCollabDialog open={state.open} onOpenChange={() => {}} bridge={bridge} confirm={setConfirmation} />
+        ) : (
+          <Tasks
+            bridge={bridge}
+            confirm={setConfirmation}
+            focusTaskRequest={state.focusRequest}
+            onConsumeFocusTask={() => {
+              window.consumedFocus = (window.consumedFocus ?? 0) + 1;
+              window.renderQA({ focusRequest: null });
+            }}
+          />
+        )}
       </div>
       <ConfirmAction
         value={confirmation}

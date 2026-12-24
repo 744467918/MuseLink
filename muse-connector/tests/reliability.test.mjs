@@ -1990,3 +1990,168 @@ test("Issue #73: opening trash dialog hydrates live disk_usage via single-task g
   await dialog.getByText(/1\.00 MiB/).waitFor();
   assert.ok((await page.evaluate(() => window.getTaskCalls ?? 0)) >= 1);
 });
+
+const taskPage = {
+  ...modelState, view: "page", agent_tasks: { ...modelState.agent_tasks, change_seq: 30 },
+};
+const completedCopy = {
+  ...modelTask, status: "completed", worktree_branch: "muselink/qa",
+  worktree_merged: true, worktree_cleaned: false, worktree_has_unmerged: false,
+  disk_usage: { record_bytes: 0, handoff_bytes: 0, worktree_bytes: 0, total_bytes: 0 },
+};
+const liveCopy = {
+  ...completedCopy, worktree_has_unmerged: true,
+  disk_usage: { record_bytes: 2048, handoff_bytes: 1024, worktree_bytes: 1048576, total_bytes: 1051648 },
+};
+const trashAction = /Move to (Trash|Recycle Bin)/i;
+async function openTaskTrash(page) {
+  await page.getByRole("button", {name:"More task actions"}).click();
+  await page.getByRole("button", {name:trashAction}).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.waitFor();
+  return dialog;
+}
+
+for (const batch of [false, true]) {
+  test("Issue #73: stale list cannot restore " + (batch ? "batch" : "single") + " approval actions", async t => {
+    const row = {...modelTask, status:"awaiting_approval", last_change_seq:30};
+    const rows = batch ? [row, {...row, task_id:"qa2"}] : [row];
+    const {page, calls} = await setup(t, false, {...taskPage, taskRows:rows});
+    const name = batch ? "Approve all (2)" : "Confirm task";
+    const approve = page.getByRole("button", {name, exact:true});
+    await approve.waitFor();
+    await page.evaluate(() => { window.deferListTasks = true; window.emitTasksChanged(31); });
+    await page.waitForFunction(() => window.pendingListTasks?.length === 1);
+    await approve.click();
+    if (batch) await page.getByRole("alertdialog").getByRole("button", {name, exact:true}).click();
+    await page.waitForFunction(n => window.calls.filter(c => c.command === "decide_agent_task_approval").length === n, rows.length);
+    await page.evaluate(() => window.pendingListTasks.shift()());
+    await page.waitForFunction(() => window.pendingListTasks.length === 1);
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    assert.equal(await page.getByRole("button", {name:"Confirm task", exact:true}).count(), 0);
+    await page.evaluate(rows => window.pendingListTasks.shift()(rows), rows.map(r => ({...r, status:"queued", last_change_seq:99})));
+    await approve.waitFor({state:"hidden"});
+    assert.equal((await calls()).filter(c => c.command === "decide_agent_task_approval").length, rows.length);
+  });
+}
+
+test("Issue #73: a failed list preserves a coalesced reload and bounds consecutive failures", async t => {
+  const {page} = await setup(t, false, {...taskPage, taskRows:[], deferLists:true});
+  await page.waitForFunction(() => window.pendingListTasks?.length === 1);
+  for (const seq of [31,32]) {
+    await page.evaluate(n => {
+      window.emitTasksChanged(n);
+      window.pendingListTasks.shift()([], "failed");
+    }, seq);
+    if (seq === 31) await page.waitForFunction(() => window.listTaskCalls === 2);
+  }
+  assert.equal(await page.evaluate(() => window.listTaskCalls), 2);
+  await page.evaluate(() => window.emitTasksChanged(33));
+  await page.waitForFunction(() => window.listTaskCalls === 3);
+  await page.evaluate(row => window.pendingListTasks.shift()([row]), modelTask);
+  await page.getByRole("button", {name:"Run now", exact:true}).waitFor();
+});
+
+test("Issue #73: a missing notification target consumes one nonce after a single extra read", async t => {
+  const {page, update} = await setup(t, false, {...taskPage, taskRows:[modelTask]});
+  await page.getByRole("button", {name:"Run now", exact:true}).waitFor();
+  const initial = await page.evaluate(() => window.listTaskCalls);
+  await update({focusRequest:{nonce:123, taskId:"archived"}, deferLists:true});
+  await page.waitForFunction(() => window.pendingListTasks?.length === 1);
+  await page.evaluate(() => window.pendingListTasks.shift()([]));
+  await page.waitForFunction(() => window.consumedFocus === 1);
+  await update({revision:42});
+  assert.equal(await page.evaluate(() => window.listTaskCalls), initial + 1);
+});
+
+test("Issue #73: live details preserve record-only choice and never present unmeasured zero as disk usage", async t => {
+  const {page, calls} = await setup(t, false, {...taskPage, taskRows:[completedCopy], deferDetails:true});
+  await page.getByRole("button", {name:"More task actions"}).click();
+  assert.equal(await page.getByText("Disk usage: 0 B", {exact:true}).count(), 0);
+  await page.getByRole("button", {name:trashAction}).click();
+  const dialog = page.getByRole("dialog");
+  const move = dialog.getByRole("button", {name:trashAction});
+  const toggle = dialog.getByRole("switch");
+  await toggle.click();
+  assert.ok(await move.isDisabled());
+  await page.evaluate(fresh => window.pendingDetails.shift().resolve(fresh), liveCopy);
+  await dialog.getByText(/1\.00 MiB/).waitFor();
+  assert.equal(await toggle.getAttribute("aria-checked"), "false");
+  await move.click();
+  assert.deepEqual((await calls()).at(-1).args, {
+    taskId:"qa", includeWorktree:false, forceUnmergedWorktree:false,
+  });
+});
+
+test("Issue #73: stale, rejected and null trash details cannot authorize cleanup and retry recovers", async t => {
+  const {page, calls} = await setup(t, false, {...taskPage, taskRows:[completedCopy], deferDetails:true});
+  const first = await openTaskTrash(page);
+  await first.getByRole("button", {name:"Cancel"}).click();
+  await first.waitFor({state:"hidden"});
+  const dialog = await openTaskTrash(page);
+  const move = dialog.getByRole("button", {name:trashAction});
+  const retry = dialog.getByRole("button", {name:"Retry"});
+  await page.evaluate(row => window.pendingDetails.shift().resolve(row), liveCopy);
+  assert.ok(await move.isDisabled());
+  await page.evaluate(() => window.pendingDetails.shift().reject(new Error("offline")));
+  await retry.waitFor();
+  assert.ok(await move.isDisabled());
+  await retry.click();
+  await page.evaluate(() => window.pendingDetails.shift().resolve(null));
+  await retry.waitFor();
+  assert.ok(await move.isDisabled());
+  assert.equal((await calls()).length, 0);
+  await retry.click();
+  await page.evaluate(row => window.pendingDetails.shift().resolve(row), liveCopy);
+  await dialog.getByText(/1\.00 MiB/).waitFor();
+  assert.ok(await move.isEnabled());
+});
+
+test("Issue #73: archive ignores late and closed responses and supports same-count refresh", async t => {
+  const row = {...liveCopy, archived:true};
+  const summary = n => ({...taskPage.agent_tasks, spaces:[{...taskPage.agent_tasks.spaces[0], archived_tasks:n}]});
+  const {page, update} = await setup(t, false, {
+    ...taskPage, archiveView:true, agent_tasks:summary(1), deferLists:true,
+  });
+  await page.waitForFunction(() => window.pendingListTasks?.length === 1);
+  assert.deepEqual(await page.evaluate(() => window.lastListOptions), {spaceId:null,includeArchived:true,includeDiskUsage:true});
+  await update({agent_tasks:summary(0)});
+  await page.waitForFunction(() => window.pendingListTasks.length === 2);
+  await page.evaluate(old => {
+    window.pendingListTasks.pop()([]);
+    window.pendingListTasks.pop()([old]);
+  }, row);
+  const refresh = page.getByRole("button", {name:"Refresh", exact:true});
+  await page.waitForFunction(() => !document.body.innerText.includes("Loading"));
+  assert.equal(await page.getByText("Demo",{exact:true}).count(), 0);
+  await refresh.click();
+  await update({open:false});
+  await update({open:true});
+  await page.waitForFunction(() => window.pendingListTasks.length === 2);
+  await page.evaluate(old => {
+    window.pendingListTasks.pop()([]);
+    window.pendingListTasks.pop()([old]);
+  }, row);
+  await page.waitForFunction(() => !document.body.innerText.includes("Loading"));
+  assert.equal(await page.getByText("Demo",{exact:true}).count(), 0);
+  await refresh.click();
+  await page.evaluate(r => window.pendingListTasks.pop()([r]), row);
+  await page.getByText("Demo", {exact:true}).waitFor();
+  await update({revision:99});
+  assert.equal(await page.evaluate(() => window.listTaskCalls), 5);
+});
+
+test("Issue #73: manual refresh rechecks the selected worktree after external merge", async t => {
+  const row = {...completedCopy, worktree_merged:false, worktree_has_unmerged:true, last_change_seq:30};
+  const {page, update} = await setup(t, false, {...taskPage, taskRows:[row]});
+  await page.waitForFunction(() => window.getTaskCalls === 1);
+  await update({
+    taskRows:[{...row, worktree_has_unmerged:false}],
+    taskDetails:{qa:{...completedCopy,last_change_seq:31,disk_usage:liveCopy.disk_usage}},
+  });
+  await page.getByRole("button",{name:"Refresh",exact:true}).click();
+  await page.waitForFunction(() => window.listTaskCalls === 2 && window.getTaskCalls === 2);
+  await page.getByRole("button",{name:"More task actions"}).click();
+  await page.getByText("Clean up copy",{exact:true}).waitFor();
+  assert.equal(await page.getByText("Discard isolated copy",{exact:true}).count(),0);
+});

@@ -361,7 +361,8 @@ pub fn capture_dirty_files(cwd: &Path) -> Option<Vec<String>> {
     if !out.status.success() {
         return None;
     }
-    Some(parse_porcelain_paths(&out.stdout).into_iter().collect())
+    let (paths, invalid) = parse_porcelain_paths_checked(&out.stdout);
+    (!invalid).then(|| paths.into_iter().collect())
 }
 
 /// 采集工作目录的 Git 基线快照；非 Git 仓库或缺少 git 时降级为 `git_available: false`。
@@ -2277,6 +2278,14 @@ mod tests {
             ["log", ..] | ["diff", ..] => reply(0, ""),
             _ => reply(0, ""),
         }));
+        assert!(capture_dirty_files(&dir.0).is_none());
+        assert_eq!(capture_baseline(&dir.0).baseline_complete, Some(false));
+        let mut invalid_source = complete_base.clone();
+        invalid_source.source_preexisting_dirty_files = Some(vec!["bad_�.txt".into()]);
+        ev_wt.collection_complete = true;
+        check_managed_source_repo_drift(&mut ev_wt, &dir.0, &invalid_source);
+        assert!(!ev_wt.collection_complete);
+
         let ev_non_utf8 =
             collect_git_evidence(&dir.0, WorkspaceMode::Inplace, &complete_base, &[], &[]);
         assert!(ev_non_utf8.git_available);

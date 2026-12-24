@@ -2,6 +2,7 @@ import type { LaunchChoice } from "@/components/tasks/cli-model";
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -51,6 +52,26 @@ import {
   type TaskDetailView,
   type TaskSpaceSummary,
 } from "@/lib/use-bridge";
+
+type ApprovalResult = Pick<TaskDetailView, "status" | "last_change_seq" | "terminal_reason" | "updated_at">;
+
+function isOlder(next: { last_change_seq?: number }, current: TaskDetailView) {
+  return (next.last_change_seq ?? 0) < (current.last_change_seq ?? 0);
+}
+
+function mergeTaskList(previous: TaskDetailView[], incoming: TaskDetailView[]) {
+  const byId = new Map(previous.map((task) => [task.task_id, task]));
+  // The list owns membership. A late row cannot undo a newer detail or approval.
+  return incoming.map((item) => {
+    const current = byId.get(item.task_id);
+    if (!current) return item;
+    if (isOlder(item, current)) return current;
+    if (current.last_change_seq === item.last_change_seq && current.disk_usage.total_bytes > 0) {
+      return { ...item, disk_usage: current.disk_usage };
+    }
+    return item;
+  });
+}
 
 export default function TasksPage({
   bridge,
@@ -135,6 +156,8 @@ export default function TasksPage({
     nonce: number;
   } | null>(null);
   const [allTasks, setAllTasks] = useState<TaskDetailView[]>([]);
+  const latestTasks = useRef(allTasks);
+  useLayoutEffect(() => { latestTasks.current = allTasks; }, [allTasks]);
   const [nextRun, setNextRun] = useState<LaunchChoice | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [mobileShowDetail, setMobileShowDetail] = useState(false);
@@ -159,8 +182,13 @@ export default function TasksPage({
   const [trashIncludeWorktree, setTrashIncludeWorktree] = useState(true);
   const [trashError, setTrashError] = useState<string | null>(null);
   const [trashLoading, setTrashLoading] = useState(false);
+  const [trashFetchFailed, setTrashFetchFailed] = useState(false);
   const [decidingTaskIds, setDecidingTaskIds] = useState<string[]>([]);
+  const decisions = useRef(new Set<string>());
   const trashFetchSeqRef = useRef(0);
+  const detailFetchSeqRef = useRef(0);
+  const focusReloadRef = useRef<number | null>(null);
+  const [checkedFocus, setCheckedFocus] = useState<number | null>(null);
   const [requeueDialog, setRequeueDialog] = useState<{
     task: TaskDetailView;
     note: string;
@@ -229,21 +257,27 @@ export default function TasksPage({
     }
     const runLoop = (async () => {
       if (!hasLoadedOnceRef.current) setLoading(true);
+      let failedOnce = false;
       try {
         do {
           pendingReloadRef.current = false;
-          const list = await invoke<TaskDetailView[]>("list_agent_tasks", {
-            spaceId: null,
-          });
-          if (!mountedRef.current) return;
-          setAllTasks(list);
-          hasLoadedOnceRef.current = true;
-          setLoading(false);
+          try {
+            const list = await invoke<TaskDetailView[]>("list_agent_tasks", { spaceId: null });
+            if (!mountedRef.current) return;
+            setAllTasks((prev) => mergeTaskList(prev, list));
+            hasLoadedOnceRef.current = true;
+            setLoading(false);
+            failedOnce = false;
+          } catch (err) {
+            if (!mountedRef.current) return;
+            // Honour an event received during a failed read, but bound retries.
+            if (failedOnce || !pendingReloadRef.current) {
+              toast.error(diagnostic(err instanceof Error ? err.message : String(err)));
+              break;
+            }
+            failedOnce = true;
+          }
         } while (pendingReloadRef.current && mountedRef.current);
-      } catch (err) {
-        if (mountedRef.current) {
-          toast.error(diagnostic(err instanceof Error ? err.message : String(err)));
-        }
       } finally {
         inFlightLoadRef.current = null;
         if (mountedRef.current) setLoading(false);
@@ -363,28 +397,36 @@ export default function TasksPage({
   );
   const selectedSyncTaskId = selectedNeedsWorktreeSync ? selectedTask?.task_id ?? null : null;
 
+  const applyDetail = useCallback((fresh: TaskDetailView) => {
+    setAllTasks((prev) => prev.map((item) =>
+      item.task_id === fresh.task_id && !isOlder(fresh, item) ? fresh : item,
+    ));
+  }, []);
+
+  const refreshDetail = useCallback(async (taskId: string) => {
+    const seq = ++detailFetchSeqRef.current;
+    try {
+      const fresh = await invoke<TaskDetailView | null>("get_agent_task", { taskId });
+      if (mountedRef.current && seq === detailFetchSeqRef.current && fresh?.task_id === taskId) {
+        applyDetail(fresh);
+      }
+    } catch (err) {
+      if (mountedRef.current && seq === detailFetchSeqRef.current) {
+        toast.error(diagnostic(err instanceof Error ? err.message : String(err)));
+      }
+    }
+  }, [applyDetail, diagnostic]);
+
   useEffect(() => {
     if (!isTauri() || !selectedSyncTaskId) return;
-    let active = true;
-    void invoke<TaskDetailView | null>("get_agent_task", { taskId: selectedSyncTaskId })
-      .then((fresh) => {
-        if (!active || !fresh) return;
-        setAllTasks((prev) =>
-          prev.map((item) =>
-            item.task_id === fresh.task_id &&
-            (item.worktree_merged !== fresh.worktree_merged ||
-              item.worktree_has_unmerged !== fresh.worktree_has_unmerged ||
-              item.updated_at !== fresh.updated_at)
-              ? fresh
-              : item,
-          ),
-        );
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [selectedSyncTaskId]);
+    void refreshDetail(selectedSyncTaskId);
+    return () => { detailFetchSeqRef.current += 1; };
+  }, [selectedSyncTaskId, refreshDetail]);
+
+  const refreshTasks = async () => {
+    if (isTauri() && selectedTask) await refreshDetail(selectedTask.task_id);
+    await loadTasks();
+  };
 
   useEffect(() => {
     if (!focusTaskRequest) return;
@@ -396,13 +438,20 @@ export default function TasksPage({
         setSelectedTaskId(target.task_id);
         setMobileShowDetail(true);
         onConsumeFocusTask?.();
-      } else if (!loading) {
-        void loadTasks();
+      } else if (checkedFocus === focusTaskRequest.nonce) {
+        toast.info(t("任务已归档或不可用"));
+        onConsumeFocusTask?.();
+      } else if (!loading && focusReloadRef.current !== focusTaskRequest.nonce) {
+        const nonce = focusTaskRequest.nonce;
+        focusReloadRef.current = nonce;
+        void loadTasks().then(() => {
+          if (mountedRef.current && focusReloadRef.current === nonce) setCheckedFocus(nonce);
+        });
       }
     } else {
       onConsumeFocusTask?.();
     }
-  }, [focusTaskRequest, allTasks, loading, loadTasks, onConsumeFocusTask]);
+  }, [focusTaskRequest, allTasks, loading, loadTasks, checkedFocus, onConsumeFocusTask, t]);
 
   if (!snap) return null;
 
@@ -573,72 +622,51 @@ export default function TasksPage({
     });
   };
 
-  const applyApprovalStatusView = useCallback(
-    (
-      taskId: string,
-      view?: {
-        status?: TaskDetailView["status"];
-        last_change_seq?: number;
-        terminal_reason?: string | null;
-        updated_at?: string;
-      },
-    ) => {
-      if (!view?.status) return;
-      setAllTasks((prev) =>
-        prev.map((item) =>
-          item.task_id === taskId
+  const decideTask = async (
+    task: TaskDetailView, approve: boolean, label: string, success?: string,
+  ) => {
+    const id = task.task_id;
+    const current = latestTasks.current.find((item) => item.task_id === id);
+    if (decisions.current.has(id) || current?.status !== "awaiting_approval") return false;
+    decisions.current.add(id);
+    setDecidingTaskIds([...decisions.current]);
+    try {
+      const res = await bridge.run<ApprovalResult>(
+        label, "decide_agent_task_approval", { taskId: id, approve, reason: null }, success,
+      );
+      if (res.ok && res.data?.status && mountedRef.current) {
+        const view = res.data;
+        setAllTasks((prev) => prev.map((item) =>
+          item.task_id === id && !isOlder(view, item)
             ? {
                 ...item,
-                status: view.status!,
+                status: view.status,
                 last_change_seq: view.last_change_seq ?? item.last_change_seq,
-                terminal_reason:
-                  view.terminal_reason !== undefined
-                    ? view.terminal_reason
-                    : item.terminal_reason,
+                terminal_reason: view.terminal_reason === undefined ? item.terminal_reason : view.terminal_reason,
                 updated_at: view.updated_at ?? item.updated_at,
               }
             : item,
-        ),
-      );
-    },
-    [],
-  );
+        ));
+      }
+      return res.ok;
+    } finally {
+      decisions.current.delete(id);
+      if (mountedRef.current) setDecidingTaskIds([...decisions.current]);
+    }
+  };
 
   const handleApproval = (task: TaskDetailView, approve: boolean) => {
-    if (decidingTaskIds.includes(task.task_id)) return;
+    if (decisions.current.has(task.task_id)) return;
     const reverse = isReverseHandoff(task);
-    setDecidingTaskIds((prev) =>
-      prev.includes(task.task_id) ? prev : [...prev, task.task_id],
-    );
-    void bridge
-      .run<{
-        status?: TaskDetailView["status"];
-        last_change_seq?: number;
-        terminal_reason?: string | null;
-        updated_at?: string;
-      }>(
-        approve
-          ? reverse
-            ? t("正在同意发送给 Muse")
-            : t("正在同意接收任务")
-          : t("正在拒绝任务"),
-        "decide_agent_task_approval",
-        { taskId: task.task_id, approve, reason: null },
-        approve
-          ? reverse
-            ? t("已同意发送，等待 Muse 签收")
-            : t("已同意接收，等待本机 Agent 接取")
-          : t("已拒绝该任务"),
-      )
-      .then((res) => {
-        if (res.ok) {
-          applyApprovalStatusView(task.task_id, res.data);
-        }
-      })
-      .finally(() => {
-        setDecidingTaskIds((prev) => prev.filter((id) => id !== task.task_id));
-        void loadTasks();
-      });
+    void decideTask(
+      task, approve,
+      approve
+        ? reverse ? t("正在同意发送给 Muse") : t("正在同意接收任务")
+        : t("正在拒绝任务"),
+      approve
+        ? reverse ? t("已同意发送，等待 Muse 签收") : t("已同意接收，等待本机 Agent 接取")
+        : t("已拒绝该任务"),
+    ).finally(() => { if (mountedRef.current) void loadTasks(); });
   };
 
   const handlePostMessage = (taskId: string, message: string) => {
@@ -799,31 +827,35 @@ export default function TasksPage({
       });
   };
 
-  const openTrashDialog = (task: TaskDetailView) => {
+  const fetchTrashDetail = async (task: TaskDetailView) => {
     const seq = ++trashFetchSeqRef.current;
+    setTrashLoading(true);
+    setTrashFetchFailed(false);
+    setTrashError(null);
+    try {
+      const fresh = await invoke<TaskDetailView | null>("get_agent_task", { taskId: task.task_id });
+      if (!mountedRef.current || seq !== trashFetchSeqRef.current) return;
+      if (!fresh || fresh.task_id !== task.task_id || isOlder(fresh, task)) {
+        setTrashFetchFailed(true);
+        return;
+      }
+      setTrashTarget(fresh);
+      // Hydration can narrow cleanup, never opt the user back in.
+      setTrashIncludeWorktree((prev) =>
+        prev && fresh.worktree_branch === task.worktree_branch && !fresh.worktree_cleaned,
+      );
+      applyDetail(fresh);
+    } catch {
+      if (mountedRef.current && seq === trashFetchSeqRef.current) setTrashFetchFailed(true);
+    } finally {
+      if (mountedRef.current && seq === trashFetchSeqRef.current) setTrashLoading(false);
+    }
+  };
+
+  const openTrashDialog = (task: TaskDetailView) => {
     setTrashTarget(task);
     setTrashIncludeWorktree(Boolean(task.worktree_branch && !task.worktree_cleaned));
-    setTrashError(null);
-    if (!isTauri()) {
-      setTrashLoading(false);
-      return;
-    }
-    setTrashLoading(true);
-    void invoke<TaskDetailView | null>("get_agent_task", { taskId: task.task_id })
-      .then((fresh) => {
-        if (!mountedRef.current || seq !== trashFetchSeqRef.current || !fresh) return;
-        setTrashTarget(fresh);
-        setTrashIncludeWorktree(Boolean(fresh.worktree_branch && !fresh.worktree_cleaned));
-        setAllTasks((prev) =>
-          prev.map((item) => (item.task_id === fresh.task_id ? fresh : item)),
-        );
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (mountedRef.current && seq === trashFetchSeqRef.current) {
-          setTrashLoading(false);
-        }
-      });
+    void fetchTrashDetail(task);
   };
 
   const closeTrashDialog = () => {
@@ -833,8 +865,14 @@ export default function TasksPage({
     setTrashLoading(false);
   };
 
+  const currentTrashRow = trashTarget && allTasks.find((item) => item.task_id === trashTarget.task_id);
+  const trashNeedsRetry = trashFetchFailed || Boolean(
+    trashTarget && !trashLoading && (!currentTrashRow || isOlder(trashTarget, currentTrashRow)),
+  );
+
   const confirmMoveToTrash = async () => {
-    if (!trashTarget) return;
+    if (!trashTarget || trashLoading || trashNeedsRetry) return;
+    const seq = trashFetchSeqRef.current;
     setTrashError(null);
     const task = trashTarget;
     const hasManagedWt = Boolean(task.worktree_branch && !task.worktree_cleaned);
@@ -850,6 +888,7 @@ export default function TasksPage({
       },
       undefined,
     );
+    if (!mountedRef.current || seq !== trashFetchSeqRef.current) return;
     if (res.ok) {
       closeTrashDialog();
       const savedNote = res.data.patch_saved
@@ -942,6 +981,7 @@ export default function TasksPage({
           },
           t("隔离副本已清理"),
         );
+        if (!res.ok) await refreshDetail(task.task_id);
         await loadTasks();
         return res.ok;
       },
@@ -977,34 +1017,26 @@ export default function TasksPage({
   const handleBatchApprovePending = () => {
     const targets = pendingApprovalTasksInSpace;
     if (targets.length === 0) return;
+    let submitting = false;
     confirm({
       title: t("确认放行当前空间的全部 {0} 条待确认任务？", targets.length),
       description: t("确认后将依次放行这些任务（有前置依赖的会自动等待上游完成，反向交接将送达 Muse 收件箱）。"),
       action: t("全部确认（{0}）", targets.length),
       execute: async () => {
-        let okCount = 0;
-        for (const item of targets) {
-          const res = await bridge.run<{
-            status?: TaskDetailView["status"];
-            last_change_seq?: number;
-            terminal_reason?: string | null;
-            updated_at?: string;
-          }>(
-            t("正在批量确认任务（{0}/{1}）", okCount + 1, targets.length),
-            "decide_agent_task_approval",
-            { taskId: item.task_id, approve: true, reason: null },
-            undefined,
-          );
-          if (res.ok) {
-            okCount += 1;
-            applyApprovalStatusView(item.task_id, res.data);
+        if (submitting) return false;
+        submitting = true;
+        try {
+          let okCount = 0;
+          for (const [index, item] of targets.entries()) {
+            const label = t("正在批量确认任务（{0}/{1}）", index + 1, targets.length);
+            if (await decideTask(item, true, label)) okCount += 1;
           }
+          if (mountedRef.current) void loadTasks();
+          if (okCount > 0) toast.success(t("已确认 {0} 条任务", okCount));
+          return okCount > 0;
+        } finally {
+          submitting = false;
         }
-        await loadTasks();
-        if (okCount > 0) {
-          toast.success(t("已确认 {0} 条任务", okCount));
-        }
-        return okCount > 0;
       },
     });
   };
@@ -1087,7 +1119,7 @@ export default function TasksPage({
       onArchiveSpace={handleArchiveSpace}
       onDeleteSpace={(spaceId) => handleDeleteSpace(spaceId)}
       onSwitchViewMode={viewMode === "list" ? handleSwitchToCanvas : handleSwitchToList}
-      onRefresh={() => void loadTasks()}
+      onRefresh={() => void refreshTasks()}
       refreshing={loading}
       onBackToList={viewMode === "list" ? () => setMobileShowDetail(false) : undefined}
     />
@@ -1177,7 +1209,7 @@ export default function TasksPage({
               <Button
                 size="sm"
                 variant="outline"
-                disabled={busy}
+                disabled={busy || decidingTaskIds.length > 0}
                 className="h-7 px-2.5 text-xs"
                 onClick={handleBatchApprovePending}
               >
@@ -1371,7 +1403,7 @@ export default function TasksPage({
             hasRecentMcpClient={hasRecentMcpClient}
             onEditSpaceContext={currentSpace ? () => openEditSpaceContext(currentSpace) : undefined}
             onSwitchToCanvas={handleSwitchToCanvas}
-            onRefresh={() => void loadTasks()}
+            onRefresh={() => void refreshTasks()}
             onOpenMcpModal={openMcp}
             onBackToList={() => setMobileShowDetail(false)}
             className={
@@ -1633,10 +1665,17 @@ export default function TasksPage({
             <DialogTitle>{trash.confirmTaskTitle}</DialogTitle>
             <DialogDescription>{trash.confirmTaskDesc}</DialogDescription>
           </DialogHeader>
-          {trashTarget ? (
+          {trashTarget && trashNeedsRetry ? (
+            <div role="alert" className="flex items-center justify-between gap-3 text-sm">
+              {t("无法读取最新任务详情，请重试")}
+              <Button variant="outline" size="sm" onClick={() => void fetchTrashDetail(trashTarget)}>
+                {t("重试")}
+              </Button>
+            </div>
+          ) : trashTarget ? (
             <div className="flex flex-col gap-3 text-sm">
               <div className="rounded-md border bg-muted/30 px-3 py-2.5 text-xs text-muted-foreground">
-                {t(
+                {trashLoading ? t("正在加载") : t(
                   "任务记录 {0} · 交接文件 {1}",
                   formatBytes(trashTarget.disk_usage.record_bytes),
                   formatBytes(trashTarget.disk_usage.handoff_bytes),
@@ -1647,7 +1686,9 @@ export default function TasksPage({
                 <div className="flex flex-col gap-2 rounded-md border p-3">
                   <label className="flex cursor-pointer items-center justify-between gap-2 text-xs">
                     <span className="font-medium text-foreground">
-                      {t("同时清理隔离代码副本（释放 {0}）", formatBytes(trashTarget.disk_usage.worktree_bytes))}
+                      {trashLoading
+                        ? t("同时清理隔离代码副本")
+                        : t("同时清理隔离代码副本（释放 {0}）", formatBytes(trashTarget.disk_usage.worktree_bytes))}
                     </span>
                     <Switch
                       checked={trashIncludeWorktree}
@@ -1657,7 +1698,7 @@ export default function TasksPage({
                       }}
                     />
                   </label>
-                  {trashIncludeWorktree && trashTarget.worktree_has_unmerged ? (
+                  {!trashLoading && trashIncludeWorktree && trashTarget.worktree_has_unmerged ? (
                     <div className="rounded-md border border-status-error/45 bg-status-error/10 p-2 text-xs text-status-error">
                       {trash.unmergedPatchNote}
                     </div>
@@ -1699,7 +1740,7 @@ export default function TasksPage({
             <Button variant="outline" onClick={closeTrashDialog}>
               {t("取消")}
             </Button>
-            <Button variant="danger" disabled={busy || trashLoading} onClick={() => void confirmMoveToTrash()}>
+            <Button variant="danger" disabled={busy || trashLoading || trashNeedsRetry} onClick={() => void confirmMoveToTrash()}>
               <Trash2 data-icon="inline-start" />
               {trash.moveSystem}
             </Button>

@@ -173,7 +173,8 @@ impl AgentTaskRuntime {
                 .tasks
                 .values()
                 .filter(|t| {
-                    !t.dependency_override
+                    !st.deleting.contains(&t.task_id)
+                        && !t.dependency_override
                         && matches!(t.status, WaitingDependencies | Queued | BlockedByDependency)
                         && t.spec.depends_on.contains(&parent)
                 })
@@ -438,7 +439,15 @@ impl AgentTaskRuntime {
         let pointers = clean_context_pointers(details.pointers);
         let worktree_preserved = worktree.is_some_and(|p| p.is_dir());
         let evidence = git_ops::collect_git_evidence(&cwd, mode, &baseline, &scope, &excluded);
+        #[cfg(test)]
+        if let Some(hook) = self.before_requeue_commit.get() {
+            hook();
+        }
         let mut st = self.current_state();
+        // Deletion reserves the task without changing its version.
+        if st.deleting.contains(id) {
+            return Err(TaskError::Conflict("task is being deleted".to_owned()));
+        }
         let (archived, inactive, current_version) = {
             let t = st.tasks.get(id).ok_or(TaskError::NotFound)?;
             (

@@ -1292,10 +1292,14 @@ export function TaskDetail({
             </>
           ) : null}
 
-          <Separator className="my-0.5" />
-          <div className="px-2 py-1 text-[11px] text-muted-foreground tabular-nums">
-            {t("当前占用：{0}", formatBytes(task.disk_usage.total_bytes))}
-          </div>
+          {task.disk_usage.total_bytes > 0 ? (
+            <>
+              <Separator className="my-0.5" />
+              <div className="px-2 py-1 text-[11px] text-muted-foreground tabular-nums">
+                {t("当前占用：{0}", formatBytes(task.disk_usage.total_bytes))}
+              </div>
+            </>
+          ) : null}
         </div>
       </PopoverContent>
     </Popover>
@@ -2361,7 +2365,8 @@ export function TaskDetail({
               <div className="flex flex-col gap-0.5 rounded bg-muted/35 px-2 py-1.5 font-mono text-[11px]">
                 <span className="select-text break-all text-foreground/85">{task.effective_cwd}</span>
                 <span className="text-[10px] text-muted-foreground tabular-nums">
-                  {task.task_id} · {t("当前占用：{0}", formatBytes(task.disk_usage.total_bytes))}
+                  {task.task_id}
+                  {task.disk_usage.total_bytes > 0 ? ` · ${t("当前占用：{0}", formatBytes(task.disk_usage.total_bytes))}` : null}
                 </span>
               </div>
             ) : null}

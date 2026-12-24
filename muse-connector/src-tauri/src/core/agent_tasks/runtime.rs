@@ -252,6 +252,15 @@ struct RuntimeState {
 }
 
 impl RuntimeState {
+    // Resolve ownership before exposing any reservation state to a caller.
+    fn check_visible(&self, id: &str, token: Option<&str>) -> Result<(), TaskError> {
+        let task = self.tasks.get(id).ok_or(TaskError::NotFound)?;
+        if token.is_some_and(|tid| !task.visible_for(tid)) {
+            return Err(TaskError::NotFound);
+        }
+        Ok(())
+    }
+
     pub(super) fn allocate_short_code(&mut self) -> Option<String> {
         let next = self.short_code_seq.checked_add(1)?;
         self.short_code_seq = next;
@@ -371,6 +380,10 @@ pub struct AgentTaskRuntime {
     pub(crate) before_cli_prepare: OnceLock<Box<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     pub(crate) before_delete_disk_usage: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    before_worktree_cleanup: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    before_requeue_commit: OnceLock<Box<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     before_execution_save: OnceLock<Box<dyn Fn() + Send + Sync>>,
     changed: Condvar,
@@ -560,6 +573,10 @@ impl AgentTaskRuntime {
             before_cli_prepare: OnceLock::new(),
             #[cfg(test)]
             before_delete_disk_usage: OnceLock::new(),
+            #[cfg(test)]
+            before_worktree_cleanup: OnceLock::new(),
+            #[cfg(test)]
+            before_requeue_commit: OnceLock::new(),
             #[cfg(test)]
             before_execution_save: OnceLock::new(),
             changed: Condvar::new(),
@@ -1524,7 +1541,8 @@ impl AgentTaskRuntime {
         }
         let mut st = self.write_state();
         let mut updated = false;
-        if let Some(record) = st.tasks.get_mut(task_id)
+        if !st.deleting.contains(task_id)
+            && let Some(record) = st.tasks.get_mut(task_id)
             && record.status == AgentTaskStatus::Completed
             && record.revision == expected_revision
             && let Some(mwt) = record.managed_worktree.as_mut()
@@ -1776,18 +1794,18 @@ impl AgentTaskRuntime {
         st.ensure_active_capacity_for(1, 0)?;
 
         let task_id = format!("tsk_{}", short_id());
-        // A guessed upstream ID must not disclose an unapproved handoff.
-        if spec.depends_on.iter().any(|id| st.deleting.contains(id)) {
-            return Err(TaskError::Conflict(
-                "dependency task is being deleted".into(),
-            ));
-        }
+        // A guessed upstream ID must not disclose an unapproved handoff or deletion state.
         if spec.depends_on.iter().any(|id| {
             !st.tasks
                 .get(id)
                 .is_some_and(|t| t.visible_for(&principal.token_id))
         }) {
             return Err(TaskError::Invalid("unknown dependency".into()));
+        }
+        if spec.depends_on.iter().any(|id| st.deleting.contains(id)) {
+            return Err(TaskError::Conflict(
+                "dependency task is being deleted".into(),
+            ));
         }
         st.validate_dependencies(&task_id, &principal.token_id, &spec.depends_on)?;
         // Resolve or auto-create target space (explicitly targeting an archived space is rejected).
@@ -2019,15 +2037,11 @@ impl AgentTaskRuntime {
         req: AgentTaskReplyRequest,
     ) -> Result<AgentTaskStatusView, TaskError> {
         let mut st = self.current_state();
+        st.check_visible(task_id, token_id)?;
         if st.deleting.contains(task_id) {
             return Err(TaskError::Conflict("task is being deleted".to_owned()));
         }
         let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
-        if let Some(tid) = token_id
-            && !record.visible_for(tid)
-        {
-            return Err(TaskError::NotFound);
-        }
         if record.status == AgentTaskStatus::EscalatedToUser
             && req.action == AgentTaskReplyAction::Requeue
             && token_id.is_some()
@@ -2257,6 +2271,7 @@ impl AgentTaskRuntime {
         reason: Option<&str>,
     ) -> Result<AgentTaskStatusView, TaskError> {
         let mut st = self.current_state();
+        st.check_visible(task_id, token_id)?;
         if st.deleting.contains(task_id) {
             return Err(TaskError::Conflict("task is being deleted".to_owned()));
         }
@@ -2266,11 +2281,6 @@ impl AgentTaskRuntime {
             ));
         }
         let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
-        if let Some(tid) = token_id
-            && !record.visible_for(tid)
-        {
-            return Err(TaskError::NotFound);
-        }
         if record.status.is_terminal() {
             return Ok(status_view_of(
                 &st.tasks[task_id],
@@ -2714,7 +2724,9 @@ impl AgentTaskRuntime {
         }
         let mut st = self.write_state();
         if !st.tasks.contains_key(task_id) {
-            st.change_seq = st.change_seq.max(record.last_change_seq);
+            // A recovered historical record changes the visible set even if
+            // its own sequence predates the current cursor. Keep its history.
+            st.change_seq = st.change_seq.max(record.last_change_seq).saturating_add(1);
             if let Some(seq) = record.short_code.as_deref().and_then(parse_short_code_seq) {
                 st.short_code_seq = st.short_code_seq.max(seq);
                 st.committed_short_code_seq = st.committed_short_code_seq.max(seq);
@@ -2726,6 +2738,10 @@ impl AgentTaskRuntime {
             st.committed_tasks
                 .insert(task_id.to_owned(), record.clone());
             st.tasks.insert(task_id.to_owned(), record);
+            let cursor = st.change_seq;
+            let _ = self.store.save_cursor(cursor);
+            drop(st);
+            self.notify_after_commit(cursor);
         }
         Ok(true)
     }
@@ -3068,8 +3084,13 @@ impl AgentTaskRuntime {
         let all_ids: Vec<String> = ordered.iter().map(|e| e.task_id.clone()).collect();
 
         // Fast path: cancel all affected tasks atomically in a single flush.
-        let batch_err = {
+        let batch_err = 'batch: {
             let mut st = self.write_state();
+            // The token is already disabled. Never wait for Git while revoking
+            // access. Defer only reserved records via the existing retry ledger.
+            if ordered.iter().any(|e| st.deleting.contains(&e.task_id)) {
+                break 'batch Some(TaskError::Conflict("task is being deleted".into()));
+            }
             let now = now_iso();
             let (roots, children): (Vec<_>, Vec<_>) = ordered.iter().cloned().partition(|e| {
                 st.tasks.get(&e.task_id).is_some_and(|t| {
@@ -3127,6 +3148,11 @@ impl AgentTaskRuntime {
         let mut last_err = first_err;
         for entry in ordered {
             let mut st = self.write_state();
+            if st.deleting.contains(&entry.task_id) {
+                failed_entries.push(entry);
+                last_err = TaskError::Conflict("task is being deleted".into());
+                continue;
+            }
             let Some(t) = st.tasks.get_mut(&entry.task_id) else {
                 continue;
             };
@@ -4456,6 +4482,7 @@ impl AgentTaskRuntime {
         if wt.merged && !git_ops::worktree_has_unmerged_changes(&wt) {
             return Ok("Already merged into primary repository".to_owned());
         }
+        self.invalidate_worktree_unmerged_cache(task_id);
         let output = git_ops::merge_managed_worktree_with_title(&wt, Some(&title))
             .map_err(TaskError::Conflict)?;
         self.invalidate_worktree_unmerged_cache(task_id);
@@ -4517,6 +4544,7 @@ impl AgentTaskRuntime {
                 },
             )
         };
+        self.invalidate_worktree_unmerged_cache(task_id);
         if !force_unmerged && git_ops::worktree_has_unmerged_changes(&wt) {
             return Err(TaskError::Conflict(
                 "worktree_discard_has_unmerged".to_owned(),
@@ -4975,6 +5003,7 @@ impl AgentTaskRuntime {
             && let Some(ref wt) = managed_wt
             && !wt.cleaned
         {
+            self.invalidate_worktree_unmerged_cache(task_id);
             let has_unmerged = git_ops::worktree_has_unmerged_changes(wt);
             if has_unmerged && !force_unmerged_worktree {
                 return Err(TaskError::Conflict(
@@ -5002,6 +5031,10 @@ impl AgentTaskRuntime {
                     Some(expected_change_seq),
                     Some(wt),
                 )?;
+            }
+            #[cfg(test)]
+            if let Some(hook) = self.before_worktree_cleanup.get() {
+                hook();
             }
             if let Some(patch) = patch {
                 self.store
@@ -11583,6 +11616,12 @@ mod tests {
             Err(TaskError::Conflict(ref msg)) if msg == "worktree_discard_has_unmerged"
         ));
         assert!(wt_dir.exists(), "safe discard must keep unmerged worktree");
+        assert!(
+            !rt.worktree_unmerged_cache
+                .lock()
+                .unwrap()
+                .contains_key(&wt_created.task_id)
+        );
         assert!(matches!(
             rt.discard_worktree_with_options(&wt_created.task_id, true, Some(detail.last_change_seq + 99)),
             Err(TaskError::Conflict(ref msg)) if msg.contains("task changed")
@@ -11857,6 +11896,240 @@ mod tests {
             assert!(meta_raw.contains("\"cleaned\": true"));
         }
 
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    fn pause_at(
+        hook: &OnceLock<Box<dyn Fn() + Send + Sync>>,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        use std::sync::mpsc;
+        let (entered, wait) = mpsc::channel();
+        let (resume, release) = mpsc::channel();
+        let release = Mutex::new(release);
+        assert!(
+            hook.set(Box::new(move || {
+                entered.send(()).unwrap();
+                release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap();
+            }))
+            .is_ok()
+        );
+        (wait, resume)
+    }
+
+    #[test]
+    fn deleting_after_requeue_capture_blocks_late_commit_and_hides_reservations() {
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let id = rt
+            .submit_task(&p, sample_req("race-release", None), "127.0.0.1")
+            .unwrap()
+            .1
+            .task_id;
+        let wt = rt
+            .prepare_managed_worktree_for_cli(&id)
+            .unwrap()
+            .effective_cwd;
+        assert_ne!(wt, base.join("workspace/repo"));
+        std::fs::write(wt.join("README.md"), "pending edit").unwrap();
+        {
+            let mut st = rt.write_state();
+            st.tasks.get_mut(&id).unwrap().status = AgentTaskStatus::TimedOut;
+            st.worktree_ops.insert(id.clone());
+        }
+        assert!(matches!(
+            rt.cancel_task(Some("other"), "other", &id, None),
+            Err(TaskError::NotFound)
+        ));
+        assert!(matches!(
+            rt.cancel_task(Some(&p.token_id), "owner", &id, None),
+            Err(TaskError::Conflict(_))
+        ));
+        rt.write_state().worktree_ops.remove(&id);
+
+        let (captured, release) = pause_at(&rt.before_requeue_commit);
+        let (checked, cleanup) = pause_at(&rt.before_worktree_cleanup);
+        std::thread::scope(|scope| {
+            let requeue =
+                scope.spawn(|| rt.requeue_task_with_progress(&id, "desktop:local", "retry", None));
+            captured.recv_timeout(Duration::from_secs(30)).unwrap();
+            let delete = scope.spawn(|| rt.delete_task_to_trash(&id, true, true));
+            checked.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert!(matches!(
+                rt.cancel_task(Some("other"), "other", &id, None),
+                Err(TaskError::NotFound)
+            ));
+            assert!(matches!(
+                rt.reply_task(
+                    Some("other"),
+                    "other",
+                    &id,
+                    AgentTaskReplyRequest {
+                        action: AgentTaskReplyAction::Comment,
+                        message: Some("note".into()),
+                        failed_criteria: vec![],
+                    }
+                ),
+                Err(TaskError::NotFound)
+            ));
+            let mut other_principal = p.clone();
+            other_principal.token_id = "other".into();
+            let mut dep_req = sample_req("dep-probe", Some(WorkspaceMode::Inplace));
+            dep_req.depends_on = vec![id.clone()];
+            assert!(matches!(
+                rt.submit_task(&other_principal, dep_req.clone(), "127.0.0.1"),
+                Err(TaskError::Invalid(m)) if m == "unknown dependency"
+            ));
+            assert!(matches!(
+                rt.submit_task(&p, dep_req, "127.0.0.1"),
+                Err(TaskError::Conflict(m)) if m == "dependency task is being deleted"
+            ));
+            release.send(()).unwrap();
+            assert!(
+                matches!(requeue.join().unwrap(), Err(TaskError::Conflict(m)) if m == "task is being deleted")
+            );
+            cleanup.send(()).unwrap();
+            assert!(delete.join().unwrap().unwrap().patch_saved);
+        });
+        assert!(!wt.exists());
+        assert!(!rt.reload_missing_task_for_revocation(&id).unwrap());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn deleting_queued_worktree_defers_only_its_revocation_until_reconciliation() {
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let id = rt
+            .submit_task(&p, sample_req("race-revoke", None), "127.0.0.1")
+            .unwrap()
+            .1
+            .task_id;
+        let other = rt
+            .submit_task(&p, sample_req("race-sibling", None), "127.0.0.1")
+            .unwrap()
+            .1
+            .task_id;
+        let wt = rt
+            .prepare_managed_worktree_for_cli(&id)
+            .unwrap()
+            .effective_cwd;
+        rt.set_task_archived(&id, true).unwrap();
+        let (checked, cleanup) = pause_at(&rt.before_worktree_cleanup);
+        std::thread::scope(|scope| {
+            let delete = scope.spawn(|| rt.delete_task_to_trash(&id, true, true));
+            checked.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert!(rt.revoke_token_tasks(&p.token_id, "disabled").is_err());
+            let ledger = rt.store.load_pending_revocations().unwrap();
+            assert_eq!(ledger.len(), 1);
+            assert_eq!(ledger[0].task_id, id);
+            {
+                let st = rt.write_state();
+                assert_eq!(st.tasks[&id].status, AgentTaskStatus::Queued);
+                assert_eq!(st.tasks[&other].status, AgentTaskStatus::Cancelled);
+            }
+            cleanup.send(()).unwrap();
+            delete.join().unwrap().unwrap();
+        });
+        assert!(!wt.exists());
+        rt.reconcile_revoked_token(&p.token_id).unwrap();
+        assert!(rt.store.load_pending_revocations().unwrap().is_empty());
+        assert!(rt.get_task_detail(&id).is_none());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn failed_delete_keeps_worktree_and_replays_deferred_revocation_after_restart() {
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let id = rt
+            .submit_task(&p, sample_req("race-retry", None), "127.0.0.1")
+            .unwrap()
+            .1
+            .task_id;
+        let wt = rt
+            .prepare_managed_worktree_for_cli(&id)
+            .unwrap()
+            .effective_cwd;
+        std::fs::write(wt.join("README.md"), "pending edit").unwrap();
+        rt.set_task_archived(&id, true).unwrap();
+        // Force the patch write to fail after the last pre-cleanup eligibility check.
+        std::fs::create_dir(rt.task_dir_for_test(&id).join("unmerged-changes.patch")).unwrap();
+        let (checked, cleanup) = pause_at(&rt.before_worktree_cleanup);
+        std::thread::scope(|scope| {
+            let delete = scope.spawn(|| rt.delete_task_to_trash(&id, true, true));
+            checked.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert!(rt.revoke_token_tasks(&p.token_id, "disabled").is_err());
+            assert!(rt.has_pending_revocations_for(&p.token_id));
+            cleanup.send(()).unwrap();
+            assert!(
+                matches!(delete.join().unwrap(), Err(TaskError::Internal(m)) if m.contains("unmerged-changes.patch"))
+            );
+        });
+        let access = rt.access_for_test().clone();
+        drop(rt);
+        let reloaded = AgentTaskRuntime::new(
+            &base.join("home"),
+            true,
+            WorkspaceMode::ManagedWorktree,
+            AgentTaskInboxMode::NotifyDirect,
+            access,
+        );
+        reloaded.reconcile_revoked_token(&p.token_id).unwrap();
+        let detail = reloaded.get_task_detail(&id).unwrap();
+        assert_eq!(detail.status, AgentTaskStatus::Cancelled);
+        assert!(!detail.worktree_cleaned);
+        assert_eq!(
+            std::fs::read_to_string(wt.join("README.md")).unwrap(),
+            "pending edit"
+        );
+        assert!(
+            reloaded
+                .store
+                .load_pending_revocations()
+                .unwrap()
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn recovering_old_terminal_task_notifies_once_without_rewriting_its_history() {
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let id = rt
+            .submit_task(
+                &p,
+                sample_req("reload-old", Some(WorkspaceMode::Inplace)),
+                "127.0.0.1",
+            )
+            .unwrap()
+            .1
+            .task_id;
+        let original = rt.cancel_task(None, "desktop:local", &id, None).unwrap();
+        rt.submit_task(
+            &p,
+            sample_req("reload-new", Some(WorkspaceMode::Inplace)),
+            "127.0.0.1",
+        )
+        .unwrap();
+        let mut rx = rt.subscribe();
+        {
+            let mut st = rt.write_state();
+            st.tasks.remove(&id);
+            st.committed_tasks.remove(&id);
+        }
+        let before = rt.snapshot().change_seq;
+        assert!(before > original.last_change_seq);
+        assert!(rt.reload_missing_task_for_revocation(&id).unwrap());
+        let after = rt.snapshot().change_seq;
+        assert!(after > before && rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow_and_update(), after);
+        assert_eq!(
+            rt.get_task_detail(&id).unwrap().last_change_seq,
+            original.last_change_seq
+        );
+        assert!(rt.reload_missing_task_for_revocation(&id).unwrap());
+        assert!(!rx.has_changed().unwrap());
         let _ = std::fs::remove_dir_all(base);
     }
 

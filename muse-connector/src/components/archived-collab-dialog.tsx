@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { Archive, FolderKanban, Search } from "lucide-react";
 import { toast } from "sonner";
@@ -71,8 +71,13 @@ export default function ArchivedCollabDialog({
   const [spaceFilter, setSpaceFilter] = useState<string>("all");
   const [query, setQuery] = useState("");
 
+  const requestSeq = useRef(0);
+  const isOpen = useRef(false);
   const loadTasks = useCallback(async () => {
+    if (!isOpen.current) return;
+    const seq = ++requestSeq.current;
     if (!isTauri()) {
+      setLoading(false);
       setAllTasks([]);
       return;
     }
@@ -83,11 +88,13 @@ export default function ArchivedCollabDialog({
         includeArchived: true,
         includeDiskUsage: true,
       });
-      setAllTasks(list);
+      if (seq === requestSeq.current) setAllTasks(list);
     } catch (err) {
+      if (seq !== requestSeq.current) return;
+      setAllTasks([]);
       toast.error(diagnostic(err instanceof Error ? err.message : String(err)));
     } finally {
-      setLoading(false);
+      if (seq === requestSeq.current) setLoading(false);
     }
   }, [diagnostic]);
 
@@ -96,9 +103,12 @@ export default function ArchivedCollabDialog({
     .join("|");
 
   useEffect(() => {
-    if (open) {
-      void loadTasks();
-    }
+    isOpen.current = open;
+    if (open) void loadTasks();
+    return () => {
+      isOpen.current = false;
+      requestSeq.current += 1;
+    };
   }, [open, archiveSummaryKey, loadTasks]);
 
   const rawGroups = useMemo<ArchiveGroup[]>(() => {
@@ -333,11 +343,14 @@ export default function ArchivedCollabDialog({
               className="h-8 pl-8 text-xs"
             />
           </div>
+          <Button size="sm" variant="outline" disabled={loading || busy} onClick={() => void loadTasks()}>
+            {t("刷新")}
+          </Button>
         </div>
 
         {/* 归档分组列表（匹配 Figma 07c：每个空间头与下属任务合为一张完整圆角边框卡片） */}
         <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-6 py-4">
-          {loading && allTasks.length === 0 ? (
+          {loading ? (
             <div className="flex flex-1 items-center justify-center py-12 text-xs text-muted-foreground">
               {t("正在加载")}
             </div>
@@ -460,7 +473,7 @@ export default function ArchivedCollabDialog({
             <Button
               size="sm"
               variant="ghost"
-              disabled={busy || !hasAnyArchived}
+              disabled={busy || loading || !hasAnyArchived}
               className="text-xs text-status-error hover:text-status-error"
               onClick={handlePurgeAll}
             >
