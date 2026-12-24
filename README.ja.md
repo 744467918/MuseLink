@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">简体中文</a> · <a href="README.en.md">English</a> · <strong>日本語</strong> · <a href="README.ko.md">한국어</a>
+  <a href="README.md">简体中文</a> · <a href="README.en.md">English</a> · <strong>日本語</strong> · <a href="README.ko.md">한국어</a> · <a href="README.es.md">Español</a>
   <br>
   <a href="https://github.com/Aenvo/MuseLink/releases/latest">最新版をダウンロード</a> ·
   <a href="#クイックスタート">クイックスタート</a> · <a href="#よくある質問">よくある質問</a> · <a href="#ソースからビルド">ソースからビルド</a> ·
