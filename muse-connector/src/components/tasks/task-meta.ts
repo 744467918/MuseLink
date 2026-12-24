@@ -248,6 +248,8 @@ export function formatEventKind(t: Translate, kind: string): string {
       return t("已还原任务");
     case "space_restored":
       return t("已恢复任务空间");
+    case "worker_overridden":
+      return t("已改派执行工具");
     case "worker_released":
     case "claim_released":
     case "claim_requeued":
@@ -298,6 +300,14 @@ export function formatEventDetail(
 ): string {
   const trimmed = detail.trim();
   switch (trimmed) {
+    case "original":
+      return t("恢复原定工具");
+    case "claude":
+      return "Claude Code";
+    case "codex":
+      return "Codex";
+    case "antigravity":
+      return "Antigravity";
     case "completed":
       return t("已完成");
     case "failed":

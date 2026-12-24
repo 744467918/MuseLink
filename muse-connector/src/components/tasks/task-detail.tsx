@@ -104,9 +104,11 @@ export function TaskDetail({
   onMergeWorktree,
   onDiscardWorktree,
   onSelectDependencyTask,
+  detectedCliTools = [],
   availableCliTools = [],
   defaultCliTool = null,
   cliRun = null,
+  onOverrideWorker,
   onRunWithCli,
   onChangeNextRun,
   savedModels = {},
@@ -152,9 +154,11 @@ export function TaskDetail({
   onMergeWorktree: (task: TaskDetailView) => void;
   onDiscardWorktree: (task: TaskDetailView) => void;
   onSelectDependencyTask?: (taskId: string, spaceId: string) => void;
+  detectedCliTools?: DetectedCliTool[];
   availableCliTools?: DetectedCliTool[];
   defaultCliTool?: LocalCliTool | null;
   cliRun?: CliRunView | null;
+  onOverrideWorker?: (task: TaskDetailView, newTool: LocalCliTool | null) => void;
   onChangeNextRun?: (choice: LaunchChoice | null) => void;
   savedModels?: Partial<Record<LocalCliTool, string>>;
   savedEfforts?: Partial<Record<LocalCliTool, string>>;
@@ -176,6 +180,7 @@ export function TaskDetail({
   const [pickupCopied, setPickupCopied] = useState(false);
   const [noticeCopied, setNoticeCopied] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
+  const [overrideOpen, setOverrideOpen] = useState(false);
   const [troubleshootOpen, setTroubleshootOpen] = useState(false);
   const [troubleshootCopied, setTroubleshootCopied] = useState(false);
   const [rejectionCopied, setRejectionCopied] = useState(false);
@@ -203,6 +208,7 @@ export function TaskDetail({
 
   useEffect(() => {
     setSummaryExpanded(false);
+    setOverrideOpen(false);
   }, [taskIdForReset, task?.latest_result?.revision]);
 
   useEffect(() => {
@@ -323,6 +329,123 @@ export function TaskDetail({
   const meta = taskStatusMeta(t, task);
   const shortCodeLabel = formatTaskShortCode(task.short_code);
   const reverse = isReverseHandoff(task);
+  const originalTarget = task.target_worker ?? task.spec.target_worker ?? null;
+  const effectiveTarget =
+    task.effective_target_worker ?? task.routing_override ?? originalTarget;
+  const effectiveTargetMeta = effectiveTarget ? cliToolMeta(effectiveTarget) : null;
+  const effectiveTargetAvailable = Boolean(
+    effectiveTarget && availableCliTools.some((item) => item.tool === effectiveTarget),
+  );
+  const cliActiveNow = cliRun?.state === "starting" || cliRun?.state === "running";
+  const canOverrideWorker =
+    !reverse &&
+    !task.archived &&
+    (task.status === "awaiting_approval" || task.status === "queued") &&
+    !cliActiveNow &&
+    Boolean(onOverrideWorker);
+  const targetWorkerTooltip =
+    effectiveTarget && originalTarget && effectiveTarget !== originalTarget
+      ? t(
+          "已改派给 {0}（原定 {1}）",
+          cliToolMeta(effectiveTarget).label,
+          cliToolMeta(originalTarget).label,
+        )
+      : effectiveTargetMeta
+        ? t("指定由 {0} 执行", effectiveTargetMeta.label)
+        : "";
+  const overrideOptions: Array<{ tool: LocalCliTool; label: string; available: boolean }> =
+    (detectedCliTools.length > 0
+      ? detectedCliTools
+      : (["claude", "codex", "antigravity"] as LocalCliTool[]).map((tool) => ({
+          tool,
+          label: cliToolMeta(tool).label,
+          available: availableCliTools.some((a) => a.tool === tool),
+        })));
+  const targetWorkerBadge =
+    !reverse && effectiveTargetMeta ? (
+      canOverrideWorker && onOverrideWorker ? (
+        <Popover open={overrideOpen} onOpenChange={setOverrideOpen}>
+          <AppTooltip content={`${targetWorkerTooltip} · ${t("点击改派执行工具")}`}>
+            <PopoverTrigger asChild>
+              <button
+                type="button"
+                disabled={busy}
+                aria-label={`${t("执行工具")} · ${effectiveTargetMeta.label}`}
+                className="inline-flex h-5 cursor-pointer items-center gap-1 rounded-full border border-border bg-background px-2 text-[10px] leading-4 font-medium text-foreground transition-colors hover:bg-accent/60 focus-visible:outline focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-50"
+              >
+                <AgentBrandLogo brand={effectiveTargetMeta.brand} className="size-2.5 shrink-0" />
+                <span>{effectiveTargetMeta.label}</span>
+                <ChevronDown className="size-2.5 shrink-0 text-muted-foreground" />
+              </button>
+            </PopoverTrigger>
+          </AppTooltip>
+          <PopoverContent align="start" className="w-52 p-1.5">
+            <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
+              {t("改派执行工具")}
+            </div>
+            <div className="flex flex-col gap-0.5">
+              {overrideOptions.map((opt) => {
+                const active = opt.tool === effectiveTarget;
+                return (
+                  <button
+                    key={opt.tool}
+                    type="button"
+                    disabled={busy || active}
+                    onClick={() => {
+                      setOverrideOpen(false);
+                      onOverrideWorker(task, opt.tool);
+                    }}
+                    className={cn(
+                      "flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent/70 disabled:pointer-events-none",
+                      active ? "bg-accent font-medium text-foreground" : "text-foreground/90",
+                    )}
+                  >
+                    <span className="inline-flex min-w-0 items-center gap-1.5">
+                      <AgentBrandLogo brand={cliToolMeta(opt.tool).brand} className="size-3.5 shrink-0" />
+                      <span className="truncate">{opt.label}</span>
+                    </span>
+                    <span className="inline-flex shrink-0 items-center gap-1">
+                      {!opt.available ? (
+                        <span className="text-[10px] text-muted-foreground">{t("未安装")}</span>
+                      ) : null}
+                      {active ? <Check className="size-3 text-foreground" /> : null}
+                    </span>
+                  </button>
+                );
+              })}
+              {task.routing_override ? (
+                <>
+                  <Separator className="my-1" />
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setOverrideOpen(false);
+                      onOverrideWorker(task, null);
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-accent/70 hover:text-foreground"
+                  >
+                    <RotateCcw className="size-3 shrink-0" />
+                    <span>
+                      {originalTarget
+                        ? t("恢复原定（{0}）", cliToolMeta(originalTarget).label)
+                        : t("清除改派")}
+                    </span>
+                  </button>
+                </>
+              ) : null}
+            </div>
+          </PopoverContent>
+        </Popover>
+      ) : (
+        <AppTooltip content={targetWorkerTooltip}>
+          <Badge variant="outline" className="gap-1 px-2 py-0.5 text-[10px] leading-4">
+            <AgentBrandLogo brand={effectiveTargetMeta.brand} className="size-2.5 shrink-0" />
+            {effectiveTargetMeta.label}
+          </Badge>
+        </AppTooltip>
+      )
+    ) : null;
   const museLabel = formatEndpointLabel(t, reverse ? task.to : task.from, task.token_label);
   const showWaitingPickup =
     !reverse &&
@@ -1201,9 +1324,24 @@ export function TaskDetail({
       const cliActive = cliRun?.state === "starting" || cliRun?.state === "running";
       const activeToolLabel = cliRun ? cliToolMeta(cliRun.tool).label : "";
       const primaryCliTool =
+        (effectiveTarget
+          ? availableCliTools.find((item) => item.tool === effectiveTarget)
+          : undefined) ??
         availableCliTools.find((item) => item.tool === defaultCliTool) ??
         availableCliTools[0] ??
         null;
+      const assignedUnavailableBanner =
+        effectiveTargetMeta && !effectiveTargetAvailable ? (
+          <div className="flex items-center gap-1.5 rounded-md border border-status-warning/40 bg-banner-sandbox-bg/25 px-2.5 py-1.5 text-[11px] text-status-warning">
+            <AlertTriangle className="size-3.5 shrink-0" />
+            <span>
+              {t(
+                "指定的 {0} 当前不可用，请检查安装或在上方改派其他工具",
+                effectiveTargetMeta.label,
+              )}
+            </span>
+          </div>
+        ) : null;
 
       if (cliActive && onStopCliRun) {
         return (
@@ -1264,6 +1402,7 @@ export function TaskDetail({
         const missing = !availableCliTools.some((item) => item.tool === choice.tool);
         return (
           <div className="flex min-w-0 flex-col gap-2">
+            {assignedUnavailableBanner}
             {mcpSetupHintBanner}
             <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
               <AppTooltip content={copyPickupTip} side="top" align="start">
@@ -1280,6 +1419,7 @@ export function TaskDetail({
               <div className="flex min-w-0 max-w-full flex-1 basis-64 items-center justify-end gap-2">
                 <LaunchModelPopover
                   choice={choice}
+                  assignedTool={effectiveTarget}
                   saved={savedModels}
                   savedEfforts={savedEfforts}
                   tools={availableCliTools}
@@ -1304,6 +1444,7 @@ export function TaskDetail({
 
       return (
         <div className="flex flex-col gap-2">
+          {assignedUnavailableBanner}
           {mcpSetupHintBanner}
           <div className={stickyRowClass}>
             <span className="text-xs text-muted-foreground">
@@ -2220,6 +2361,7 @@ export function TaskDetail({
                 <Badge variant={meta.variant} className="w-fit px-2 py-0.5 text-[10px] leading-4">
                   {meta.label}
                 </Badge>
+                {targetWorkerBadge}
                 {(task.handoff_count ?? 0) > 0 ? (
                   <Badge
                     variant={
@@ -2348,6 +2490,7 @@ export function TaskDetail({
               <Badge variant={meta.variant} className="px-2 py-0.5 text-[10px] leading-4">
                 {meta.label}
               </Badge>
+              {targetWorkerBadge}
               {(task.handoff_count ?? 0) > 0 ? (
                 <Badge
                   variant={

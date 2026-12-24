@@ -306,8 +306,9 @@ export function LocalMcpPage({
   const detectedCliTools = cliRunner?.detected_tools ?? [];
   const availableCliTools = detectedCliTools.filter((item) => item.available);
   const autoRunEnabled = Boolean(cliRunner?.auto_run_enabled);
-  const autoRunTool: LocalCliTool | null =
-    cliRunner?.auto_run_tool ?? availableCliTools[0]?.tool ?? null;
+  const autoRunTool: LocalCliTool | null = cliRunner?.auto_run_tool ?? null;
+  const allowedAutoTools: LocalCliTool[] = cliRunner?.allowed_auto_tools ?? [];
+  const allowedAutoToolSet = new Set<LocalCliTool>(allowedAutoTools);
   const cliPermissionMode: CliPermissionMode = cliRunner?.permission_mode ?? "workspace_auto";
   const isWindows = snapshot.platform === "windows";
   const hasBrokenCustomCliPath = detectedCliTools.some((item) => Boolean(item.custom_path_error));
@@ -422,6 +423,24 @@ export function LocalMcpPage({
         permissionMode: nextPermission,
       },
       t("自动执行设置已保存"),
+    );
+  };
+
+  const toggleAllowedAutoTool = (tool: LocalCliTool) => {
+    const next = new Set(allowedAutoToolSet);
+    if (next.has(tool)) {
+      next.delete(tool);
+    } else {
+      next.add(tool);
+    }
+    const ordered = detectedCliTools
+      .map((item) => item.tool)
+      .filter((id) => next.has(id));
+    void bridge.run(
+      t("正在保存允许自动执行的工具"),
+      "set_agent_task_allowed_auto_tools",
+      { tools: ordered },
+      t("允许自动执行的工具已保存"),
     );
   };
 
@@ -950,9 +969,13 @@ export function LocalMcpPage({
                       aria-label={t("任务确认后自动开始执行")}
                       checked={autoRunEnabled}
                       disabled={busy || (!autoRunEnabled && availableCliTools.length === 0)}
-                      onCheckedChange={(checked) =>
-                        updateCliSettings(checked, autoRunTool, cliPermissionMode)
-                      }
+                      onCheckedChange={(checked) => {
+                        const fallbackTool =
+                          checked && !autoRunTool && allowedAutoTools.length === 0
+                            ? (availableCliTools[0]?.tool ?? null)
+                            : autoRunTool;
+                        updateCliSettings(checked, fallbackTool, cliPermissionMode);
+                      }}
                     />
                   </div>
 
@@ -973,12 +996,16 @@ export function LocalMcpPage({
                                   ? item.source_detail
                                     ? t("可用 · {0} 插件", item.source_detail)
                                     : t("可用 · 编辑器插件")
-                                  : t("可用")
+                                  : item.source === "desktop_app"
+                                    ? item.source_detail
+                                      ? t("可用 · {0}", item.source_detail)
+                                      : t("可用 · 桌面版")
+                                    : t("可用")
                               : item.custom_path_error
                                 ? t("路径不可用")
                                 : t("未安装");
                             const statusTip =
-                              item.source === "editor_plugin"
+                              item.source === "editor_plugin" || item.source === "desktop_app"
                                 ? [
                                     item.executable ? t("当前使用：{0}", item.executable) : null,
                                     t("安装独立 CLI 后会自动优先使用，点击也可直接指定自定义 CLI 路径"),
@@ -1082,7 +1109,7 @@ export function LocalMcpPage({
                               item.tool === "claude"
                                 ? t("安装独立 Claude Code CLI 后会自动优先使用；如需跳过 VS Code / Cursor 插件，可直接在此指定独立 claude.exe / claude.cmd（指定后不再读取编辑器插件设置）。")
                                 : item.tool === "codex"
-                                  ? t("请指向底层命令行程序而非桌面启动器（例如 Codex Desktop 便携包通常位于 resources\\codex.exe）。")
+                                  ? t("自动检测优先使用独立 CLI，也会识别标准安装位置的 Codex Desktop 内置程序；便携包或自定义位置可指向 resources\\codex.exe。")
                                   : t(
                                       "请指向底层 agy 命令行程序而非 Antigravity 桌面端（Windows 默认通常位于 %LOCALAPPDATA%\\agy\\bin\\agy.exe，macOS/Linux 通常位于 ~/.local/bin/agy）。",
                                     );
@@ -1109,6 +1136,10 @@ export function LocalMcpPage({
                                       {item.source_detail
                                         ? t("{0} 插件", item.source_detail)
                                         : t("编辑器插件")}
+                                    </Badge>
+                                  ) : item.source === "desktop_app" ? (
+                                    <Badge variant="secondary" className="h-[18px] px-1.5 py-0 text-[10px] font-normal">
+                                      {item.source_detail ?? t("桌面版")}
                                     </Badge>
                                   ) : item.available ? (
                                     <Badge variant="secondary" className="h-[18px] px-1.5 py-0 text-[10px] font-normal">
@@ -1207,25 +1238,69 @@ export function LocalMcpPage({
                     <div className="flex flex-col gap-3 pt-0.5">
                       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
                         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                          <span className="text-[13px] font-medium text-foreground">
+                            {t("允许自动执行的工具")}
+                          </span>
+                          <p className="text-xs leading-[18px] text-muted-foreground">
+                            {t("仅勾选的工具可被后台自动拉起；支持勾选多个配合任务指定执行工具。")}
+                          </p>
+                        </div>
+                        <div
+                          role="group"
+                          aria-label={t("允许自动执行的工具")}
+                          className="flex flex-wrap items-center gap-1.5 sm:justify-end"
+                        >
+                          {detectedCliTools.map((item) => {
+                            const checked = allowedAutoToolSet.has(item.tool);
+                            const disabled = busy || !item.available;
+                            return (
+                              <button
+                                key={item.tool}
+                                type="button"
+                                aria-pressed={checked}
+                                disabled={disabled}
+                                onClick={() => toggleAllowedAutoTool(item.tool)}
+                                className={
+                                  checked
+                                    ? "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-foreground/30 bg-accent px-2.5 text-xs font-medium text-foreground transition-colors focus-visible:outline focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-45"
+                                    : "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-border/80 bg-background/50 px-2.5 text-xs text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground focus-visible:outline focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-45"
+                                }
+                              >
+                                <AgentBrandLogo brand={cliToolMeta(item.tool).brand} className="size-3.5 shrink-0" />
+                                <span>{item.label}</span>
+                                {checked ? <Check className="size-3 shrink-0 text-foreground" /> : null}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                           <label htmlFor="agent-task-cli-tool" className="text-[13px] font-medium text-foreground">
                             {t("默认执行工具")}
                           </label>
                           <p className="text-xs leading-[18px] text-muted-foreground">
-                            {t("自动执行或点击「立即执行」时优先使用的本机命令行工具；其他本机 Agent 仍可通过复制任务指令接手。")}
+                            {t("任务未指定执行工具时优先使用的本机命令行工具；也可设为仅按任务指定执行。")}
                           </p>
                         </div>
                         <Select
-                          value={autoRunTool ?? availableCliTools[0].tool}
+                          value={autoRunTool ?? "__none__"}
                           disabled={busy}
                           onValueChange={(v) =>
-                            updateCliSettings(autoRunEnabled, v as LocalCliTool, cliPermissionMode)
+                            updateCliSettings(
+                              autoRunEnabled,
+                              v === "__none__" ? null : (v as LocalCliTool),
+                              cliPermissionMode,
+                            )
                           }
                         >
-                          <SelectTrigger id="agent-task-cli-tool" className="w-full shrink-0 sm:w-[160px]">
+                          <SelectTrigger id="agent-task-cli-tool" className="w-full shrink-0 sm:w-[190px]">
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
                             <SelectGroup>
+                              <SelectItem value="__none__">{t("仅按任务指定")}</SelectItem>
                               {detectedCliTools.map((item) => (
                                 <SelectItem key={item.tool} value={item.tool} disabled={!item.available}>
                                   {item.label}
@@ -1239,7 +1314,7 @@ export function LocalMcpPage({
                       <ModelDefaults
                         bridge={bridge}
                         tools={availableCliTools}
-                        primary={autoRunTool}
+                        primary={autoRunTool ?? availableCliTools[0]?.tool ?? null}
                         refresh={modelRefresh}
                       />
 

@@ -26,6 +26,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { AppTooltip, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AgentBrandLogo, MuseLogo } from "@/components/tasks/brand-logos";
+import { cliToolMeta } from "@/lib/cli-tools";
 import {
   formatEndpointLabel,
   formatTaskShortCode,
@@ -1108,10 +1109,14 @@ export function TaskCanvas({
                     (task.status === "awaiting_approval" ||
                       task.status === "queued" ||
                       task.status === "waiting_dependencies");
+                  const originalTarget = task.target_worker ?? task.spec.target_worker ?? null;
+                  const effectiveTarget =
+                    task.effective_target_worker ?? task.routing_override ?? originalTarget;
+                  const targetMeta = !reverse && effectiveTarget ? cliToolMeta(effectiveTarget) : null;
                   const workerLabel =
                     task.worker?.worker_name ??
                     task.worker?.worker_kind ??
-                    (reverse ? t("本机 Agent") : showWaitingPickup ? t("等待接取") : "");
+                    (reverse ? t("本机 Agent") : targetMeta ? targetMeta.label : showWaitingPickup ? t("等待接取") : "");
                   const modelInfo = modelSummary(task, t);
                   const routeTooltip = reverse
                     ? `${workerLabel} → ${museLabel}`
@@ -1128,6 +1133,7 @@ export function TaskCanvas({
                     (task.status === "blocked_by_dependency" || task.cli_interrupted || task.host_restarted_stale);
 
                   const hasTags =
+                    Boolean(targetMeta && !task.worker) ||
                     Boolean(task.worktree_branch && !task.worktree_cleaned) ||
                     task.handoff_files.length > 0 ||
                     Boolean(task.host_restarted_stale) ||
@@ -1251,6 +1257,12 @@ export function TaskCanvas({
 
                       {hasTags ? (
                         <div className="flex flex-wrap items-center gap-1">
+                          {targetMeta && !task.worker ? (
+                            <Badge variant="outline" className="gap-1 px-[7px] py-[2px] text-[10px] leading-none">
+                              <AgentBrandLogo brand={targetMeta.brand} className="size-[11px]" />
+                              {targetMeta.label}
+                            </Badge>
+                          ) : null}
                           {pendingMerge ? (
                             <Badge variant="outline" className="gap-1 border-link-accent/60 px-[7px] py-[2px] text-[10px] leading-none text-link-accent">
                               <GitBranch className="size-[11px]" />

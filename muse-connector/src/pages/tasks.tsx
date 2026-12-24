@@ -867,6 +867,25 @@ export default function TasksPage({
 
   const savedModels = snap.desktop.agent_task_cli_models ?? {};
   const savedEfforts = snap.desktop.agent_task_cli_efforts ?? {};
+  const handleOverrideWorker = async (
+    task: TaskDetailView,
+    newTool: LocalCliTool | null,
+  ) => {
+    const label = newTool ? cliToolMeta(newTool).label : t("原定工具");
+    const result = await bridge.run(
+      t("正在改派执行工具"),
+      "override_agent_task_worker",
+      {
+        taskId: task.task_id,
+        newTool,
+        expectedChangeSeq: task.last_change_seq ?? 0,
+      },
+      newTool ? t("已改派给 {0}", label) : t("已恢复原定执行工具"),
+    );
+    if (result.ok) setNextRun(null);
+    void loadTasks();
+  };
+
   const handleRunWithCli = async (
     task: TaskDetailView,
     tool: LocalCliTool,
@@ -962,9 +981,11 @@ export default function TasksPage({
       onMergeWorktree={handleMergeWorktree}
       onDiscardWorktree={handleDiscardWorktree}
       onSelectDependencyTask={handleSelectTaskFromTree}
+      detectedCliTools={cliRunner?.detected_tools ?? []}
       availableCliTools={availableCliTools}
       defaultCliTool={defaultCliTool}
       cliRun={selectedCliRun}
+      onOverrideWorker={handleOverrideWorker}
       onChangeNextRun={setNextRun}
       nextRun={nextRun}
       savedModels={savedModels}
@@ -1178,9 +1199,11 @@ export default function TasksPage({
             onMergeWorktree={handleMergeWorktree}
             onDiscardWorktree={handleDiscardWorktree}
             onSelectDependencyTask={handleSelectTaskFromTree}
+            detectedCliTools={cliRunner?.detected_tools ?? []}
             availableCliTools={availableCliTools}
             defaultCliTool={defaultCliTool}
             cliRun={selectedCliRun}
+            onOverrideWorker={handleOverrideWorker}
             onChangeNextRun={setNextRun}
             nextRun={nextRun}
             savedModels={savedModels}

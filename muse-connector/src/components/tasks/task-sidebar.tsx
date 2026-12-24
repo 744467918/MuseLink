@@ -24,6 +24,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Separator } from "@/components/ui/separator";
 import { AppTooltip, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AgentBrandLogo, MuseLogo } from "@/components/tasks/brand-logos";
+import { cliToolMeta } from "@/lib/cli-tools";
 import {
   buildSpacePickupPrompt,
   formatEndpointLabel,
@@ -59,10 +60,20 @@ function TaskTreeItem({
     (task.status === "awaiting_approval" ||
       task.status === "queued" ||
       task.status === "waiting_dependencies");
+  const originalTarget = task.target_worker ?? task.spec.target_worker ?? null;
+  const effectiveTarget =
+    task.effective_target_worker ?? task.routing_override ?? originalTarget;
+  const targetMeta = effectiveTarget ? cliToolMeta(effectiveTarget) : null;
+  const targetHint =
+    effectiveTarget && originalTarget && effectiveTarget !== originalTarget
+      ? t("已改派给 {0}（原定 {1}）", cliToolMeta(effectiveTarget).label, cliToolMeta(originalTarget).label)
+      : targetMeta
+        ? t("指定由 {0} 执行", targetMeta.label)
+        : null;
   const workerLabel =
     task.worker?.worker_name ??
     task.worker?.worker_kind ??
-    (reverse ? t("本机 Agent") : showWaitingPickup ? t("等待接取") : "");
+    (reverse ? t("本机 Agent") : targetMeta ? targetMeta.label : showWaitingPickup ? t("等待接取") : "");
   const modelInfo = modelSummary(task, t);
   const routeTooltip = reverse
     ? `${workerLabel} → ${museLabel} · ${t("执行者名称由本机 MCP 客户端自报，未做身份验签；代码改动以 MuseLink 独立采集的 Git 差集为准。")}`
@@ -74,9 +85,11 @@ function TaskTreeItem({
         ]
           .filter(Boolean)
           .join(" · ")
-      : showWaitingPickup
-        ? `${museLabel} → ${t("等待接取")}`
-        : museLabel;
+      : targetHint
+        ? `${museLabel} → ${targetHint}`
+        : showWaitingPickup
+          ? `${museLabel} → ${t("等待接取")}`
+          : museLabel;
 
   return (
     <div
@@ -142,6 +155,14 @@ function TaskTreeItem({
                     className="size-3.5 text-foreground/90"
                   />
                   <ModelLabel task={task} />
+                </>
+              ) : targetMeta ? (
+                <>
+                  <ArrowRight className="size-3 shrink-0 opacity-55" />
+                  <AgentBrandLogo brand={targetMeta.brand} className="size-3.5 text-foreground/85" />
+                  <span className="truncate text-[10px] text-foreground/85">
+                    {targetMeta.label}
+                  </span>
                 </>
               ) : showWaitingPickup ? (
                 <>

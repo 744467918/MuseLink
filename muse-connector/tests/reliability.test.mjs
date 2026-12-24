@@ -1486,3 +1486,103 @@ test("switching to a model that does not support the current effort clears incom
     args: {changes:{codex:"gpt-6.3-astra"}, effortChanges:{codex:""}},
   });
 });
+
+test("model search promotes exact delimited short prefixes, syncs keyboard highlight with Enter, and respects IME composition", async t => {
+  const {page} = await setup(t, false, {...modelState, view:"page", taskRows:[modelTask]});
+  const choose = page.getByRole("button", {name:/Choose tool and model/});
+  await choose.click();
+  const search = page.getByRole("textbox", {name:"Search or enter a model ID"});
+  await search.fill("gpt-6.3");
+
+  const items = page.locator("[data-model-item]");
+  await items.first().waitFor();
+  assert.equal(await items.nth(0).innerText(), "Use “gpt-6.3”");
+  assert.equal(await items.nth(0).getAttribute("data-highlighted"), "true");
+  assert.equal(await items.nth(1).innerText(), "gpt-6.3-astra");
+  assert.equal(await items.nth(1).getAttribute("data-highlighted"), null);
+
+  // Simulated IME composition Enter must not commit prematurely.
+  await search.evaluate(el => {
+    el.dispatchEvent(new KeyboardEvent("keydown", {key:"Enter", bubbles:true, cancelable:true, isComposing:true}));
+  });
+  assert.equal(await search.isVisible(), true);
+
+  // ArrowDown moves highlight to the suffixed candidate and Enter picks that highlighted item.
+  await search.press("ArrowDown");
+  assert.equal(await items.nth(1).getAttribute("data-highlighted"), "true");
+  await search.press("Enter");
+  assert.equal(await choose.getAttribute("aria-label"), "Choose tool and model · Codex · gpt-6.3-astra");
+
+  // Re-opening and typing the short prefix again keeps the exact custom ID highlighted first on Enter.
+  await choose.click();
+  await search.fill("gpt-6.3");
+  assert.equal(await items.nth(0).innerText(), "Use “gpt-6.3”");
+  assert.equal(await items.nth(0).getAttribute("data-highlighted"), "true");
+  await search.press("Enter");
+  assert.equal(await choose.getAttribute("aria-label"), "Choose tool and model · Codex · gpt-6.3");
+});
+
+test("targeted tasks show assignment badge, preselect target tool, warn on override, and invoke reassign IPC", async t => {
+  const targetedTask = {
+    ...modelTask,
+    last_change_seq: 7,
+    target_worker: "claude",
+    effective_target_worker: "claude",
+    routing_generation: 0,
+    spec: {...modelTask.spec, target_worker: "claude"},
+  };
+  const {page, calls} = await setup(t, false, {...modelState, view:"page", taskRows:[targetedTask]});
+
+  // Bottom launch picker preselects Claude Code instead of global default Codex.
+  const choose = page.getByRole("button", {name:/Choose tool and model/});
+  assert.match(await choose.getAttribute("aria-label"), /Claude Code/);
+
+  await choose.click();
+  await page.getByRole("group", {name:"Execution tool"}).getByRole("button", {name:"Codex", exact:true}).click();
+  await page.getByText("This run will reassign to Codex, overriding Claude Code").waitFor();
+  await page.keyboard.press("Escape");
+
+  // Header assignment badge lets user reassign directly with expectedChangeSeq.
+  const badgeBtn = page.getByRole("button", {name:"Execution tool · Claude Code"});
+  await badgeBtn.click();
+  await page.getByText("Reassign execution tool").waitFor();
+  await page.getByRole("button", {name:"Codex", exact:true}).click();
+  assert.deepEqual((await calls()).at(-1), {
+    command: "override_agent_task_worker",
+    args: {taskId:"qa", newTool:"codex", expectedChangeSeq:7},
+  });
+});
+
+test("connect agent displays Codex Desktop detection source and toggles allowed auto-run tools", async t => {
+  const desktopTools = [
+    {tool:"codex", label:"Codex", available:true, source:"desktop_app", source_detail:"Codex Desktop", executable:"C:\\Program Files\\Codex\\resources\\codex.exe"},
+    {tool:"claude", label:"Claude Code", available:true, source:"auto", executable:"C:\\bin\\claude.exe"},
+    {tool:"antigravity", label:"Antigravity", available:false, source:"none"},
+  ];
+  const {page, calls} = await setup(t, false, {
+    ...modelState,
+    view: "connect",
+    cli_runner: {
+      detected_tools: desktopTools,
+      allowed_auto_tools: ["claude"],
+      auto_run_enabled: true,
+      auto_run_tool: null,
+      permission_mode: "workspace_auto",
+      runs: [],
+    },
+  });
+
+  await page.getByText("Available · Codex Desktop").waitFor();
+  const group = page.getByRole("group", {name:"Allowed auto-run tools"});
+  await group.getByRole("button", {name:"Codex", exact:true}).click();
+  assert.deepEqual((await calls()).at(-1), {
+    command: "set_agent_task_allowed_auto_tools",
+    args: {tools:["codex", "claude"]},
+  });
+
+  await group.getByRole("button", {name:"Claude Code", exact:true}).click();
+  assert.deepEqual((await calls()).at(-1), {
+    command: "set_agent_task_allowed_auto_tools",
+    args: {tools:[]},
+  });
+});
