@@ -4590,12 +4590,12 @@ impl AgentTaskRuntime {
                     .filter(|t| t.space_id == space_id && t.task_id != task_id && !t.archived)
                     .map(|t| t.task_id.clone())
                     .collect();
-                if sibling_ids
-                    .iter()
-                    .any(|sid| st.deleting.contains(sid) || st.worktree_ops.contains(sid))
-                {
+                if sibling_ids.iter().any(|sid| st.deleting.contains(sid)) {
+                    return Err(TaskError::Conflict("task is being deleted".to_owned()));
+                }
+                if sibling_ids.iter().any(|sid| st.worktree_ops.contains(sid)) {
                     return Err(TaskError::Conflict(
-                        "a task in this space is currently being deleted".to_owned(),
+                        "another worktree operation is in progress for this task".to_owned(),
                     ));
                 }
                 if let Some(space) = st.spaces.iter_mut().find(|s| s.space_id == space_id) {
@@ -4856,20 +4856,32 @@ impl AgentTaskRuntime {
             git_ops::discard_managed_worktree(wt).map_err(TaskError::Internal)?;
             worktree_cleaned = true;
             freed_bytes = freed_bytes.saturating_add(usage.worktree_bytes);
-            // Persist `cleaned = true` immediately so a later recycle failure cannot leave
-            // a dangling record pointing to an already-removed worktree.
+            // Persist `cleaned = true` with an event so `meta.json` is flushed immediately;
+            // verify the expected change_seq before mutating so concurrent changes are never masked.
             {
                 let mut st = self.write_state();
-                if let Some(record) = st.tasks.get_mut(task_id) {
-                    if let Some(mwt) = record.managed_worktree.as_mut() {
-                        mwt.cleaned = true;
-                    }
-                    self.finish(st)?;
-                    if let Some(updated) = self.state.lock().unwrap().tasks.get(task_id) {
-                        expected_change_seq = updated.last_change_seq;
-                        managed_wt = updated.managed_worktree.clone();
-                    }
+                Self::check_delete_eligible_locked(
+                    &st,
+                    task_id,
+                    Some(expected_change_seq),
+                    Some(wt),
+                )?;
+                let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
+                if let Some(mwt) = record.managed_worktree.as_mut() {
+                    mwt.cleaned = true;
                 }
+                record.updated_at = now_iso();
+                self.push_event(
+                    record,
+                    "worktree_discarded",
+                    "desktop:local",
+                    None,
+                    Some(format!("cleaned worktree {}", wt.branch)),
+                );
+                self.bump_locked(&mut st);
+                expected_change_seq = st.tasks[task_id].last_change_seq;
+                managed_wt = st.tasks[task_id].managed_worktree.clone();
+                self.flush(st)?;
             }
         }
 
@@ -5029,6 +5041,14 @@ impl AgentTaskRuntime {
             .filter(|t| t.space_id == space_id)
             .map(|t| t.task_id.clone())
             .collect();
+        if ids.iter().any(|id| st.deleting.contains(id)) {
+            return Err(TaskError::Conflict("task is being deleted".to_owned()));
+        }
+        if ids.iter().any(|id| st.worktree_ops.contains(id)) {
+            return Err(TaskError::Conflict(
+                "another worktree operation is in progress for this task".to_owned(),
+            ));
+        }
         for id in ids {
             if let Some(t) = st.tasks.get_mut(&id) {
                 t.space_id = DEFAULT_SPACE_ID.to_owned();
@@ -11221,9 +11241,13 @@ mod tests {
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let release_rx = Mutex::new(release_rx);
+        let hook_fired = std::sync::atomic::AtomicBool::new(false);
         assert!(
             rt.before_delete_disk_usage
                 .set(Box::new(move || {
+                    if hook_fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
                     entered_tx.send(()).unwrap();
                     release_rx
                         .lock()
@@ -11474,14 +11498,22 @@ mod tests {
         };
         let task_a = make_space_task("idem-p4r2-sib-a", "Sibling A");
         let task_b = make_space_task("idem-p4r2-sib-b", "Sibling B");
+        rt.cancel_task(None, "desktop:local", &task_a.task_id, Some("done"))
+            .unwrap();
+        rt.cancel_task(None, "desktop:local", &task_b.task_id, Some("done"))
+            .unwrap();
         rt.set_space_archived(&space.space_id, true).unwrap();
 
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let release_rx = Mutex::new(release_rx);
+        let hook_fired = std::sync::atomic::AtomicBool::new(false);
         assert!(
             rt.before_delete_disk_usage
                 .set(Box::new(move || {
+                    if hook_fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
                     entered_tx.send(()).unwrap();
                     release_rx
                         .lock()
@@ -11499,7 +11531,12 @@ mod tests {
         // Restoring sibling B would auto-restore parent space (touching deleting sibling A) -> must fail atomically!
         assert!(matches!(
             rt.set_task_archived(&task_b.task_id, false),
-            Err(TaskError::Conflict(_))
+            Err(TaskError::Conflict(ref msg)) if msg == "task is being deleted"
+        ));
+        // Deleting the parent space while task A is being deleted must also fail rather than moving A!
+        assert!(matches!(
+            rt.delete_space(&space.space_id),
+            Err(TaskError::Conflict(ref msg)) if msg == "task is being deleted"
         ));
         // Parent space must still be archived (no half-mutated state).
         let sp_after = rt
@@ -11515,6 +11552,102 @@ mod tests {
 
         release_tx.send(()).unwrap();
         handle.join().unwrap().unwrap();
+
+        // 5. P1-1: Verify that `delete_task_to_trash` flushes `cleaned = true` to disk (via event
+        //    + bump + flush) even if the subsequent recycle-bin move fails, surviving reload.
+        let (_, persist_wt) = rt
+            .submit_task(
+                &principal,
+                AgentTaskSubmitRequest {
+                    target_worker: None,
+                    title: "Worktree cleaned disk persist".into(),
+                    goal: "Verify cleaned=true flushes to meta.json before trash move".into(),
+                    root: "work".into(),
+                    cwd: "repo".into(),
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["none".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::ManagedWorktree),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(300),
+                    max_revisions: Some(1),
+                    idempotency_key: "idem-p4r3-persist-clean".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        let _ = rt
+            .claim_with_run(
+                &persist_wt.task_id,
+                WorkerIdentity {
+                    worker_kind: "codex".into(),
+                    worker_id: "w-clean-persist".into(),
+                    worker_name: Some("Codex".into()),
+                    worker_session_id: None,
+                    external_ref: None,
+                    identity_verified: false,
+                    identity_source: "self_reported".into(),
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        rt.cancel_task(None, "desktop:local", &persist_wt.task_id, Some("done"))
+            .unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let lock_path = rt.task_dir_for_test(&persist_wt.task_id).join("hold.lock");
+            // Non-delete-shared handle inside task_dir forces move_task_dir_to_trash to fail
+            // AFTER discard_managed_worktree + cleaned=true persistence have completed.
+            let hold = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .share_mode(0)
+                .open(&lock_path)
+                .unwrap();
+            assert!(
+                rt.delete_task_to_trash(&persist_wt.task_id, true, true)
+                    .is_err(),
+                "held non-delete-shared file inside task_dir must fail recycle move"
+            );
+            drop(hold);
+            let _ = std::fs::remove_file(&lock_path);
+            let meta_path = rt.task_dir_for_test(&persist_wt.task_id).join("meta.json");
+            let meta_raw = std::fs::read_to_string(&meta_path).unwrap();
+            assert!(
+                meta_raw.contains("\"cleaned\": true"),
+                "delete_task_to_trash must flush cleaned=true to meta.json: {meta_raw}"
+            );
+            let reloaded = AgentTaskRuntime::new(
+                &base.join("home"),
+                true,
+                WorkspaceMode::Inplace,
+                AgentTaskInboxMode::NotifyDirect,
+                rt.access_for_test().clone(),
+            );
+            assert!(
+                reloaded
+                    .get_task_detail(&persist_wt.task_id)
+                    .unwrap()
+                    .worktree_cleaned,
+                "cleaned=true must survive runtime reload after recycle failure"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            rt.discard_worktree_with_options(&persist_wt.task_id, true, None)
+                .unwrap();
+            let meta_path = rt.task_dir_for_test(&persist_wt.task_id).join("meta.json");
+            let meta_raw = std::fs::read_to_string(&meta_path).unwrap();
+            assert!(meta_raw.contains("\"cleaned\": true"));
+        }
 
         let _ = std::fs::remove_dir_all(base);
     }

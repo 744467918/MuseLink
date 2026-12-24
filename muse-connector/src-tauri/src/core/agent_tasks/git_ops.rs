@@ -270,7 +270,8 @@ fn parse_porcelain_paths(output: &[u8]) -> BTreeSet<String> {
             }
             let x = entry[0];
             let y = entry[1];
-            let path = String::from_utf8_lossy(&entry[3..]).replace('\\', "/");
+            // Git `-z` already uses `/` as directory separator on all platforms; preserve literal `\` on Unix.
+            let path = String::from_utf8_lossy(&entry[3..]).into_owned();
             if !path.is_empty() {
                 files.insert(path);
             }
@@ -303,7 +304,7 @@ fn parse_name_only_paths(output: &[u8]) -> Vec<String> {
         output
             .split(|&b| b == 0)
             .filter(|seg| !seg.is_empty())
-            .map(|seg| String::from_utf8_lossy(seg).replace('\\', "/"))
+            .map(|seg| String::from_utf8_lossy(seg).into_owned())
             .collect()
     } else {
         String::from_utf8_lossy(output)
@@ -699,6 +700,8 @@ pub fn collect_git_evidence(
         .filter(|o| o.status.success());
     let mut collection_complete = status_out.is_some()
         && baseline.baseline_complete != Some(false)
+        && (workspace_mode != WorkspaceMode::ManagedWorktree
+            || baseline.source_preexisting_dirty_files.is_some())
         && match unborn {
             Some(true) => true,
             Some(false) => {
@@ -1146,8 +1149,55 @@ fn check_porcelain_z_exportable(output: &[u8]) -> Result<(), PatchExportError> {
     Ok(())
 }
 
+/// 校验受管副本的符号 HEAD 与提交 OID 是否与登记的任务分支严格一致。
+/// 若处于 detached HEAD、已切换至其他分支，或 HEAD 与登记分支顶端不一致，按内容不可无损导出拒绝，
+/// 若 Git 执行超时/失败则返回瞬态故障。
+fn verify_worktree_head_matches_branch(
+    wt: &ManagedWorktreeState,
+    deadline: GitDeadline,
+) -> Result<(), PatchExportError> {
+    let expected_ref = format!("refs/heads/{}", wt.branch);
+    let sym = deadline
+        .cmd(&wt.worktree_dir, &["symbolic-ref", "-q", "HEAD"])
+        .map_err(|e| PatchExportError::Transient(format!("git symbolic-ref failed: {e}")))?;
+    if sym.status.code() == Some(1) {
+        return Err(PatchExportError::UnsupportedContent(
+            "detached_or_switched_head",
+        ));
+    }
+    if !sym.status.success() {
+        return Err(PatchExportError::Transient(format!(
+            "git symbolic-ref exited with {}",
+            sym.status
+        )));
+    }
+    let sym_ref = String::from_utf8_lossy(&sym.stdout).trim().to_owned();
+    if sym_ref != expected_ref {
+        return Err(PatchExportError::UnsupportedContent(
+            "detached_or_switched_head",
+        ));
+    }
+    let head_oid = deadline
+        .text(&wt.worktree_dir, &["rev-parse", "-q", "--verify", "HEAD"])
+        .ok_or_else(|| PatchExportError::Transient("failed to resolve worktree HEAD".into()))?;
+    let branch_oid = deadline
+        .text(
+            &wt.repo_root,
+            &["rev-parse", "-q", "--verify", &expected_ref],
+        )
+        .ok_or_else(|| {
+            PatchExportError::Transient("failed to resolve registered worktree branch".into())
+        })?;
+    if head_oid.is_empty() || head_oid != branch_oid {
+        return Err(PatchExportError::UnsupportedContent(
+            "detached_or_switched_head",
+        ));
+    }
+    Ok(())
+}
+
 /// 导出受管 Worktree 中可无损还原的未合并提交与已跟踪变更补丁（供清理前随任务包移入系统回收站反悔）。
-/// 严格区分「内容无法无损导出（未跟踪/二进制/非 UTF-8/双层暂存/未合并冲突）」与「Git 超时或读取故障」。
+/// 严格区分「内容无法无损导出（分离 HEAD/切分支/未跟踪/二进制/非 UTF-8/双层暂存/未合并冲突）」与「Git 超时或读取故障」。
 pub fn export_unmerged_patch(wt: &ManagedWorktreeState) -> Result<String, PatchExportError> {
     if wt.cleaned || !wt.worktree_dir.exists() {
         return Err(PatchExportError::Transient(
@@ -1155,6 +1205,7 @@ pub fn export_unmerged_patch(wt: &ManagedWorktreeState) -> Result<String, PatchE
         ));
     }
     let deadline = GitDeadline::after(45);
+    verify_worktree_head_matches_branch(wt, deadline)?;
     let status = deadline
         .cmd(
             &wt.worktree_dir,
@@ -1305,15 +1356,20 @@ fn is_worktree_branch_merged_live(
         }
         sym_ref
     };
-    // Worktree still has uncommitted changes (including untracked files regardless of showUntrackedFiles).
-    if wt.worktree_dir.exists()
-        && !git_cmd(
+    // Worktree HEAD must still point to the registered task branch (never detached/switched),
+    // and working tree must have zero uncommitted/untracked changes.
+    if wt.worktree_dir.exists() {
+        if verify_worktree_head_matches_branch(wt, GitDeadline::after(10)).is_err() {
+            return false;
+        }
+        if !git_cmd(
             &wt.worktree_dir,
             &["status", "--porcelain=v1", "-z", "-uall"],
         )
         .is_ok_and(|out| out.status.success() && out.stdout.is_empty())
-    {
-        return false;
+        {
+            return false;
+        }
     }
     let target_oid = match git_cmd(
         &wt.repo_root,
@@ -1383,6 +1439,9 @@ pub fn worktree_has_unmerged_changes_checked(
             return false;
         }
         return !is_worktree_branch_merged_live(wt, None);
+    }
+    if verify_worktree_head_matches_branch(wt, GitDeadline::after(10)).is_err() {
+        return true;
     }
     let worktree_dirty = !git_cmd(
         &wt.worktree_dir,
@@ -1788,7 +1847,7 @@ mod tests {
     }
 
     fn hang(cwd: &Path, mode: &str) -> TestGit {
-        TestGit::Command(helper(cwd, mode), Duration::from_millis(800))
+        TestGit::Command(helper(cwd, mode), Duration::from_millis(1500))
     }
 
     #[test]
@@ -1815,6 +1874,7 @@ mod tests {
         assert_eq!(data.output.stdout.len(), OUTPUT_LIMIT);
         assert_eq!(data.output.stderr.len(), OUTPUT_LIMIT);
         FAKE_GIT.set(Some(|cwd, args| match args {
+            ["symbolic-ref", "-q", "HEAD"] => reply(0, "refs/heads/muselink/demo"),
             ["status", ..] | ["diff", "HEAD"] => {
                 TestGit::Command(helper(cwd, "flood"), Duration::from_secs(5))
             }
@@ -1835,6 +1895,8 @@ mod tests {
             Err(PatchExportError::Transient(_))
         ));
         FAKE_GIT.set(Some(|cwd, args| match args {
+            ["symbolic-ref", "-q", "HEAD"] => reply(0, "refs/heads/muselink/demo"),
+            ["rev-parse", "-q", "--verify", ..] => reply(0, "deadbeef"),
             ["format-patch", ..] => hang(cwd, "sleep"),
             ["status", ..] | ["ls-files", ..] => reply(0, ""),
             _ => reply(0, "partial"),
@@ -1843,9 +1905,11 @@ mod tests {
             export_unmerged_patch(&wt),
             Err(PatchExportError::Transient(_))
         ));
-        // Untracked, binary, or non-UTF-8 changes cannot be restored losslessly from a text patch;
-        // retain the worktree by returning UnsupportedContent.
+        // Untracked, unmerged conflict, binary, or non-UTF-8 changes cannot be restored losslessly
+        // from a text patch; retain the worktree by returning UnsupportedContent.
         FAKE_GIT.set(Some(|_, args| match args {
+            ["symbolic-ref", "-q", "HEAD"] => reply(0, "refs/heads/muselink/demo"),
+            ["rev-parse", "-q", "--verify", ..] => reply(0, "deadbeef"),
             ["status", ..] => reply(0, "?? new_untracked.txt\0"),
             ["ls-files", ..] => reply(0, "new_untracked.txt\n"),
             _ => reply(0, ""),
@@ -1854,7 +1918,19 @@ mod tests {
             export_unmerged_patch(&wt),
             Err(PatchExportError::UnsupportedContent("untracked"))
         ));
+        for conflict_entry in [
+            "UU conflict.txt\0",
+            "AA both_added.txt\0",
+            "DD both_del.txt\0",
+        ] {
+            assert!(matches!(
+                check_porcelain_z_exportable(conflict_entry.as_bytes()),
+                Err(PatchExportError::UnsupportedContent("unmerged_index"))
+            ));
+        }
         FAKE_GIT.set(Some(|_, args| match args {
+            ["symbolic-ref", "-q", "HEAD"] => reply(0, "refs/heads/muselink/demo"),
+            ["rev-parse", "-q", "--verify", ..] => reply(0, "deadbeef"),
             ["status", ..] | ["ls-files", ..] => reply(0, ""),
             ["diff", "HEAD"] => reply(0, "Binary files a/img.png and b/img.png differ\n"),
             _ => reply(0, ""),
@@ -1864,6 +1940,8 @@ mod tests {
             Err(PatchExportError::UnsupportedContent("binary"))
         ));
         FAKE_GIT.set(Some(|_, args| match args {
+            ["symbolic-ref", "-q", "HEAD"] => reply(0, "refs/heads/muselink/demo"),
+            ["rev-parse", "-q", "--verify", ..] => reply(0, "deadbeef"),
             ["status", ..] | ["ls-files", ..] => reply(0, ""),
             ["diff", "HEAD"] => {
                 #[cfg(unix)]
@@ -2066,14 +2144,20 @@ mod tests {
         let no_branch_base = capture_baseline(&dir.0);
         assert_eq!(no_branch_base.baseline_complete, Some(false));
 
+        // Use the exact same healthy end-stage fixture for complete vs incomplete baselines.
         FAKE_GIT.set(Some(|cwd, args| match args {
             ["rev-parse", "--show-toplevel"] => reply(0, cwd.to_str().unwrap()),
-            ["symbolic-ref", "--short", "HEAD"] => reply(0, "main"),
+            ["rev-parse", "--abbrev-ref", "HEAD"] => reply(0, "main"),
+            ["rev-parse", "--short=12", "HEAD"] => reply(0, "abc1234"),
+            ["symbolic-ref", "-q", "HEAD"] => reply(0, "refs/heads/main"),
             ["show-ref", "--head", "-q"] => reply(0, ""),
-            ["rev-parse", "--short", "HEAD"] => reply(0, "abc1234"),
             ["status", "--porcelain=v1", "-z", "-uall"] => reply(0, ""),
+            ["log", ..] | ["diff", ..] => reply(0, ""),
             _ => reply(0, ""),
         }));
+        let ev_ctrl =
+            collect_git_evidence(&dir.0, WorkspaceMode::Inplace, &complete_base, &[], &[]);
+        assert!(ev_ctrl.git_available && ev_ctrl.collection_complete);
         let ev = collect_git_evidence(&dir.0, WorkspaceMode::Inplace, &incomplete_base, &[], &[]);
         assert!(ev.git_available);
         assert!(
@@ -2231,14 +2315,33 @@ mod tests {
             ],
         );
 
-        // A1 (2) & A1 (3): post-merge commit on wt.merged=true is detected, AND missing worktree_dir
-        // with residual unmerged branch fails closed (returns true).
+        // A1 (2), A1 (3), & P0 detached HEAD / switched branch protection:
+        // Merge cleanly first -> no unmerged changes.
         git(&wt_dir, &["checkout", "--", "second.txt"]);
         merge_managed_worktree_with_title(&wt, Some("r2 merge")).unwrap();
         wt.merged = true;
         assert!(!worktree_has_unmerged_changes(&wt));
         assert!(is_worktree_branch_merged_live(&wt, None));
 
+        // P0 Case 1: Merged branch + detached HEAD new commit (clean working tree) must NOT be treated as clean!
+        git(&wt_dir, &["checkout", "--detach", "HEAD"]);
+        fs::write(wt_dir.join("second.txt"), "detached-head-commit\n").unwrap();
+        git(&wt_dir, &["add", "second.txt"]);
+        git(&wt_dir, &["commit", "-m", "detached commit after merge"]);
+        assert!(
+            worktree_has_unmerged_changes(&wt),
+            "detached HEAD commit after merge must be detected as unmerged"
+        );
+        assert!(!is_worktree_branch_merged_live(&wt, None));
+        assert!(matches!(
+            export_unmerged_patch(&wt),
+            Err(PatchExportError::UnsupportedContent(
+                "detached_or_switched_head"
+            ))
+        ));
+
+        // Re-attach registered branch and add a post-merge commit on it.
+        git(&wt_dir, &["checkout", "-f", &wt.branch]);
         fs::write(wt_dir.join("second.txt"), "post-merge-commit\n").unwrap();
         git(&wt_dir, &["add", "second.txt"]);
         git(&wt_dir, &["commit", "-m", "post-merge commit"]);
@@ -2247,6 +2350,19 @@ mod tests {
             "post-merge commit on wt.merged=true must be detected as unmerged"
         );
         assert!(!is_worktree_branch_merged_live(&wt, None));
+
+        // P0 Case 2 (reverse): worktree checks out base_commit (detached) while registered branch still holds unmerged commit.
+        git(&wt_dir, &["checkout", "--detach", &wt.base_commit]);
+        assert!(
+            worktree_has_unmerged_changes(&wt),
+            "worktree detached at base_commit while registered branch has unmerged commits must fail closed"
+        );
+        assert!(matches!(
+            export_unmerged_patch(&wt),
+            Err(PatchExportError::UnsupportedContent(
+                "detached_or_switched_head"
+            ))
+        ));
 
         // Remove worktree directory on disk while branch still holds the unmerged commit.
         fs::remove_dir_all(&wt_dir).unwrap();

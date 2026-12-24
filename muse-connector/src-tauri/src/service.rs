@@ -4138,7 +4138,13 @@ impl ServiceController {
         let raw = err.message();
         if let Some(kind) = raw.strip_prefix("worktree_patch_unsupported:") {
             return match kind {
-                "staged_and_unstaged" | "unmerged" => msg(
+                "detached_or_switched_head" => msg(
+                    "隔离副本当前处于分离 HEAD 或已切换至其他分支，无法无损导出补丁，已保留副本与分支。请先在副本中核对提交，或关闭「同时清理隔离代码副本」仅移走任务记录。",
+                    "The isolated worktree is on a detached HEAD or a different branch, so a lossless patch cannot be exported; both the worktree and branch were kept. Inspect the commits first, or turn off \"Also remove isolated worktree\" to recycle only the task record.",
+                    "独立コピーが detached HEAD または別ブランチに切り替わっているためパッチを無損失出力できず、ワークツリーとブランチを保持しました。先にコミットを確認するか、「独立コピーも削除」をオフにしてタスク記録のみ削除してください。",
+                    "격리 복사본이 detached HEAD 상태이거나 다른 브랜치로 전환되어 무손실 패치를 내보낼 수 없어 복사본과 브랜치를 유지했습니다. 먼저 커밋을 확인하거나 '격리 복사본 함께 정리'를 끄고 작업 기록만 삭제하세요.",
+                ),
+                "staged_and_unstaged" | "unmerged_index" => msg(
                     "隔离副本包含冲突或同时存在暂存区与工作区修改，无法无损导出纯文本补丁，已保留副本。可关闭「同时清理隔离代码副本」仅移走任务记录，或先在副本中核对并清理后再删除。",
                     "The isolated worktree has merge conflicts or both staged and unstaged changes that cannot be exported losslessly as a single patch, so the worktree was kept. Turn off \"Also remove isolated worktree\" to recycle only the task record, or inspect and clean up the worktree first.",
                     "独立コピーに競合またはステージ済みと未ステージの両方の変更が含まれるため、単一パッチとして無損失出力できずワークツリーを保持しました。「独立コピーも削除」をオフにしてタスク記録のみ削除するか、先にコピーを確認・整理してから削除してください。",
@@ -4218,7 +4224,7 @@ impl ServiceController {
     pub fn delete_task_space(&self, space_id: &str) -> Result<(), String> {
         self.agent_tasks
             .delete_space(space_id)
-            .map_err(|e| e.message().to_owned())?;
+            .map_err(|e| Self::localize_task_delete_error(&e))?;
         self.status.send_modify(|_| {});
         Ok(())
     }
@@ -13553,6 +13559,23 @@ mod tests {
                 && localized_transient.contains("同时清理隔离代码副本")
                 && !localized_transient.contains("丢弃"),
             "transient patch error must not suggest discarding worktree: {localized_transient}"
+        );
+        let unmerged = crate::core::agent_tasks::TaskError::Conflict(
+            "worktree_patch_unsupported:unmerged_index".into(),
+        );
+        let localized_unmerged = ServiceController::localize_task_delete_error(&unmerged);
+        assert!(
+            localized_unmerged.contains("冲突") && !localized_unmerged.contains("未跟踪"),
+            "unmerged_index must map to conflict guidance, got: {localized_unmerged}"
+        );
+        let detached = crate::core::agent_tasks::TaskError::Conflict(
+            "worktree_patch_unsupported:detached_or_switched_head".into(),
+        );
+        let localized_detached = ServiceController::localize_task_delete_error(&detached);
+        assert!(
+            localized_detached.contains("分离 HEAD")
+                && localized_detached.contains("同时清理隔离代码副本"),
+            "detached_or_switched_head must map to detached HEAD guidance, got: {localized_detached}"
         );
     }
 

@@ -152,10 +152,27 @@ fn is_version_token(s: &str) -> bool {
         return false;
     }
     let rest = s.strip_prefix('v').unwrap_or(s);
-    rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
-        && rest
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    let (core, suffix) = match rest.find(['-', '+']) {
+        Some(pos) => (&rest[..pos], Some(&rest[pos..])),
+        None => (rest, None),
+    };
+    if core.is_empty()
+        || !core
+            .split('.')
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    match suffix {
+        None => true,
+        Some(ext) => {
+            ext.len() >= 2
+                && ext
+                    .bytes()
+                    .skip(1)
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+        }
+    }
 }
 
 fn known_mcp_client_base(lower: &str) -> Option<TargetWorker> {
@@ -1029,14 +1046,18 @@ fn desktop_probe_cache() -> &'static Mutex<DesktopProbeCache> {
     &CACHE
 }
 
-pub(crate) fn clear_failed_desktop_probe_cache() {
-    let mut cache = desktop_probe_cache().lock().unwrap();
+fn clear_failed_desktop_probe_cache_in(cache: &Mutex<DesktopProbeCache>) {
+    let mut cache = cache.lock().unwrap();
     cache.retain(|_, (_, slot)| {
         let Ok(st) = slot.state.try_lock() else {
             return true;
         };
         st.in_flight || matches!(st.result, Some((true, _)))
     });
+}
+
+pub(crate) fn clear_failed_desktop_probe_cache() {
+    clear_failed_desktop_probe_cache_in(desktop_probe_cache());
 }
 
 fn desktop_verify_failed_msg() -> String {
@@ -1048,12 +1069,16 @@ fn desktop_verify_failed_msg() -> String {
     )
 }
 
-fn verified_desktop_cli(path: &Path, probe: &impl Fn(&Path) -> bool) -> Option<DesktopFingerprint> {
+fn verified_desktop_cli_in(
+    cache: &Mutex<DesktopProbeCache>,
+    path: &Path,
+    probe: &impl Fn(&Path) -> bool,
+) -> Option<DesktopFingerprint> {
     let key = desktop_fingerprint(path)?;
     // Concurrent refreshes share one probe, while failed probes expire after a short TTL
     // and can be cleared immediately by explicit refreshes.
     let slot = {
-        let mut cache = desktop_probe_cache().lock().unwrap();
+        let mut cache = cache.lock().unwrap();
         let entry = cache
             .entry(key.canonical.clone())
             .or_insert_with(|| (key.clone(), Arc::new(DesktopProbeSlot::new())));
@@ -1090,20 +1115,42 @@ fn verified_desktop_cli(path: &Path, probe: &impl Fn(&Path) -> bool) -> Option<D
     (ok && desktop_fingerprint(path).as_ref() == Some(&key)).then_some(key)
 }
 
+fn verified_desktop_cli(path: &Path, probe: &impl Fn(&Path) -> bool) -> Option<DesktopFingerprint> {
+    verified_desktop_cli_in(desktop_probe_cache(), path, probe)
+}
+
 fn probe_all_tools(custom_paths: &BTreeMap<LocalCliTool, String>) -> Vec<DetectedCliTool> {
-    probe_tools_with(
+    probe_tools_with_cache(
         custom_paths,
         find_executable,
         cli_adapters::codex_desktop_candidates,
         desktop_probe,
+        desktop_probe_cache(),
     )
 }
 
+#[cfg(test)]
 fn probe_tools_with(
     custom_paths: &BTreeMap<LocalCliTool, String>,
     find_auto: impl Fn(LocalCliTool) -> Option<PathBuf>,
     candidates: impl Fn() -> Vec<PathBuf>,
     probe: impl Fn(&Path) -> bool,
+) -> Vec<DetectedCliTool> {
+    probe_tools_with_cache(
+        custom_paths,
+        find_auto,
+        candidates,
+        probe,
+        desktop_probe_cache(),
+    )
+}
+
+fn probe_tools_with_cache(
+    custom_paths: &BTreeMap<LocalCliTool, String>,
+    find_auto: impl Fn(LocalCliTool) -> Option<PathBuf>,
+    candidates: impl Fn() -> Vec<PathBuf>,
+    probe: impl Fn(&Path) -> bool,
+    desktop_cache: &Mutex<DesktopProbeCache>,
 ) -> Vec<DetectedCliTool> {
     cli_adapters::ALL_CLI_TOOLS
         .iter()
@@ -1170,7 +1217,7 @@ fn probe_tools_with(
             if tool == LocalCliTool::Codex
                 && let Some(path) = candidates()
                     .into_iter()
-                    .find(|path| verified_desktop_cli(path, &probe).is_some())
+                    .find(|path| verified_desktop_cli_in(desktop_cache, path, &probe).is_some())
             {
                 return DetectedCliTool {
                     tool,
@@ -2980,17 +3027,10 @@ mod tests {
         path
     }
 
-    fn desktop_cache_test_lock() -> &'static Mutex<()> {
-        static LOCK: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| Mutex::new(()));
-        &LOCK
-    }
-
     #[test]
     fn p2_desktop_priority_rejection_and_fingerprint_refresh() {
-        let _guard = desktop_cache_test_lock()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
         use LocalCliTool::Codex;
+        let isolated_cache = Mutex::new(DesktopProbeCache::new());
         let base =
             std::env::temp_dir().join(format!("muse-desktop-{}", crate::core::token::generate()));
         let first = p2_desktop_binary(&base, "v1");
@@ -3001,7 +3041,7 @@ mod tests {
                 .map(|p| (Codex, p.display().to_string()))
                 .into_iter()
                 .collect();
-            probe_tools_with(
+            probe_tools_with_cache(
                 &paths,
                 |_| auto.then(|| base.join("standalone")),
                 || vec![path.to_owned()],
@@ -3017,6 +3057,7 @@ mod tests {
                         },
                     )
                 },
+                &isolated_cache,
             )
             .into_iter()
             .find(|d| d.tool == Codex)
@@ -4441,9 +4482,6 @@ mod tests {
 
     #[test]
     fn p4_desktop_candidates_protected_before_probe_and_failed_probe_recovers_on_refresh() {
-        let _guard = desktop_cache_test_lock()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
         // P0-04: fixed Codex Desktop candidates are write-protected even before first probe.
         let candidates = cli_adapters::codex_desktop_candidates();
         if !candidates.is_empty() {
@@ -4459,6 +4497,7 @@ mod tests {
 
         // P1-12: failed probe can recover immediately after explicit refresh cache clear,
         // and concurrent probes for the same fingerprint deduplicate to one call.
+        let isolated_cache = Arc::new(Mutex::new(DesktopProbeCache::new()));
         let base = std::env::temp_dir().join(format!(
             "muse-p4-desktop-retry-{}",
             crate::core::token::generate()
@@ -4472,25 +4511,27 @@ mod tests {
                 false
             }
         };
-        assert!(verified_desktop_cli(&path, &fail_first).is_none());
+        assert!(verified_desktop_cli_in(&isolated_cache, &path, &fail_first).is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         // Short-TTL caches failure before refresh.
-        assert!(verified_desktop_cli(&path, &fail_first).is_none());
+        assert!(verified_desktop_cli_in(&isolated_cache, &path, &fail_first).is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // Clearing failed cache (as done by refresh_detected_tools) allows immediate recovery.
-        clear_failed_desktop_probe_cache();
+        clear_failed_desktop_probe_cache_in(&isolated_cache);
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let ok_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let path_a = path.clone();
         let path_b = path.clone();
+        let cache_a = isolated_cache.clone();
+        let cache_b = isolated_cache.clone();
         let calls_a = ok_calls.clone();
         let calls_b = ok_calls.clone();
         let b_a = barrier.clone();
         let b_b = barrier.clone();
         let t1 = std::thread::spawn(move || {
             b_a.wait();
-            verified_desktop_cli(&path_a, &|_| {
+            verified_desktop_cli_in(&cache_a, &path_a, &|_| {
                 calls_a.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(60));
                 true
@@ -4498,7 +4539,7 @@ mod tests {
         });
         let t2 = std::thread::spawn(move || {
             b_b.wait();
-            verified_desktop_cli(&path_b, &|_| {
+            verified_desktop_cli_in(&cache_b, &path_b, &|_| {
                 calls_b.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(60));
                 true
@@ -4763,8 +4804,11 @@ mod tests {
         );
         for rejected in [
             "cursor-other",
+            "cursor-1helper",
             "codex-helper",
             "omp-",
+            "omp/2..",
+            "omp-1-",
             "cline/anything",
             "my-cursor",
             "cursor-vscode-evil",
