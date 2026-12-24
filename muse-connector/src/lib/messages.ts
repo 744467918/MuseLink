@@ -1,4 +1,6 @@
 export const english = {
+  "已开启自动执行，但尚未勾选任何当前可用的工具，任务将保持排队等待": "Automatic execution is on, but no currently available tool is allowed; tasks will stay queued",
+  "已指定由 {0} 通过本机 MCP 接手；可复制任务指令发给对应客户端，或在上方改派给本机托管工具": "Assigned to {0} via local MCP. Copy the task prompt for that client, or reassign it to a managed local tool above.",
   "请先在下方勾选至少一个可用工具，再开启自动执行": "Select at least one available tool below before turning on automatic execution",
   "当前默认工具未勾选允许自动执行，未定向任务将保持排队等待": "The current default tool is not allowed for auto-run; untargeted tasks will stay queued",
   "任务指令已复制，请粘贴给 {0} 客户端接续上次进度": "Task prompt copied. Paste it into a {0} session to continue from prior progress",
@@ -2550,6 +2552,8 @@ export const english = {
 } as const;
 
 export const japanese: Record<keyof typeof english, string> = {
+  "已开启自动执行，但尚未勾选任何当前可用的工具，任务将保持排队等待": "自動実行は有効ですが、現在使用可能な許可ツールが選択されていないためタスクは待機状態のままになります",
+  "已指定由 {0} 通过本机 MCP 接手；可复制任务指令发给对应客户端，或在上方改派给本机托管工具": "ローカル MCP 経由で {0} に指定されています。タスク指示をコピーして該当クライアントへ渡すか、上から管理対象のローカルツールへ変更してください。",
   "请先在下方勾选至少一个可用工具，再开启自动执行": "自動実行を有効にする前に、下で利用可能なツールを少なくとも 1 つ選択してください",
   "当前默认工具未勾选允许自动执行，未定向任务将保持排队等待": "現在の既定ツールは自動実行の対象外のため、未指定のタスクは待機状態のままになります",
   "任务指令已复制，请粘贴给 {0} 客户端接续上次进度": "タスク指示をコピーしました。{0} クライアントに貼り付けて前回の続きから進めてください",
@@ -5101,6 +5105,8 @@ export const japanese: Record<keyof typeof english, string> = {
 };
 
 export const korean: Record<keyof typeof english, string> = {
+  "已开启自动执行，但尚未勾选任何当前可用的工具，任务将保持排队等待": "자동 실행이 켜져 있지만 현재 사용 가능한 허용 도구가 선택되지 않아 작업이 대기 상태로 유지됩니다",
+  "已指定由 {0} 通过本机 MCP 接手；可复制任务指令发给对应客户端，或在上方改派给本机托管工具": "로컬 MCP를 통해 {0}에 지정되었습니다. 작업 지시를 복사해 해당 클라이언트에 전달하거나 위에서 로컬 관리형 도구로 변경할 수 있습니다.",
   "请先在下方勾选至少一个可用工具，再开启自动执行": "자동 실행을 켜기 전에 아래에서 사용 가능한 도구를 하나 이상 선택하세요",
   "当前默认工具未勾选允许自动执行，未定向任务将保持排队等待": "현재 기본 도구가 자동 실행 허용 목록에 없어 지정 도구가 없는 작업은 대기 상태로 유지됩니다",
   "任务指令已复制，请粘贴给 {0} 客户端接续上次进度": "작업 지시를 복사했습니다. {0} 클라이언트에 붙여넣어 이전 진행분부터 이어서 실행하세요",

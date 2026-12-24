@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use crate::core::cli_runner::{LocalCliTool, parse_target_worker};
+use crate::core::cli_runner::{TargetWorker, parse_target_worker};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -138,7 +138,7 @@ pub enum WorkspaceMode {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_worker: Option<LocalCliTool>,
+    pub target_worker: Option<TargetWorker>,
     pub title: String,
     pub goal: String,
     pub root: String,
@@ -196,7 +196,7 @@ fn default_max_revisions() -> u32 {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentTaskSubmitRequest {
-    #[serde(default)]
+    #[serde(default, alias = "target_agent")]
     pub target_worker: Option<String>,
     pub title: String,
     pub goal: String,
@@ -789,7 +789,7 @@ pub struct PreviousAttempt {
 }
 
 impl TaskRecord {
-    pub fn effective_target_worker(&self) -> Option<LocalCliTool> {
+    pub fn effective_target_worker(&self) -> Option<TargetWorker> {
         self.routing_override.or(self.spec.target_worker)
     }
 
@@ -887,7 +887,7 @@ where
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub routing_override: Option<LocalCliTool>,
+    pub routing_override: Option<TargetWorker>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_override_by: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -1015,8 +1015,8 @@ pub struct TaskApprovalHint {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskApprovalView {
-    pub target_worker: Option<LocalCliTool>,
-    pub effective_target_worker: Option<LocalCliTool>,
+    pub target_worker: Option<TargetWorker>,
+    pub effective_target_worker: Option<TargetWorker>,
     pub routing_generation: u64,
     pub direction: TaskDirection,
     pub from: TaskEndpoint,
@@ -1070,8 +1070,8 @@ pub struct MuseResultNoticeView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentTaskStatusView {
-    pub target_worker: Option<LocalCliTool>,
-    pub effective_target_worker: Option<LocalCliTool>,
+    pub target_worker: Option<TargetWorker>,
+    pub effective_target_worker: Option<TargetWorker>,
     pub routing_generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_attempt: Option<PreviousAttempt>,
@@ -1142,10 +1142,10 @@ pub struct AgentTaskStatusView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskDetailView {
-    pub target_worker: Option<LocalCliTool>,
-    pub effective_target_worker: Option<LocalCliTool>,
+    pub target_worker: Option<TargetWorker>,
+    pub effective_target_worker: Option<TargetWorker>,
     pub routing_generation: u64,
-    pub routing_override: Option<LocalCliTool>,
+    pub routing_override: Option<TargetWorker>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_attempt: Option<PreviousAttempt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

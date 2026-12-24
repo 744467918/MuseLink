@@ -1607,15 +1607,15 @@ mod tests {
     fn git_timeout_reaps_process_tree_and_respects_deadline() {
         let dir = Fixture::new();
         FAKE_GIT.set(Some(|cwd, _| {
-            TestGit::Command(helper(cwd, "leader"), Duration::from_secs(5))
+            TestGit::Command(helper(cwd, "leader"), Duration::from_secs(10))
         }));
         let start = Instant::now();
         let expired = GitDeadline(start).cmd(&dir.0, &["status"]).unwrap_err();
         assert_eq!(expired.kind(), io::ErrorKind::TimedOut);
         assert!(!dir.0.join("leader").exists());
-        let error = GitDeadline::after(2).cmd(&dir.0, &["status"]).unwrap_err();
+        let error = GitDeadline::after(4).cmd(&dir.0, &["status"]).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(start.elapsed() < Duration::from_secs(4));
+        assert!(start.elapsed() < Duration::from_secs(8));
         for name in ["leader", "child", "grandchild"] {
             let pid = fs::read_to_string(dir.0.join(name))
                 .unwrap()

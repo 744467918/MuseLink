@@ -14,7 +14,7 @@ use crate::core::{
     audit::{Audit, AuditEntry, RuntimeLogCategory, now_iso},
     cli_runner::{
         AutoDispatchReservation, AutoStartError, CliPermissionMode, CliRunView, CliRunner,
-        CliRunnerSnapshot, DetectedCliTool, LocalCliTool, MAX_CONCURRENT_AUTO_RUNS,
+        CliRunnerSnapshot, DetectedCliTool, LocalCliTool, MAX_CONCURRENT_AUTO_RUNS, TargetWorker,
         diagnose_claimed_stalled_zero_exit, diagnose_unclaimed_zero_exit,
         probe_custom_cli_executable, protected_cli_write_paths,
         protected_cli_write_paths_with_detected, validate_custom_cli_path,
@@ -546,7 +546,11 @@ impl ServiceController {
             let _ = controller.dispatch_owner.set(weak.clone());
             controller.api.attach_task_capabilities(Arc::new(move || {
                 weak.upgrade()
-                    .map(|ctrl| ctrl.cli_runner.capabilities(&ctrl.desktop_state()))
+                    .map(|ctrl| {
+                        let mut caps = ctrl.cli_runner.capabilities(&ctrl.desktop_state());
+                        caps.connected_mcp_workers = ctrl.agent_tasks.connected_mcp_workers();
+                        caps
+                    })
                     .unwrap_or_default()
             }));
             let weak_tasks = Arc::downgrade(&controller);
@@ -3473,7 +3477,7 @@ impl ServiceController {
             || {
                 if task
                     .effective_target_worker
-                    .is_some_and(|target| target != tool)
+                    .is_some_and(|target| target != TargetWorker::from(tool))
                 {
                     return Err(AutoStartError::RouteChanged);
                 }
@@ -3536,7 +3540,7 @@ impl ServiceController {
     pub fn override_agent_task_worker(
         &self,
         task_id: &str,
-        new_tool: Option<LocalCliTool>,
+        new_tool: Option<TargetWorker>,
         expected_change_seq: u64,
     ) -> Result<TaskDetailView, String> {
         let task = self
@@ -3585,18 +3589,34 @@ impl ServiceController {
         }
         let desktop = self.desktop_state();
         let detected = self.cli_runner.detected_tools();
-        let chosen = tool
-            .or(task.effective_target_worker)
-            .or(desktop.agent_task_auto_run_tool)
-            .or_else(|| detected.iter().find(|t| t.available).map(|t| t.tool))
-            .ok_or_else(|| {
-                msg(
-                    "未检测到已安装的 Claude Code、Codex 或 Antigravity 命令行工具",
-                    "No supported local CLI tool (Claude Code, Codex, or Antigravity) was detected on this computer",
-                    "Claude Code・Codex・Antigravity のいずれの CLI も見つかりませんでした",
-                    "이 컴퓨터에서 Claude Code, Codex 또는 Antigravity CLI를 찾지 못했습니다",
-                )
-            })?;
+        let chosen = if let Some(explicit) = tool {
+            explicit
+        } else if let Some(target) = task.effective_target_worker {
+            match target.as_managed_cli() {
+                Some(managed) => managed,
+                None => {
+                    return Err(msgf(
+                        "该任务指定由 {} 通过本机 MCP 接手，请复制任务指令发给对应客户端，或先改派给本机托管工具",
+                        "This task is assigned to {} via local MCP. Copy the task prompt for that client, or reassign it to a managed local CLI first.",
+                        "このタスクはローカル MCP 経由で {} に割り当てられています。タスク指示をコピーして該当クライアントへ渡すか、管理対象のローカル CLI へ変更してください",
+                        "이 작업은 로컬 MCP를 통해 {}에 지정되어 있습니다. 작업 지시를 복사해 해당 클라이언트에 전달하거나 로컬 관리형 CLI로 먼저 변경하세요",
+                        &[&target.label()],
+                    ));
+                }
+            }
+        } else {
+            desktop
+                .agent_task_auto_run_tool
+                .or_else(|| detected.iter().find(|t| t.available).map(|t| t.tool))
+                .ok_or_else(|| {
+                    msg(
+                        "未检测到已安装的 Claude Code、Codex 或 Antigravity 命令行工具",
+                        "No supported local CLI tool (Claude Code, Codex, or Antigravity) was detected on this computer",
+                        "Claude Code・Codex・Antigravity のいずれの CLI も見つかりませんでした",
+                        "이 컴퓨터에서 Claude Code, Codex 또는 Antigravity CLI를 찾지 못했습니다",
+                    )
+                })?
+        };
         // Verify the chosen tool is currently available before writing any persistent worker override.
         if let Some(item) = detected.iter().find(|t| t.tool == chosen)
             && !item.available
@@ -3627,9 +3647,10 @@ impl ServiceController {
         if task.status != crate::core::agent_tasks::AgentTaskStatus::Queued {
             return Err("task is not waiting to be claimed".into());
         }
+        let chosen_target = TargetWorker::from(chosen);
         let override_needed = task
             .effective_target_worker
-            .is_some_and(|target| target != chosen);
+            .is_some_and(|target| target != chosen_target);
         let generation = task
             .routing_generation
             .saturating_add(u64::from(override_needed));
@@ -3640,7 +3661,12 @@ impl ServiceController {
             .reserve_manual(task_id, chosen, generation)?;
         let task = if override_needed {
             self.agent_tasks
-                .override_task_worker(task_id, Some(chosen), task.last_change_seq, "desktop:local")
+                .override_task_worker(
+                    task_id,
+                    Some(chosen_target),
+                    task.last_change_seq,
+                    "desktop:local",
+                )
                 .map_err(|err| Self::localize_task_override_error(&err))?
         } else {
             task
@@ -3722,11 +3748,15 @@ impl ServiceController {
                     prepared.last_change_seq,
                 )?;
                 let latest = self.desktop.read().unwrap();
+                let expected_tool = match candidate.target_worker {
+                    Some(target) => target.as_managed_cli(),
+                    None => latest.agent_task_auto_run_tool,
+                };
                 if self.exiting.load(Ordering::Acquire)
                     || self.maintenance.load(Ordering::Acquire)
                     || !latest.agent_tasks_enabled
                     || !latest.agent_task_auto_run_enabled
-                    || candidate.target_worker.or(latest.agent_task_auto_run_tool) != Some(tool)
+                    || expected_tool != Some(tool)
                     || !latest.effective_allowed_auto_tools().contains(&tool)
                     || latest.agent_task_cli_permission_mode
                         != desktop_snap.agent_task_cli_permission_mode
@@ -3781,7 +3811,10 @@ impl ServiceController {
         let mut retry_route = false;
         let mut hit_capacity = false;
         for candidate in self.agent_tasks.list_queued_auto_dispatch_candidates() {
-            let Some(tool) = candidate.target_worker.or(desktop.agent_task_auto_run_tool) else {
+            let Some(tool) = (match candidate.target_worker {
+                Some(target) => target.as_managed_cli(),
+                None => desktop.agent_task_auto_run_tool,
+            }) else {
                 continue;
             };
             if !allowed.contains(&tool) || !detected.iter().any(|d| d.tool == tool && d.available) {
@@ -4106,6 +4139,32 @@ impl ServiceController {
         Ok(view)
     }
 
+    fn localize_task_delete_error(err: &crate::core::agent_tasks::TaskError) -> String {
+        match err.message() {
+            "managed worktree contains untracked, binary, or non-UTF-8 changes that cannot be exported as a lossless text patch; worktree retained" => {
+                msg(
+                    "隔离副本包含未跟踪、二进制或非 UTF-8 改动，无法无损导出纯文本补丁，已保留副本。可关闭「同时清理隔离代码副本」仅移走任务记录，或先在详情中手动丢弃副本后再删除。",
+                    "The isolated worktree contains untracked, binary, or non-UTF-8 changes that cannot be exported as a lossless text patch, so the worktree was kept. Turn off \"Also remove isolated worktree\" to recycle only the task record, or discard the worktree manually first.",
+                    "独立コピーに未追跡・バイナリ・非 UTF-8 の変更が含まれるためテキストパッチを完全出力できず、ワークツリーを保持しました。「独立コピーも削除」をオフにしてタスク記録のみ削除するか、先に手動でコピーを破棄してから削除してください。",
+                    "격리 복사본에 미추적·바이너리·비 UTF-8 변경 사항이 있어 무손실 텍스트 패치를 내보낼 수 없어 복사본을 유지했습니다. '격리 복사본 함께 정리'를 끄고 작업 기록만 삭제하거나, 먼저 복사본을 수동 폐기한 뒤 삭제하세요.",
+                )
+            }
+            "task is already being deleted" | "task is being deleted" => msg(
+                "任务正在删除中，请稍候",
+                "Task is already being deleted",
+                "タスクは現在削除中です",
+                "작업이 이미 삭제 중입니다",
+            ),
+            "task changed during deletion; retry" => msg(
+                "删除期间任务状态已变更，请刷新后重试",
+                "Task changed during deletion; refresh and retry",
+                "削除中にタスクの状態が変更されました。更新してから再試行してください",
+                "삭제 중 작업 상태가 변경되었습니다. 새로고침 후 다시 시도하세요",
+            ),
+            other => other.to_owned(),
+        }
+    }
+
     pub fn delete_agent_task_to_trash(
         &self,
         task_id: &str,
@@ -4115,7 +4174,7 @@ impl ServiceController {
         let out = self
             .agent_tasks
             .delete_task_to_trash(task_id, include_worktree, force_unmerged_worktree)
-            .map_err(|e| e.message().to_owned())?;
+            .map_err(|e| Self::localize_task_delete_error(&e))?;
         self.status.send_modify(|_| {});
         Ok(out)
     }
@@ -12871,7 +12930,7 @@ mod tests {
                         .get_task_detail(&id)
                         .unwrap()
                         .last_change_seq;
-                    ctrl.override_agent_task_worker(&id, Some(Claude), seq)
+                    ctrl.override_agent_task_worker(&id, Some(TargetWorker::Claude), seq)
                         .unwrap();
                 }
                 "cancel" => {
@@ -12930,7 +12989,7 @@ mod tests {
         );
         let task = ctrl.agent_tasks.get_task_detail(&id).unwrap();
         assert_eq!(task.spec_hash, original.spec_hash);
-        assert_eq!(task.routing_override, Some(Codex));
+        assert_eq!(task.routing_override, Some(TargetWorker::Codex));
         assert_eq!(task.routing_generation, 1);
         assert!(
             ctrl.override_agent_task_worker(&id, None, task.last_change_seq)
@@ -13335,7 +13394,7 @@ mod tests {
 
         // P2-03: stale override error localized in zh-CN.
         let err_zh = ctrl
-            .override_agent_task_worker(&id, Some(Codex), before.last_change_seq + 99)
+            .override_agent_task_worker(&id, Some(TargetWorker::Codex), before.last_change_seq + 99)
             .unwrap_err();
         assert!(
             err_zh.contains("刷新后重试"),
@@ -13354,7 +13413,7 @@ mod tests {
             .unwrap_err();
         assert!(launch_err.contains("刷新后重试"), "got: {launch_err}");
         let after = ctrl.agent_tasks.get_task_detail(&id).unwrap();
-        assert_eq!(after.effective_target_worker, Some(Claude));
+        assert_eq!(after.effective_target_worker, Some(TargetWorker::Claude));
         assert_eq!(after.routing_generation, 0);
         p2_finish(&ctrl).await;
     }
@@ -13390,5 +13449,77 @@ mod tests {
         p2_wait(&ctrl, || !ctrl.agent_tasks.executions(&late).is_empty()).await;
         assert_eq!(ctrl.agent_tasks.executions(&late)[0].tool, Codex);
         p2_finish(&ctrl).await;
+    }
+
+    #[tokio::test]
+    async fn issue71_external_mcp_target_never_auto_dispatched_and_restores_on_override_clear() {
+        use LocalCliTool::*;
+        let (ctrl, p) = p2_controller().await;
+        ctrl.set_agent_task_allowed_auto_tools(vec![Claude, Codex])
+            .unwrap();
+        ctrl.set_agent_task_cli_settings(true, Some(Codex), CliPermissionMode::WorkspaceAuto)
+            .await
+            .unwrap();
+
+        let req: crate::core::agent_tasks::AgentTaskSubmitRequest = serde_json::from_value(json!({
+            "title": "Cursor only",
+            "goal": "Stay queued for Cursor MCP client",
+            "root": "work",
+            "cwd": "",
+            "acceptance_criteria": ["ok"],
+            "out_of_scope": ["no network"],
+            "require_plan_review": false,
+            "workspace_mode": "inplace",
+            "idempotency_key": "issue71-svc-cursor",
+            "target_agent": "cursor"
+        }))
+        .unwrap();
+        let (_, created) = ctrl.agent_tasks.submit_task(&p, req, "127.0.0.1").unwrap();
+        let id = created.task_id;
+        ctrl.schedule_auto_cli_dispatch();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(ctrl.agent_tasks.is_task_still_queued(&id));
+        assert!(ctrl.agent_tasks.executions(&id).is_empty());
+
+        // Direct launch without explicit override must fail with guidance rather than falling back to Codex.
+        let err = ctrl
+            .run_agent_task_with_cli(None, None, &id, None, None)
+            .unwrap_err();
+        assert!(err.contains("Cursor"), "unexpected error: {err}");
+        assert!(ctrl.agent_tasks.executions(&id).is_empty());
+
+        // Disable auto-dispatch before testing manual override & restore round-trip.
+        ctrl.set_agent_task_cli_settings(false, Some(Codex), CliPermissionMode::WorkspaceAuto)
+            .await
+            .unwrap();
+        // Override to Codex and then clear override -> restores original Cursor assignment.
+        let snap1 = ctrl.agent_tasks.get_task_detail(&id).unwrap();
+        let overridden = ctrl
+            .override_agent_task_worker(&id, Some(TargetWorker::Codex), snap1.last_change_seq)
+            .unwrap();
+        assert_eq!(
+            overridden.effective_target_worker,
+            Some(TargetWorker::Codex)
+        );
+        let restored = ctrl
+            .override_agent_task_worker(&id, None, overridden.last_change_seq)
+            .unwrap();
+        assert_eq!(restored.effective_target_worker, Some(TargetWorker::Cursor));
+        assert_eq!(restored.target_worker, Some(TargetWorker::Cursor));
+        p2_finish(&ctrl).await;
+    }
+
+    #[test]
+    fn p4_untracked_worktree_delete_error_is_localized_with_escape_guidance() {
+        crate::profile::set_current_language(Language::Chinese);
+        let err = crate::core::agent_tasks::TaskError::Conflict(
+            "managed worktree contains untracked, binary, or non-UTF-8 changes that cannot be exported as a lossless text patch; worktree retained"
+                .into(),
+        );
+        let localized = ServiceController::localize_task_delete_error(&err);
+        assert!(
+            localized.contains("未跟踪") && localized.contains("同时清理隔离代码副本"),
+            "expected localized Chinese escape guidance, got: {localized}"
+        );
     }
 }

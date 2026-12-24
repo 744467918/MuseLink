@@ -7,7 +7,7 @@ import { AppTooltip } from "@/components/ui/tooltip";
 import { AgentBrandLogo } from "./brand-logos";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { cliToolMeta } from "@/lib/cli-tools";
+import { cliToolMeta, targetWorkerMeta } from "@/lib/cli-tools";
 import { useLanguage, type Translate } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type {
@@ -17,6 +17,7 @@ import type {
   CliModelChoices,
   DetectedCliTool,
   LocalCliTool,
+  TargetWorker,
   TaskDetailView,
 } from "@/lib/use-bridge";
 
@@ -181,7 +182,7 @@ function ModelListPanel({
 }: {
   tool: LocalCliTool;
   tools?: DetectedCliTool[];
-  assignedTool?: LocalCliTool | null;
+  assignedTool?: TargetWorker | null;
   onSelectTool?: (next: LocalCliTool) => void;
   value?: string;
   saved?: string;
@@ -366,7 +367,10 @@ function ModelListPanel({
   }, [safeHighlight, options.length]);
 
   const overrideAssigned = Boolean(assignedTool && tool !== assignedTool);
-  const docked = Boolean((tools && tools.length > 1 && onSelectTool) || onSelectEffort || overrideAssigned);
+  const showToolSwitcher = Boolean(
+    tools && onSelectTool && (tools.length > 1 || (tools.length === 1 && tools[0].tool !== tool)),
+  );
+  const docked = Boolean(showToolSwitcher || onSelectEffort || overrideAssigned);
 
   return (
     <div
@@ -404,7 +408,7 @@ function ModelListPanel({
         });
       }}
     >
-      {tools && tools.length > 1 && onSelectTool ? (
+      {showToolSwitcher && tools && onSelectTool ? (
         <div className="shrink-0 border-b border-border/60 bg-muted/20 p-2">
           <div
             role="group"
@@ -442,7 +446,7 @@ function ModelListPanel({
                 {t(
                   "此次执行将改派给 {0}，覆盖原定的 {1}",
                   cliToolMeta(tool).label,
-                  cliToolMeta(assignedTool).label,
+                  targetWorkerMeta(assignedTool).label,
                 )}
               </span>
             </p>
@@ -459,7 +463,7 @@ function ModelListPanel({
               {t(
                 "此次执行将改派给 {0}，覆盖原定的 {1}",
                 cliToolMeta(tool).label,
-                cliToolMeta(assignedTool).label,
+                targetWorkerMeta(assignedTool).label,
               )}
             </span>
           </p>
@@ -727,7 +731,7 @@ export function LaunchModelPopover({
   onApply,
 }: {
   choice: LaunchChoice;
-  assignedTool?: LocalCliTool | null;
+  assignedTool?: TargetWorker | null;
   saved: SavedMap;
   savedEfforts?: SavedMap;
   tools: DetectedCliTool[];

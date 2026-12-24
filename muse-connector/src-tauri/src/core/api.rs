@@ -215,6 +215,7 @@ pub(crate) struct AgentTaskCapabilities {
     pub enabled: bool,
     pub default_worker: Option<super::cli_runner::LocalCliTool>,
     pub available_workers: Vec<super::cli_runner::LocalCliTool>,
+    pub connected_mcp_workers: Vec<super::cli_runner::TargetWorker>,
 }
 type CapabilityReader = Arc<dyn Fn() -> AgentTaskCapabilities + Send + Sync>;
 
@@ -2483,6 +2484,7 @@ async fn agent_task_capabilities(State(state): State<ApiState>, request: Request
                 "auto_dispatch_enabled": caps.enabled,
                 "default_worker": caps.default_worker,
                 "available_workers": caps.available_workers,
+                "connected_mcp_workers": caps.connected_mcp_workers,
             }),
         )
     })
@@ -6825,7 +6827,8 @@ mod tests {
         let before = std::fs::read(tokens).unwrap();
         let path = "/capabilities";
         let mut expected = json!({"protocol_version":1,"features":{"target_worker":true},
-            "auto_dispatch_enabled":true,"default_worker":"claude","available_workers":["claude"]});
+            "auto_dispatch_enabled":true,"default_worker":"claude","available_workers":["claude"],
+            "connected_mcp_workers":[]});
         assert_eq!(e.http(&e.a.secret, path, None, 200).await, expected);
         runner.set_test_cooldown(
             Claude,
@@ -6955,6 +6958,119 @@ mod tests {
             true,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn issue71_target_agent_alias_external_mcp_routing_and_connected_capabilities() {
+        let e = CollaborationEnv::new();
+        let a = &e.a.secret;
+
+        // 1. `target_agent` alias is accepted and normalized, including external MCP clients like `cursor` and `omp`.
+        let cursor_req = json!({
+            "title": "Cursor diagram task",
+            "goal": "Render diagram via Cursor",
+            "root": "work",
+            "cwd": "repo",
+            "acceptance_criteria": ["ok"],
+            "out_of_scope": ["no network"],
+            "require_plan_review": false,
+            "workspace_mode": "inplace",
+            "idempotency_key": "issue71-cursor",
+            "target_agent": "Cursor-IDE"
+        });
+        let cursor_task = e.http(a, "", Some(cursor_req), 202).await;
+        let cursor_id = cursor_task["task_id"].as_str().unwrap();
+        assert_eq!(cursor_task["target_worker"], "cursor");
+        assert_eq!(cursor_task["effective_target_worker"], "cursor");
+
+        let omp_req = json!({
+            "title": "OMP task",
+            "goal": "Run via omp MCP",
+            "root": "work",
+            "cwd": "repo",
+            "acceptance_criteria": ["ok"],
+            "out_of_scope": ["no network"],
+            "require_plan_review": false,
+            "workspace_mode": "inplace",
+            "idempotency_key": "issue71-omp",
+            "target_agent": "oh-my-pi"
+        });
+        let omp_task = e.http(a, "", Some(omp_req), 202).await;
+        assert_eq!(omp_task["target_worker"], "omp");
+
+        // Supplying both `target_worker` and `target_agent` is rejected cleanly with 400.
+        let both_req = json!({
+            "title": "Duplicate fields",
+            "goal": "Reject conflicting aliases",
+            "root": "work",
+            "cwd": "repo",
+            "acceptance_criteria": ["ok"],
+            "out_of_scope": ["no network"],
+            "idempotency_key": "issue71-dup",
+            "target_worker": "codex",
+            "target_agent": "cursor"
+        });
+        e.http(a, "", Some(both_req), 400).await;
+
+        // 2. Non-target workers (codex / antigravity) cannot see or steal the Cursor task.
+        for wrong in ["codex", "antigravity"] {
+            let filtered = e
+                .rpc("muselink_list_tasks", json!({"worker_kind": wrong}), true)
+                .await;
+            assert_eq!(filtered["count"], 0);
+            e.rpc(
+                "muselink_claim_task",
+                json!({"task_id": cursor_id, "worker_id": "stealer", "worker_kind": wrong}),
+                false,
+            )
+            .await;
+        }
+        let cursor_list = e
+            .rpc(
+                "muselink_list_tasks",
+                json!({"worker_kind": "cursor"}),
+                true,
+            )
+            .await;
+        assert_eq!(cursor_list["count"], 1);
+        assert_eq!(cursor_list["tasks"][0]["task_id"], cursor_id);
+
+        // Passing an arbitrary cli_run_id to an external MCP targeted task is rejected.
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id": cursor_id, "worker_id": "cur-1", "worker_kind": "cursor", "cli_run_id": "run_fake"}),
+            false,
+        )
+        .await;
+
+        // Matching Cursor client claims successfully.
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id": cursor_id, "worker_id": "cur-1", "worker_kind": "cursor-ide"}),
+            true,
+        )
+        .await;
+
+        // 3. capabilities exposes abstract `connected_mcp_workers` without leaking unknown client names.
+        let tasks = e.env.state.agent_tasks().unwrap();
+        tasks.record_mcp_client_activity(Some("cursor-vscode"), Some("1.9.0"), None);
+        tasks.record_mcp_client_activity(Some("omp"), Some("19.8.11"), Some("omp"));
+        tasks.record_mcp_client_activity(Some("private-internal-secret-client"), Some("9.9"), None);
+        let tasks_ref = tasks.clone();
+        e.env.state.attach_task_capabilities(Arc::new(move || {
+            crate::core::api::AgentTaskCapabilities {
+                enabled: false,
+                default_worker: None,
+                available_workers: Vec::new(),
+                connected_mcp_workers: tasks_ref.connected_mcp_workers(),
+            }
+        }));
+        let caps = e.http(a, "/capabilities", None, 200).await;
+        assert_eq!(
+            caps["connected_mcp_workers"],
+            json!(["codex", "antigravity", "cursor", "omp"])
+        );
+        assert!(!caps.to_string().contains("private-internal-secret-client"));
     }
 
     #[tokio::test]

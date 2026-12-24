@@ -26,7 +26,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { AppTooltip, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AgentBrandLogo, MuseLogo } from "@/components/tasks/brand-logos";
-import { cliToolMeta } from "@/lib/cli-tools";
+import { targetWorkerMeta } from "@/lib/cli-tools";
 import {
   formatEndpointLabel,
   formatTaskShortCode,
@@ -1112,7 +1112,7 @@ export function TaskCanvas({
                   const originalTarget = task.target_worker ?? task.spec.target_worker ?? null;
                   const effectiveTarget =
                     task.effective_target_worker ?? task.routing_override ?? originalTarget;
-                  const targetMeta = !reverse && effectiveTarget ? cliToolMeta(effectiveTarget) : null;
+                  const targetMeta = !reverse && effectiveTarget ? targetWorkerMeta(effectiveTarget) : null;
                   const workerLabel =
                     task.worker?.worker_name ??
                     task.worker?.worker_kind ??

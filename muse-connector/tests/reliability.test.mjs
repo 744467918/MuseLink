@@ -1619,6 +1619,21 @@ test("connect agent blocks auto-run toggle when allow-list is empty and allows r
     command: "set_agent_task_allowed_auto_tools",
     args: {tools:[]},
   });
+
+  // Edge case: when auto_run_enabled is already true but no available tool remains allowed, show explicit warning.
+  const {page: pageOn} = await setup(t, false, {
+    ...modelState,
+    view: "connect",
+    cli_runner: {
+      detected_tools: mixedTools,
+      allowed_auto_tools: [],
+      auto_run_enabled: true,
+      auto_run_tool: null,
+      permission_mode: "workspace_auto",
+      runs: [],
+    },
+  });
+  await pageOn.getByText("Automatic execution is on, but no currently available tool is allowed; tasks will stay queued").waitFor();
 });
 
 test("unavailable targeted task disables direct run and targeted launch passes expectedChangeSeq", async t => {
@@ -1651,6 +1666,13 @@ test("unavailable targeted task disables direct run and targeted launch passes e
   // P1-05: Direct run button is disabled when targeted Codex is unavailable (no silent fallback to Claude).
   const runBtn = page.getByRole("button", {name:"Run now"});
   assert.equal(await runBtn.isDisabled(), true);
+
+  // Edge case: even with only 1 available tool (Claude Code), user can open bottom picker and switch to it.
+  await page.getByRole("button", {name:/Choose tool and model/}).click();
+  await page.getByRole("group", {name:"Execution tool"}).getByRole("button", {name:"Claude Code", exact:true}).click();
+  await page.getByRole("button", {name:"sonnet", exact:true}).click();
+  assert.equal(await runBtn.isDisabled(), false);
+  await page.getByText("This run will reassign to Claude Code, overriding Codex").waitFor();
 
   // Ready targeted task omits explicit tool override when unchanged and sends expectedChangeSeq (P1-06).
   const readyClaudeTask = {
@@ -1711,4 +1733,38 @@ test("model search promotes existing exact ID over suffixed recent match and syn
   assert.equal(await items.nth(1).getAttribute("data-highlighted"), "true");
   await page.keyboard.press("Enter");
   assert.equal(await choose.getAttribute("aria-label"), "Choose tool and model · Codex · gpt-6.3-astra");
+});
+
+test("external MCP target (Cursor) shows neutral MCP guidance instead of unavailable warning and restores original after override", async t => {
+  const cursorTask = {
+    ...modelTask,
+    last_change_seq: 15,
+    target_worker: "cursor",
+    effective_target_worker: "cursor",
+    routing_generation: 0,
+    spec: {...modelTask.spec, target_worker: "cursor"},
+  };
+  const {page} = await setup(t, false, {...modelState, view:"page", taskRows:[cursorTask]});
+
+  await page.getByRole("button", {name:"Execution tool · Cursor"}).waitFor();
+  await page.getByText("Assigned to Cursor via local MCP. Copy the task prompt for that client, or reassign it to a managed local tool above.").waitFor();
+  assert.equal(await page.getByText(/currently unavailable/i).count(), 0);
+  assert.equal(await page.getByRole("button", {name:"Run now"}).count(), 0);
+  await page.getByRole("button", {name:"Copy task prompt"}).waitFor();
+
+  // When overridden to Codex, header menu offers restoring back to Cursor.
+  const overriddenCursorTask = {
+    ...cursorTask,
+    last_change_seq: 16,
+    routing_override: "codex",
+    effective_target_worker: "codex",
+    routing_generation: 1,
+  };
+  const {page: page2, calls: calls2} = await setup(t, false, {...modelState, view:"page", taskRows:[overriddenCursorTask]});
+  await page2.getByRole("button", {name:"Execution tool · Codex"}).click();
+  await page2.getByRole("button", {name:"Restore original (Cursor)"}).click();
+  assert.deepEqual((await calls2()).at(-1), {
+    command: "override_agent_task_worker",
+    args: {taskId:"qa", newTool:null, expectedChangeSeq:16},
+  });
 });

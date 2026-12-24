@@ -44,7 +44,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { AppTooltip, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AgentBrandLogo, MuseLogo } from "@/components/tasks/brand-logos";
-import { cliToolMeta } from "@/lib/cli-tools";
+import { cliToolMeta, isManagedCliTool, targetWorkerMeta } from "@/lib/cli-tools";
 import { DiffViewer } from "@/components/tasks/diff-viewer";
 import { HandoffSection } from "@/components/tasks/handoff-section";
 import { MarkdownView } from "@/components/tasks/markdown-view";
@@ -74,6 +74,7 @@ import {
   type CliRunView,
   type DetectedCliTool,
   type LocalCliTool,
+  type TargetWorker,
   type TaskDetailView,
 } from "@/lib/use-bridge";
 import { cn } from "@/lib/utils";
@@ -158,7 +159,7 @@ export function TaskDetail({
   availableCliTools?: DetectedCliTool[];
   defaultCliTool?: LocalCliTool | null;
   cliRun?: CliRunView | null;
-  onOverrideWorker?: (task: TaskDetailView, newTool: LocalCliTool | null) => void;
+  onOverrideWorker?: (task: TaskDetailView, newTool: TargetWorker | null) => void;
   onChangeNextRun?: (choice: LaunchChoice | null) => void;
   savedModels?: Partial<Record<LocalCliTool, string>>;
   savedEfforts?: Partial<Record<LocalCliTool, string>>;
@@ -337,9 +338,10 @@ export function TaskDetail({
   const originalTarget = task.target_worker ?? task.spec.target_worker ?? null;
   const effectiveTarget =
     task.effective_target_worker ?? task.routing_override ?? originalTarget;
-  const effectiveTargetMeta = effectiveTarget ? cliToolMeta(effectiveTarget) : null;
+  const effectiveTargetMeta = effectiveTarget ? targetWorkerMeta(effectiveTarget) : null;
+  const effectiveTargetManaged = isManagedCliTool(effectiveTarget);
   const effectiveTargetAvailable = Boolean(
-    effectiveTarget && availableCliTools.some((item) => item.tool === effectiveTarget),
+    effectiveTargetManaged && availableCliTools.some((item) => item.tool === effectiveTarget),
   );
   const cliActiveNow = cliRun?.state === "starting" || cliRun?.state === "running";
   const canOverrideWorker =
@@ -352,8 +354,8 @@ export function TaskDetail({
     effectiveTarget && originalTarget && effectiveTarget !== originalTarget
       ? t(
           "已改派给 {0}（原定 {1}）",
-          cliToolMeta(effectiveTarget).label,
-          cliToolMeta(originalTarget).label,
+          targetWorkerMeta(effectiveTarget).label,
+          targetWorkerMeta(originalTarget).label,
         )
       : effectiveTargetMeta
         ? t("指定由 {0} 执行", effectiveTargetMeta.label)
@@ -433,7 +435,7 @@ export function TaskDetail({
                     <RotateCcw className="size-3 shrink-0" />
                     <span>
                       {originalTarget
-                        ? t("恢复原定（{0}）", cliToolMeta(originalTarget).label)
+                        ? t("恢复原定（{0}）", targetWorkerMeta(originalTarget).label)
                         : t("清除改派")}
                     </span>
                   </button>
@@ -1339,17 +1341,31 @@ export function TaskDetail({
       const cliActive = cliRun?.state === "starting" || cliRun?.state === "running";
       const activeToolLabel = cliRun ? cliToolMeta(cliRun.tool).label : "";
       const primaryCliTool = effectiveTarget
-        ? (availableCliTools.find((item) => item.tool === effectiveTarget) ?? null)
+        ? effectiveTargetManaged
+          ? (availableCliTools.find((item) => item.tool === effectiveTarget) ?? null)
+          : null
         : (availableCliTools.find((item) => item.tool === defaultCliTool) ??
           availableCliTools[0] ??
           null);
       const assignedUnavailableBanner =
-        effectiveTargetMeta && !effectiveTargetAvailable ? (
+        effectiveTargetMeta && effectiveTargetManaged && !effectiveTargetAvailable ? (
           <div className="flex items-center gap-1.5 rounded-md border border-status-warning/40 bg-banner-sandbox-bg/25 px-2.5 py-1.5 text-[11px] text-status-warning">
             <AlertTriangle className="size-3.5 shrink-0" />
             <span>
               {t(
                 "指定的 {0} 当前不可用，请检查安装或在上方改派其他工具",
+                effectiveTargetMeta.label,
+              )}
+            </span>
+          </div>
+        ) : null;
+      const assignedExternalMcpBanner =
+        effectiveTargetMeta && !effectiveTargetManaged ? (
+          <div className="flex items-center gap-1.5 rounded-md border border-border/80 bg-muted/35 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+            <AgentBrandLogo brand={effectiveTargetMeta.brand} className="size-3.5 shrink-0" />
+            <span>
+              {t(
+                "已指定由 {0} 通过本机 MCP 接手；可复制任务指令发给对应客户端，或在上方改派给本机托管工具",
                 effectiveTargetMeta.label,
               )}
             </span>
@@ -1420,9 +1436,13 @@ export function TaskDetail({
           ? t("复制含上次进度的交接指令，粘贴到 Cursor、终端等已接入 MCP 的新 Agent 对话中即可接续执行")
           : t("复制任务交接指令，粘贴到 Cursor、终端等已接入本机 MCP 的任意 Agent 对话中手动接手执行");
 
-      if ((primaryCliTool || availableCliTools.length > 0) && onRunWithCli) {
+      if (
+        (primaryCliTool || (availableCliTools.length > 0 && (!effectiveTarget || effectiveTargetManaged))) &&
+        onRunWithCli
+      ) {
         const choice: LaunchChoice =
-          nextRun ?? (effectiveTarget ? { tool: effectiveTarget } : { tool: primaryCliTool!.tool });
+          nextRun ??
+          (effectiveTargetManaged ? { tool: effectiveTarget } : { tool: primaryCliTool!.tool });
         const missing = !availableCliTools.some((item) => item.tool === choice.tool);
         const willReassign = Boolean(
           effectiveTarget && effectiveTargetMeta && choice.tool !== effectiveTarget && !missing,
@@ -1432,6 +1452,7 @@ export function TaskDetail({
         return (
           <div className="flex min-w-0 flex-col gap-2">
             {assignedUnavailableBanner}
+            {assignedExternalMcpBanner}
             {willReassign && effectiveTargetMeta ? (
               <div
                 role="status"
@@ -1489,6 +1510,7 @@ export function TaskDetail({
       return (
         <div className="flex flex-col gap-2">
           {assignedUnavailableBanner}
+          {assignedExternalMcpBanner}
           {mcpSetupHintBanner}
           <div className={stickyRowClass}>
             <span className="text-xs text-muted-foreground">

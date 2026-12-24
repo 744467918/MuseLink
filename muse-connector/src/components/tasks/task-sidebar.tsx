@@ -24,7 +24,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Separator } from "@/components/ui/separator";
 import { AppTooltip, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AgentBrandLogo, MuseLogo } from "@/components/tasks/brand-logos";
-import { cliToolMeta } from "@/lib/cli-tools";
+import { targetWorkerMeta } from "@/lib/cli-tools";
 import {
   buildSpacePickupPrompt,
   formatEndpointLabel,
@@ -63,10 +63,10 @@ function TaskTreeItem({
   const originalTarget = task.target_worker ?? task.spec.target_worker ?? null;
   const effectiveTarget =
     task.effective_target_worker ?? task.routing_override ?? originalTarget;
-  const targetMeta = effectiveTarget ? cliToolMeta(effectiveTarget) : null;
+  const targetMeta = effectiveTarget ? targetWorkerMeta(effectiveTarget) : null;
   const targetHint =
     effectiveTarget && originalTarget && effectiveTarget !== originalTarget
-      ? t("已改派给 {0}（原定 {1}）", cliToolMeta(effectiveTarget).label, cliToolMeta(originalTarget).label)
+      ? t("已改派给 {0}（原定 {1}）", targetWorkerMeta(effectiveTarget).label, targetWorkerMeta(originalTarget).label)
       : targetMeta
         ? t("指定由 {0} 执行", targetMeta.label)
         : null;

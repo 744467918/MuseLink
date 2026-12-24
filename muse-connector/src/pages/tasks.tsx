@@ -12,7 +12,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ArrowRight, CheckCircle2, Copy, Info, KeyRound, Settings2, Trash2 } from "lucide-react";
 import { toast } from "sonner";
-import { cliToolMeta } from "@/lib/cli-tools";
+import { cliToolMeta, isManagedCliTool, targetWorkerMeta } from "@/lib/cli-tools";
 import { useLanguage } from "@/lib/i18n";
 import { isCollabBriefSynced, markCollabBriefSynced } from "@/lib/agent-setup";
 import type { Confirmation } from "@/components/feedback";
@@ -46,6 +46,7 @@ import {
   formatBytes,
   type BridgeModel,
   type LocalCliTool,
+  type TargetWorker,
   type TaskDeleteOutcome,
   type TaskDetailView,
   type TaskSpaceSummary,
@@ -875,9 +876,9 @@ export default function TasksPage({
   const savedEfforts = snap.desktop.agent_task_cli_efforts ?? {};
   const handleOverrideWorker = async (
     task: TaskDetailView,
-    newTool: LocalCliTool | null,
+    newTool: TargetWorker | null,
   ) => {
-    const label = newTool ? cliToolMeta(newTool).label : t("原定工具");
+    const label = newTool ? targetWorkerMeta(newTool).label : t("原定工具");
     const result = await bridge.run(
       t("正在改派执行工具"),
       "override_agent_task_worker",
@@ -898,7 +899,11 @@ export default function TasksPage({
     model?: string,
     effort?: string,
   ) => {
-    const resolvedTool = tool ?? task.effective_target_worker ?? defaultCliTool ?? "claude";
+    const resolvedTool =
+      tool ??
+      (isManagedCliTool(task.effective_target_worker) ? task.effective_target_worker : undefined) ??
+      defaultCliTool ??
+      "claude";
     const label = cliToolMeta(resolvedTool).label;
     const args: Record<string, unknown> = {
       taskId: task.task_id,

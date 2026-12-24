@@ -463,7 +463,7 @@ async fn set_agent_task_allowed_auto_tools(
 #[tauri::command]
 async fn override_agent_task_worker(
     task_id: String,
-    new_tool: Option<core::cli_runner::LocalCliTool>,
+    new_tool: Option<core::cli_runner::TargetWorker>,
     expected_change_seq: u64,
     state: tauri::State<'_, Services>,
 ) -> Result<core::agent_tasks::TaskDetailView, String> {

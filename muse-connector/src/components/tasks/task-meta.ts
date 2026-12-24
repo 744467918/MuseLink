@@ -1,4 +1,4 @@
-import { cliToolMeta } from "@/lib/cli-tools";
+import { targetWorkerMeta } from "@/lib/cli-tools";
 import type { Language, Translate } from "@/lib/i18n";
 import type { AgentTaskStatus, TaskDetailView, TaskEndpoint } from "@/lib/use-bridge";
 
@@ -362,7 +362,7 @@ export function buildAgentPickupPrompt(
   const codePrefix = displayCode ? `${displayCode} ` : "";
   const cwdHint = task.effective_cwd || task.source_cwd;
   const targetWorker = task.effective_target_worker ?? task.spec.target_worker ?? null;
-  const targetWorkerLabel = targetWorker ? cliToolMeta(targetWorker).label : null;
+  const targetWorkerLabel = targetWorker ? targetWorkerMeta(targetWorker).label : null;
   if (language === "en") {
     return [
       `Please claim and complete MuseLink task ${codePrefix}\`${task.task_id}\` ("${task.spec.title}") via the \`muselink\` MCP server.`,

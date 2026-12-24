@@ -975,9 +975,11 @@ export function LocalMcpPage({
                       }}
                     />
                   </div>
-                  {!autoRunEnabled && availableCliTools.length > 0 && !hasAvailableAllowedTool ? (
+                  {!hasAvailableAllowedTool && (autoRunEnabled || availableCliTools.length > 0) ? (
                     <p className="text-xs leading-[18px] text-status-warning">
-                      {t("请先在下方勾选至少一个可用工具，再开启自动执行")}
+                      {autoRunEnabled
+                        ? t("已开启自动执行，但尚未勾选任何当前可用的工具，任务将保持排队等待")
+                        : t("请先在下方勾选至少一个可用工具，再开启自动执行")}
                     </p>
                   ) : null}
 

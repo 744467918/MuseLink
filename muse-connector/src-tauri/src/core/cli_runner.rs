@@ -58,7 +58,67 @@ pub enum LocalCliTool {
     Antigravity,
 }
 
-pub(crate) fn parse_target_worker(raw: &str) -> Result<LocalCliTool, String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetWorker {
+    Claude,
+    Codex,
+    Antigravity,
+    Cursor,
+    Omp,
+    Opencode,
+    Windsurf,
+    Cline,
+}
+
+impl From<LocalCliTool> for TargetWorker {
+    fn from(tool: LocalCliTool) -> Self {
+        match tool {
+            LocalCliTool::Claude => Self::Claude,
+            LocalCliTool::Codex => Self::Codex,
+            LocalCliTool::Antigravity => Self::Antigravity,
+        }
+    }
+}
+
+impl TargetWorker {
+    pub fn as_managed_cli(self) -> Option<LocalCliTool> {
+        match self {
+            Self::Claude => Some(LocalCliTool::Claude),
+            Self::Codex => Some(LocalCliTool::Codex),
+            Self::Antigravity => Some(LocalCliTool::Antigravity),
+            Self::Cursor | Self::Omp | Self::Opencode | Self::Windsurf | Self::Cline => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+            Self::Cursor => "cursor",
+            Self::Omp => "omp",
+            Self::Opencode => "opencode",
+            Self::Windsurf => "windsurf",
+            Self::Cline => "cline",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Claude => LocalCliTool::Claude.label(),
+            Self::Codex => LocalCliTool::Codex.label(),
+            Self::Antigravity => LocalCliTool::Antigravity.label(),
+            Self::Cursor => "Cursor",
+            Self::Omp => "omp",
+            Self::Opencode => "OpenCode",
+            Self::Windsurf => "Windsurf",
+            Self::Cline => "Cline",
+        }
+    }
+}
+
+pub(crate) fn parse_target_worker(raw: &str) -> Result<TargetWorker, String> {
     let value = raw.trim();
     if value.is_empty() {
         return Err("target_worker must not be empty".into());
@@ -67,15 +127,66 @@ pub(crate) fn parse_target_worker(raw: &str) -> Result<LocalCliTool, String> {
         return Err("invalid target_worker".into());
     }
     match value.to_ascii_lowercase().as_str() {
-        "claude" | "claude_code" | "claude-code" => Ok(LocalCliTool::Claude),
-        "codex" => Ok(LocalCliTool::Codex),
-        "antigravity" | "agy" => Ok(LocalCliTool::Antigravity),
+        "claude" | "claude_code" | "claude-code" => Ok(TargetWorker::Claude),
+        "codex" | "openai-codex" | "openai_codex" | "codex-cli" | "codex_cli" => {
+            Ok(TargetWorker::Codex)
+        }
+        "antigravity" | "agy" | "antigravity-cli" | "antigravity_cli" => {
+            Ok(TargetWorker::Antigravity)
+        }
+        "cursor" | "cursor-ide" | "cursor_ide" | "cursor-agent" | "cursor_agent" => {
+            Ok(TargetWorker::Cursor)
+        }
+        "omp" | "oh-my-pi" | "oh_my_pi" | "omp-cli" | "omp_cli" => Ok(TargetWorker::Omp),
+        "opencode" | "open-code" | "open_code" | "opencode-cli" | "opencode_cli" => {
+            Ok(TargetWorker::Opencode)
+        }
+        "windsurf" | "windsurf-ide" | "windsurf_ide" => Ok(TargetWorker::Windsurf),
+        "cline" => Ok(TargetWorker::Cline),
         _ => Err("unsupported target_worker".into()),
     }
 }
 
-pub(crate) fn parse_worker_kind_tool(worker_kind: &str) -> Option<LocalCliTool> {
-    parse_target_worker(worker_kind).ok()
+fn match_worker_prefix(lower: &str, prefix: &str) -> bool {
+    lower == prefix
+        || lower
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(['-', '_', ' ', '/']))
+}
+
+/// 解析 MCP `worker_kind` 或 `clientInfo.name` 对应的抽象 `TargetWorker`（仅返回预定义枚举，绝不透出原始字符串）。
+pub(crate) fn parse_worker_kind_target(worker_kind: &str) -> Option<TargetWorker> {
+    if let Ok(exact) = parse_target_worker(worker_kind) {
+        return Some(exact);
+    }
+    let trimmed = worker_kind.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || worker_kind.chars().any(char::is_control) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if match_worker_prefix(&lower, "claude") {
+        Some(TargetWorker::Claude)
+    } else if match_worker_prefix(&lower, "codex") || match_worker_prefix(&lower, "openai-codex") {
+        Some(TargetWorker::Codex)
+    } else if match_worker_prefix(&lower, "antigravity") || match_worker_prefix(&lower, "agy") {
+        Some(TargetWorker::Antigravity)
+    } else if match_worker_prefix(&lower, "cursor") {
+        Some(TargetWorker::Cursor)
+    } else if match_worker_prefix(&lower, "omp") || match_worker_prefix(&lower, "oh-my-pi") {
+        Some(TargetWorker::Omp)
+    } else if match_worker_prefix(&lower, "opencode") || match_worker_prefix(&lower, "open-code") {
+        Some(TargetWorker::Opencode)
+    } else if match_worker_prefix(&lower, "windsurf") {
+        Some(TargetWorker::Windsurf)
+    } else if match_worker_prefix(&lower, "cline") {
+        Some(TargetWorker::Cline)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn infer_mcp_client_target_worker(client_name: &str) -> Option<TargetWorker> {
+    parse_worker_kind_target(client_name)
 }
 
 impl LocalCliTool {
@@ -1457,6 +1568,7 @@ impl CliRunner {
                 .agent_task_auto_run_tool
                 .filter(|t| enabled && available_workers.contains(t)),
             available_workers,
+            connected_mcp_workers: Vec::new(),
         }
     }
 
@@ -2029,7 +2141,9 @@ impl CliRunner {
         } else {
             prompt
         };
-        let expected_desktop_fp = target.desktop_fingerprint;
+        let expected_desktop_target = target
+            .desktop_fingerprint
+            .map(|fp| (target.executable.clone(), fp));
         tauri::async_runtime::spawn(async move {
             run_managed_cli(
                 ledger,
@@ -2043,7 +2157,7 @@ impl CliRunner {
                 task_id,
                 tool,
                 invocation,
-                expected_desktop_fp,
+                expected_desktop_target,
                 extra_env,
                 sensitive_values,
                 cwd,
@@ -2289,7 +2403,7 @@ async fn run_managed_cli(
     task_id: String,
     tool: LocalCliTool,
     invocation: CliInvocation,
-    expected_desktop_fp: Option<DesktopFingerprint>,
+    expected_desktop_target: Option<(PathBuf, DesktopFingerprint)>,
     extra_env: Vec<(String, String)>,
     sensitive_values: Vec<String>,
     cwd: PathBuf,
@@ -2313,8 +2427,8 @@ async fn run_managed_cli(
         );
         return;
     }
-    if let Some(expected_fp) = expected_desktop_fp
-        && desktop_fingerprint(Path::new(&invocation.program)).as_ref() != Some(&expected_fp)
+    if let Some((expected_path, expected_fp)) = expected_desktop_target
+        && desktop_fingerprint(&expected_path).as_ref() != Some(&expected_fp)
     {
         finish_run(
             &ledger,

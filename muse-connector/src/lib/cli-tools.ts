@@ -1,5 +1,5 @@
 import type { AgentBrandKey } from "@/components/tasks/brand-logos";
-import type { LocalCliTool } from "@/lib/use-bridge";
+import type { LocalCliTool, TargetWorker } from "@/lib/use-bridge";
 
 export interface CliToolMeta {
   tool: LocalCliTool;
@@ -8,6 +8,13 @@ export interface CliToolMeta {
   pickerKind: string;
   windowsPlaceholder: string;
   unixPlaceholder: string;
+}
+
+export interface TargetWorkerMeta {
+  worker: TargetWorker;
+  label: string;
+  brand: AgentBrandKey;
+  managed: boolean;
 }
 
 const CLI_TOOL_META_MAP: Record<LocalCliTool, CliToolMeta> = {
@@ -37,6 +44,33 @@ const CLI_TOOL_META_MAP: Record<LocalCliTool, CliToolMeta> = {
   },
 };
 
+const EXTERNAL_WORKER_META_MAP: Record<Exclude<TargetWorker, LocalCliTool>, TargetWorkerMeta> = {
+  cursor: { worker: "cursor", label: "Cursor", brand: "cursor", managed: false },
+  omp: { worker: "omp", label: "omp", brand: "omp", managed: false },
+  opencode: { worker: "opencode", label: "OpenCode", brand: "opencode", managed: false },
+  windsurf: { worker: "windsurf", label: "Windsurf", brand: "mcp", managed: false },
+  cline: { worker: "cline", label: "Cline", brand: "cline", managed: false },
+};
+
+export function isManagedCliTool(worker: TargetWorker | null | undefined): worker is LocalCliTool {
+  return worker === "claude" || worker === "codex" || worker === "antigravity";
+}
+
 export function cliToolMeta(tool: LocalCliTool): CliToolMeta {
   return CLI_TOOL_META_MAP[tool] ?? CLI_TOOL_META_MAP.claude;
+}
+
+export function targetWorkerMeta(worker: TargetWorker): TargetWorkerMeta {
+  if (isManagedCliTool(worker)) {
+    const meta = CLI_TOOL_META_MAP[worker];
+    return { worker, label: meta.label, brand: meta.brand, managed: true };
+  }
+  return (
+    EXTERNAL_WORKER_META_MAP[worker] ?? {
+      worker,
+      label: worker,
+      brand: "mcp",
+      managed: false,
+    }
+  );
 }

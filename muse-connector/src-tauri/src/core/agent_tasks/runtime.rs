@@ -36,7 +36,9 @@ use super::super::access::{ERR_NOT_AUTHORIZED, ERR_PROTECTED, Operation};
 use super::super::access_runtime::AccessRuntime;
 use super::super::agent_tokens::{AgentPrincipal, AgentTaskInboxMode};
 use super::super::audit::{AuditEntry, now_iso};
-use super::super::cli_runner::{AutoStartError, LocalCliTool, parse_worker_kind_tool};
+use super::super::cli_runner::{
+    AutoStartError, TargetWorker, infer_mcp_client_target_worker, parse_worker_kind_target,
+};
 use super::super::token;
 use super::git_ops;
 use super::model::{
@@ -136,8 +138,8 @@ pub struct ResultSubmitInput {
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct McpTaskSummary {
-    pub target_worker: Option<LocalCliTool>,
-    pub effective_target_worker: Option<LocalCliTool>,
+    pub target_worker: Option<TargetWorker>,
+    pub effective_target_worker: Option<TargetWorker>,
     pub routing_generation: u64,
     pub task_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -415,7 +417,7 @@ impl Drop for TaskDeleteGuard<'_> {
 
 #[derive(Debug, Clone)]
 pub struct QueuedAutoDispatchCandidate {
-    pub target_worker: Option<LocalCliTool>,
+    pub target_worker: Option<TargetWorker>,
     pub routing_generation: u64,
     pub task_id: String,
     pub last_change_seq: u64,
@@ -1239,10 +1241,26 @@ impl AgentTaskRuntime {
         checked_still_unmerged
     }
 
+    pub fn connected_mcp_workers(&self) -> Vec<TargetWorker> {
+        let st = self.current_state();
+        let mut set = std::collections::BTreeSet::new();
+        for client in st.mcp_clients.values() {
+            if let Some(target) = client
+                .worker_kind
+                .as_deref()
+                .and_then(infer_mcp_client_target_worker)
+                .or_else(|| infer_mcp_client_target_worker(&client.name))
+            {
+                set.insert(target);
+            }
+        }
+        set.into_iter().collect()
+    }
+
     pub fn override_task_worker(
         &self,
         task_id: &str,
-        new_tool: Option<LocalCliTool>,
+        new_tool: Option<TargetWorker>,
         expected_change_seq: u64,
         actor: &str,
     ) -> Result<TaskDetailView, TaskError> {
@@ -1252,7 +1270,7 @@ impl AgentTaskRuntime {
     pub(crate) fn override_task_worker_if_idle(
         &self,
         task_id: &str,
-        new_tool: Option<LocalCliTool>,
+        new_tool: Option<TargetWorker>,
         expected_change_seq: u64,
         actor: &str,
         idle: impl FnOnce() -> bool,
@@ -1291,7 +1309,7 @@ impl AgentTaskRuntime {
             "worker_overridden",
             actor,
             Some(record.status),
-            Some(new_tool.map_or("original", LocalCliTool::id).to_owned()),
+            Some(new_tool.map_or("original", TargetWorker::id).to_owned()),
         );
         self.finish(st)?;
         self.get_task_detail(task_id).ok_or(TaskError::NotFound)
@@ -1303,7 +1321,7 @@ impl AgentTaskRuntime {
         &'a self,
         id: &str,
         generation: u64,
-        target: Option<LocalCliTool>,
+        target: Option<TargetWorker>,
         seq: u64,
     ) -> Result<impl Drop + use<'a>, AutoStartError> {
         let st = self.write_state();
@@ -3045,7 +3063,7 @@ impl AgentTaskRuntime {
         status_filter: Option<AgentTaskStatus>,
         worker_kind: Option<&str>,
     ) -> Vec<McpTaskSummary> {
-        let tool = worker_kind.and_then(parse_worker_kind_tool);
+        let worker_target = worker_kind.and_then(parse_worker_kind_target);
         let st = self.current_state();
         let mut list: Vec<McpTaskSummary> = st
             .tasks
@@ -3054,7 +3072,7 @@ impl AgentTaskRuntime {
             .filter(|t| {
                 worker_kind.is_none()
                     || t.effective_target_worker()
-                        .is_none_or(|expected| Some(expected) == tool)
+                        .is_none_or(|expected| Some(expected) == worker_target)
             })
             .filter(|t| space_id.is_none_or(|s| t.space_id == s))
             .filter(|t| match status_filter {
@@ -3463,7 +3481,8 @@ impl AgentTaskRuntime {
         external_worktree_path: Option<&str>,
         cli_run_id: Option<&str>,
     ) -> Result<McpClaimPayload, TaskError> {
-        let worker_tool = parse_worker_kind_tool(&worker.worker_kind);
+        let worker_target = parse_worker_kind_target(&worker.worker_kind);
+        let worker_tool = worker_target.and_then(TargetWorker::as_managed_cli);
         worker.validate().map_err(TaskError::Invalid)?;
 
         // Phase 1: CAS check under lock to avoid holding mutex during git worktree creation.
@@ -3517,7 +3536,7 @@ impl AgentTaskRuntime {
                 )));
             }
             if let Some(expected) = record.effective_target_worker() {
-                if worker_tool != Some(expected) {
+                if worker_target != Some(expected) {
                     return Err(TaskError::Conflict(format!(
                         "task is targeted to '{}'; current worker_kind '{}' is not eligible",
                         expected.id(),
@@ -3525,11 +3544,13 @@ impl AgentTaskRuntime {
                     )));
                 }
                 if let Some(id) = cli_run_id
-                    && !record.cli_executions.last().is_some_and(|run| {
-                        run.run_id == id
-                            && run.tool == expected
-                            && run.handoff == record.handoff_count
-                            && run.finished_at.is_none()
+                    && !expected.as_managed_cli().is_some_and(|managed_tool| {
+                        record.cli_executions.last().is_some_and(|run| {
+                            run.run_id == id
+                                && run.tool == managed_tool
+                                && run.handoff == record.handoff_count
+                                && run.finished_at.is_none()
+                        })
                     })
                 {
                     return Err(TaskError::Conflict(
@@ -3743,9 +3764,13 @@ impl AgentTaskRuntime {
             AgentTaskStatus::Running
         };
         record.status = next_status;
-        let expected = record.effective_target_worker();
+        let expected_tool = record
+            .effective_target_worker()
+            .and_then(TargetWorker::as_managed_cli);
         if let Some(run) = record.cli_executions.last_mut()
-            && expected.or(worker_tool).is_none_or(|tool| run.tool == tool)
+            && expected_tool
+                .or(worker_tool)
+                .is_none_or(|tool| run.tool == tool)
             && Some(run.run_id.as_str()) == cli_run_id
             && run.finished_at.is_none()
             && run.handoff == record.handoff_count
@@ -5863,7 +5888,7 @@ mod tests {
 
     #[test]
     fn p2_override_preserves_approval_and_rejects_stale_or_active_changes() {
-        use LocalCliTool::{Claude, Codex};
+        use TargetWorker::{Claude, Codex};
         let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
         let mut request = sample_req("override", Some(WorkspaceMode::ManagedWorktree));
         request.target_worker = Some("claude".into());

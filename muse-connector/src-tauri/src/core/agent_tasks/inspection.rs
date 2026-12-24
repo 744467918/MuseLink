@@ -20,8 +20,8 @@ pub struct TaskQuery {
 
 #[derive(Serialize)]
 struct AgentTaskListItem<'a> {
-    target_worker: Option<LocalCliTool>,
-    effective_target_worker: Option<LocalCliTool>,
+    target_worker: Option<TargetWorker>,
+    effective_target_worker: Option<TargetWorker>,
     routing_generation: u64,
     task_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]

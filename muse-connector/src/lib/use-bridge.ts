@@ -239,8 +239,8 @@ export interface PurgeArchivedOutcome {
   errors: string[];
 }
 export interface TaskApprovalView {
-  target_worker?: LocalCliTool | null;
-  effective_target_worker?: LocalCliTool | null;
+  target_worker?: TargetWorker | null;
+  effective_target_worker?: TargetWorker | null;
   routing_generation?: number;
   direction?: TaskDirection;
   from?: TaskEndpoint;
@@ -271,6 +271,13 @@ export interface ConnectedMcpClient {
   request_count: number;
 }
 export type LocalCliTool = "claude" | "codex" | "antigravity";
+export type TargetWorker =
+  | LocalCliTool
+  | "cursor"
+  | "omp"
+  | "opencode"
+  | "windsurf"
+  | "cline";
 export type CliPermissionMode = "workspace_auto" | "tool_default";
 export type DetectedCliSource = "auto" | "editor_plugin" | "desktop_app" | "custom" | "none";
 export interface DetectedCliTool {
@@ -410,7 +417,7 @@ export interface TaskEvent {
   detail?: string | null;
 }
 export interface TaskSpec {
-  target_worker?: LocalCliTool | null;
+  target_worker?: TargetWorker | null;
   title: string;
   goal: string;
   root: string;
@@ -475,9 +482,9 @@ export interface CliModelChoices {
 }
 
 export interface TaskDetailView {
-  target_worker?: LocalCliTool | null;
-  effective_target_worker?: LocalCliTool | null;
-  routing_override?: LocalCliTool | null;
+  target_worker?: TargetWorker | null;
+  effective_target_worker?: TargetWorker | null;
+  routing_override?: TargetWorker | null;
   routing_generation?: number;
   cli_executions?: CliExecution[];
   cli_interrupted?: boolean;
