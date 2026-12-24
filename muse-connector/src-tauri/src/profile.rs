@@ -868,6 +868,28 @@ fn same_location(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v073_desktop_settings_round_trip() {
+        let snapshot = serde_json::json!({
+            "schema_version": 1, "device_name": "demo", "desired_enabled": true,
+            "agent_tasks_enabled": true, "agent_task_auto_run_enabled": true,
+            "agent_task_auto_run_tool": "claude", "agent_task_workspace_mode": "managed_worktree",
+            "agent_task_cli_paths": {"claude": "/demo/bin/claude", "codex": "/demo/bin/codex"},
+            "agent_task_cli_models": {"claude": "demo-model", "codex": "demo-other"},
+            "agent_task_cli_efforts": {"claude": "high", "codex": "medium"},
+            "agent_task_cli_permission_mode": "tool_default",
+            "agent_token_ref": "demo-token-hash", "legacy_api_enabled": true
+        });
+        let state: DesktopState = serde_json::from_value(snapshot.clone()).unwrap();
+        let saved = serde_json::to_value(&state).unwrap();
+        for (key, value) in snapshot.as_object().unwrap() {
+            assert_eq!(saved.get(key), Some(value), "{key}");
+        }
+        let reloaded: DesktopState = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(serde_json::to_value(reloaded).unwrap(), saved);
+    }
+
     #[test]
     fn msgf_substitutes_positionally_per_language() {
         let args: &[&dyn std::fmt::Display] = &[&8443, &"x"];

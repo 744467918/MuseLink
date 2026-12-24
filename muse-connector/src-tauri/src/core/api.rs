@@ -5289,6 +5289,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_unicode_alias_and_path_are_decoded_once() {
+        use super::super::access::{AccessPolicy, GrantScope, ScopeMode};
+        use crate::profile::{ProfileKind, RuntimeProfile};
+
+        let e = setup(false, default_opts());
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: e.root.parent().unwrap().join("agent-encoding"),
+            onboarding_qa: false,
+        };
+        let aliases = ["仕事", "项目 文档"];
+        let dir = "中文/資料 +%";
+        let name = "中 日+%.txt";
+        let mut policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            read: GrantScope::Folders,
+            ..Default::default()
+        };
+        for alias in aliases {
+            let root = profile.home.join(alias);
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join(name), alias).unwrap();
+            policy.roots.insert(alias.to_owned(), root);
+        }
+        let (access, error) = AccessRuntime::open(&profile);
+        assert!(error.is_none());
+        e.state.attach_access(access.clone());
+        access.validate(&policy).unwrap();
+        access.save(policy, false).unwrap();
+        let token = access
+            .issue_agent_token(|key| e.state.audit().protect_secret(key))
+            .unwrap();
+        let auth = Some(token.as_str());
+
+        for alias in aliases {
+            for space in ["%20", "+"] {
+                let encode = |text: &str| urlencode(text).replace("%20", space);
+                let root = encode(alias);
+                let directory = encode(dir);
+                let file = format!("{directory}%2F{}", encode(name));
+                assert!(file.contains("%2B%25"));
+                let list = format!("/agent/v1/list?root={root}&path={directory}");
+                let (code, body, _) = call(&e.app, "GET", &list, auth, "").await;
+                assert_eq!(code, 200, "{body}");
+                assert_eq!(body["entries"].as_array().unwrap().len(), 1);
+                assert_eq!(body["entries"][0]["name"], name);
+
+                let read = format!("/agent/v1/read?root={root}&path={file}");
+                let (code, body, _) = call(&e.app, "GET", &read, auth, "").await;
+                assert_eq!(code, 200, "{body}");
+                assert_eq!(body["content"], alias);
+                let malformed = format!("{read}&raw=invalid");
+                assert_eq!(call(&e.app, "GET", &malformed, auth, "").await.0, 400);
+                let req = Request::builder()
+                    .uri(format!("{read}&raw=1"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap();
+                let resp = e.app.clone().oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), 200);
+                assert_eq!(
+                    to_bytes(resp.into_body(), 1024).await.unwrap().as_ref(),
+                    alias.as_bytes()
+                );
+
+                for (endpoint, path) in [
+                    ("list?", directory.as_str()),
+                    ("read?", &file),
+                    ("read?raw=1&", &file),
+                ] {
+                    let prefix = format!("/agent/v1/{endpoint}root=");
+                    let denied = format!("{prefix}{}&path={path}", urlencode(&root));
+                    let (code, body, _) = call(&e.app, "GET", &denied, auth, "").await;
+                    assert_eq!(code, 403);
+                    assert_eq!(body, json!({"error":"file access denied"}));
+                    for (bad, expected) in [
+                        (path.replacen("%E4%B8%AD", "%25E4%25B8%25AD", 1), 404),
+                        ("%2E%2E%2Foutside".to_owned(), 400),
+                        ("%00".to_owned(), 400),
+                    ] {
+                        let uri = format!("{prefix}{root}&path={bad}");
+                        let (code, body, _) = call(&e.app, "GET", &uri, auth, "").await;
+                        assert_eq!(code, expected, "{uri}: {body}");
+                    }
+                }
+            }
+        }
+        // v0.7.3 exposes raw bytes through read?raw=1 only.
+        let req = Request::builder()
+            .uri(format!(
+                "/agent/v1/raw?root={}&path={}",
+                urlencode(aliases[0]),
+                urlencode(&format!("{dir}/{name}"))
+            ))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(e.app.clone().oneshot(req).await.unwrap().status(), 404);
+    }
+
+    #[tokio::test]
     async fn both_file_apis_support_long_unicode_paths() {
         let e = setup(false, default_opts());
         let agent = setup(false, default_opts());

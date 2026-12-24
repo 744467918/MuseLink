@@ -3,7 +3,9 @@
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+use std::{io, thread};
 
 use super::super::access::reject_reparse_ancestors;
 use super::super::audit::now_iso;
@@ -27,25 +29,235 @@ const SENSITIVE_FILENAMES: &[&str] = &[
     "agent-tokens.json",
 ];
 
-fn git_cmd(cwd: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(cwd).args(args);
+const OUTPUT_LIMIT: usize = 2 * 1024 * 1024;
+const PATCH_LIMIT: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct GitDeadline(Instant);
+
+impl GitDeadline {
+    fn after(seconds: u64) -> Self {
+        Self(Instant::now() + Duration::from_secs(seconds))
+    }
+
+    fn remaining(self) -> Duration {
+        self.0.saturating_duration_since(Instant::now())
+    }
+
+    fn cmd(self, cwd: &Path, args: &[&str]) -> io::Result<Output> {
+        let seconds = match args.first().copied() {
+            Some("log" | "diff" | "format-patch") => 20,
+            // -c ... commit supplies a local identity and disables signing.
+            Some("worktree" | "add" | "commit" | "-c" | "merge" | "branch") => 60,
+            _ => 10,
+        };
+        let limit = match args {
+            ["format-patch", ..] | ["diff", "HEAD" | "--no-color", ..] => PATCH_LIMIT,
+            _ => OUTPUT_LIMIT,
+        };
+        let end = self.0.min(Instant::now() + Duration::from_secs(seconds));
+        if Instant::now() >= end {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let mut command = Command::new("git");
+        command.arg("-C").arg(cwd).args(args);
+        #[cfg(test)]
+        let (command, end) = match FAKE_GIT.get() {
+            Some(fake) => match fake(cwd, args) {
+                TestGit::Output(output) => return Ok(output),
+                TestGit::Command(cmd, timeout) => (cmd, end.min(Instant::now() + timeout)),
+            },
+            None => (command, end),
+        };
+        match run_git_bounded(command, end, limit) {
+            GitRun::Success(data) | GitRun::NonZero(data) => {
+                if data.stdout_truncated || data.stderr_truncated {
+                    return Err(io::Error::other("git output truncated"));
+                }
+                Ok(data.output)
+            }
+            GitRun::TimedOut => Err(io::Error::new(io::ErrorKind::TimedOut, "git timed out")),
+            GitRun::SpawnFailed(err) | GitRun::IoFailed(err) => Err(err),
+        }
+    }
+
+    fn text(self, cwd: &Path, args: &[&str]) -> Option<String> {
+        let out = self.cmd(cwd, args).ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        (!text.is_empty()).then_some(text)
+    }
+}
+
+#[cfg(test)]
+enum TestGit {
+    Output(Output),
+    Command(Command, Duration),
+}
+
+#[cfg(test)]
+type GitHook = fn(&Path, &[&str]) -> TestGit;
+
+#[cfg(test)]
+thread_local! {
+    static FAKE_GIT: std::cell::Cell<Option<GitHook>> = const { std::cell::Cell::new(None) };
+}
+
+#[derive(Debug)]
+struct GitOutput {
+    output: Output,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+}
+
+#[derive(Debug)]
+enum GitRun {
+    Success(GitOutput),
+    NonZero(GitOutput),
+    TimedOut,
+    SpawnFailed(io::Error),
+    IoFailed(io::Error),
+}
+
+fn drain_pipe(mut pipe: impl Read, limit: usize) -> io::Result<(Vec<u8>, bool)> {
+    let mut bytes = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0; 16384];
+    loop {
+        let n = match pipe.read(&mut buf) {
+            Ok(0) => return Ok((bytes, truncated)),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let keep = n.min(limit - bytes.len());
+        bytes.extend_from_slice(&buf[..keep]);
+        truncated |= keep < n;
+    }
+}
+
+fn run_git_bounded(mut cmd: Command, end: Instant, limit: usize) -> GitRun {
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.creation_flags(0x0800_0000);
     }
-    cmd.output()
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: only async-signal-safe operations between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 && libc::setpgid(0, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    if Instant::now() >= end {
+        return GitRun::TimedOut;
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => return GitRun::SpawnFailed(err),
+    };
+    #[cfg(windows)]
+    let job = match crate::core::job::ChildJob::attach_std(&child) {
+        Ok(job) => job,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return GitRun::SpawnFailed(err);
+        }
+    };
+
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let mut reaped = false;
+    let result = (|| -> io::Result<Option<GitOutput>> {
+        let out = thread::Builder::new().spawn(move || drain_pipe(stdout, limit))?;
+        let err = thread::Builder::new().spawn(move || drain_pipe(stderr, limit))?;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            // Keep the leader unreaped until both pipes close. A descendant may
+            // inherit a writer, so never join a blocked reader on the timeout path.
+            if out.is_finished()
+                && err.is_finished()
+                && let Some(status) = child.try_wait()?
+            {
+                reaped = true;
+                let (stdout, stdout_truncated) = out
+                    .join()
+                    .map_err(|_| io::Error::other("stdout reader failed"))??;
+                let (stderr, stderr_truncated) = err
+                    .join()
+                    .map_err(|_| io::Error::other("stderr reader failed"))??;
+                return Ok(Some(GitOutput {
+                    output: Output {
+                        status,
+                        stdout,
+                        stderr,
+                    },
+                    stdout_truncated,
+                    stderr_truncated,
+                }));
+            }
+            thread::sleep(left.min(Duration::from_millis(5)));
+        }
+    })();
+    if let Ok(Some(data)) = result {
+        return if data.output.status.success() {
+            GitRun::Success(data)
+        } else {
+            GitRun::NonZero(data)
+        };
+    }
+    // A reader error after try_wait reaped the leader must not signal a reused PID.
+    if reaped && let Err(err) = result {
+        return GitRun::IoFailed(err);
+    }
+    #[cfg(windows)]
+    {
+        job.terminate();
+        drop(job);
+    }
+    #[cfg(unix)]
+    {
+        let group = child.id() as libc::pid_t;
+        // SAFETY: the group was established before exec. The leader may
+        // already be exiting while a grandchild still ignores SIGTERM.
+        unsafe {
+            if libc::killpg(group, libc::SIGTERM) == 0 {
+                thread::sleep(Duration::from_millis(200));
+                let _ = libc::killpg(group, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    match result {
+        Err(err) => GitRun::IoFailed(err),
+        _ => GitRun::TimedOut,
+    }
+}
+
+fn git_cmd(cwd: &Path, args: &[&str]) -> io::Result<Output> {
+    GitDeadline::after(60).cmd(cwd, args)
 }
 
 fn git_stdout_trimmed(cwd: &Path, args: &[&str]) -> Option<String> {
-    let out = git_cmd(cwd, args).ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    (!text.is_empty()).then_some(text)
+    GitDeadline::after(10).text(cwd, args)
 }
 
 fn parse_porcelain_paths(output: &[u8]) -> BTreeSet<String> {
@@ -158,7 +370,12 @@ impl std::fmt::Display for WorktreeCreateError {
 }
 
 fn has_git_marker_ancestor(start: &Path) -> bool {
-    start.ancestors().any(|dir| dir.join(".git").exists())
+    start
+        .ancestors()
+        .any(|dir| match dir.join(".git").symlink_metadata() {
+            Ok(_) => true,
+            Err(err) => err.kind() != io::ErrorKind::NotFound,
+        })
 }
 
 /// 在受控目录创建独立 Git Worktree；若原 `source_cwd` 是仓库子目录，则保持相同的子目录相对路径。
@@ -210,24 +427,31 @@ pub(super) fn verified_upstream_head(
     Ok(head)
 }
 
-fn is_unborn_empty_repo(source_cwd: &Path) -> bool {
-    let Ok(sym) = git_cmd(source_cwd, &["symbolic-ref", "-q", "HEAD"]) else {
-        return false;
-    };
-    if !sym.status.success() {
-        return false;
+fn ref_exists(deadline: GitDeadline, repo: &Path, reference: &str) -> Result<bool, String> {
+    let out = deadline
+        .cmd(repo, &["show-ref", "--verify", "-q", reference])
+        .map_err(|e| format!("cannot inspect {reference}: {e}"))?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!("cannot inspect {reference}: {}", out.status)),
     }
-    let sym_ref = String::from_utf8_lossy(&sym.stdout).trim().to_owned();
-    if sym_ref.is_empty() {
-        return false;
+}
+
+// None means verification failed, not evidence of an empty or populated repo.
+fn is_unborn_empty_repo(deadline: GitDeadline, cwd: &Path) -> Option<bool> {
+    let reference = deadline.text(cwd, &["symbolic-ref", "-q", "HEAD"])?;
+    if !reference.starts_with("refs/heads/") {
+        return None;
     }
-    if git_cmd(source_cwd, &["show-ref", "--verify", "-q", &sym_ref])
-        .is_ok_and(|out| out.status.success())
-    {
-        return false;
+    if ref_exists(deadline, cwd, &reference).ok()? {
+        return Some(false);
     }
-    git_cmd(source_cwd, &["rev-list", "--all", "-n", "1"])
-        .is_ok_and(|out| out.status.success() && out.stdout.is_empty())
+    let revisions = deadline.cmd(cwd, &["rev-list", "--all", "-n", "1"]).ok()?;
+    revisions
+        .status
+        .success()
+        .then_some(revisions.stdout.is_empty())
 }
 
 pub fn create_managed_worktree_from_ref(
@@ -236,11 +460,14 @@ pub fn create_managed_worktree_from_ref(
     branch_name: &str,
     base_ref: Option<&str>,
 ) -> Result<ManagedWorktreeState, WorktreeCreateError> {
-    let repo_root_str = match git_cmd(source_cwd, &["rev-parse", "--show-toplevel"]) {
+    let deadline = GitDeadline::after(90);
+    let repo_root_str = match deadline.cmd(source_cwd, &["rev-parse", "--show-toplevel"]) {
         Ok(out) if out.status.success() => {
             let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_owned();
             if trimmed.is_empty() {
-                return Err(WorktreeCreateError::NotGitRepo);
+                return Err(WorktreeCreateError::Failed(
+                    "git returned an empty repository root".into(),
+                ));
             }
             trimmed
         }
@@ -264,7 +491,7 @@ pub fn create_managed_worktree_from_ref(
             return Err(WorktreeCreateError::NotGitRepo);
         }
     };
-    let verify_out = git_cmd(
+    let verify_out = deadline.cmd(
         source_cwd,
         &[
             "rev-parse",
@@ -284,7 +511,7 @@ pub fn create_managed_worktree_from_ref(
             trimmed
         }
         Ok(out) => {
-            if base_ref.is_none() && is_unborn_empty_repo(source_cwd) {
+            if base_ref.is_none() && is_unborn_empty_repo(deadline, source_cwd) == Some(true) {
                 return Err(WorktreeCreateError::NoHeadCommit);
             }
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
@@ -303,7 +530,19 @@ pub fn create_managed_worktree_from_ref(
         }
     };
     let repo_root = PathBuf::from(&repo_root_str);
-    let target_branch = git_stdout_trimmed(&repo_root, &["symbolic-ref", "--short", "-q", "HEAD"]);
+    let sym = deadline
+        .cmd(&repo_root, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .map_err(|e| WorktreeCreateError::Failed(format!("cannot verify target branch: {e}")))?;
+    let branch = String::from_utf8_lossy(&sym.stdout).trim().to_owned();
+    let target_branch = match sym.status.code() {
+        Some(0) if !branch.is_empty() => Some(branch),
+        Some(1) => None, // detached HEAD
+        _ => {
+            return Err(WorktreeCreateError::Failed(
+                "cannot verify target branch".into(),
+            ));
+        }
+    };
 
     // Determine subfolder relative to repository root (if source_cwd is nested inside repo).
     let rel_sub = match (
@@ -332,11 +571,19 @@ pub fn create_managed_worktree_from_ref(
     let wt_str = worktree_dir
         .to_str()
         .ok_or_else(|| WorktreeCreateError::Failed("non-utf8 worktree path".to_owned()))?;
-    let out = git_cmd(
+    let out = deadline.cmd(
         &repo_root,
         &["worktree", "add", "-b", branch_name, wt_str, &base_commit],
     )
-    .map_err(|e| WorktreeCreateError::Failed(format!("failed to invoke git worktree add: {e}")))?;
+    .map_err(|e| {
+        let directory = worktree_dir.try_exists().ok();
+        let inspect = GitDeadline::after(5);
+        let branch = ref_exists(inspect, &repo_root, &format!("refs/heads/{branch_name}")).ok();
+        WorktreeCreateError::Failed(format!(
+            "git worktree add failed: {e}. Directory present: {}, branch registered: {}. Inspect git worktree list before retrying",
+            observed(directory), observed(branch)
+        ))
+    })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         return Err(WorktreeCreateError::Failed(format!(
@@ -370,6 +617,7 @@ pub fn collect_git_evidence(
     scope_paths: &[String],
     out_of_scope: &[String],
 ) -> GitEvidence {
+    let deadline = GitDeadline::after(45);
     if !baseline.git_available {
         return GitEvidence {
             git_available: false,
@@ -378,7 +626,7 @@ pub fn collect_git_evidence(
         };
     }
 
-    let Some(_) = git_stdout_trimmed(effective_cwd, &["rev-parse", "--show-toplevel"]) else {
+    let Some(_) = deadline.text(effective_cwd, &["rev-parse", "--show-toplevel"]) else {
         return GitEvidence {
             git_available: false,
             workspace_mode,
@@ -386,19 +634,30 @@ pub fn collect_git_evidence(
         };
     };
 
-    let branch = git_stdout_trimmed(effective_cwd, &["rev-parse", "--abbrev-ref", "HEAD"]);
-    let head_commit = git_stdout_trimmed(effective_cwd, &["rev-parse", "--short=12", "HEAD"]);
-    let status_out = git_cmd(effective_cwd, &["status", "--porcelain=v1", "-uall"])
+    // Avoid running HEAD queries that are inapplicable to a verified empty repository.
+    let unborn = if baseline.base_commit.is_none() {
+        is_unborn_empty_repo(deadline, effective_cwd)
+    } else {
+        Some(false)
+    };
+    let (branch, head_commit) = if unborn == Some(true) {
+        (None, None)
+    } else {
+        (
+            deadline.text(effective_cwd, &["rev-parse", "--abbrev-ref", "HEAD"]),
+            deadline.text(effective_cwd, &["rev-parse", "--short=12", "HEAD"]),
+        )
+    };
+    let status_out = deadline
+        .cmd(effective_cwd, &["status", "--porcelain=v1", "-uall"])
         .ok()
         .filter(|o| o.status.success());
-    let mut collection_complete = status_out.is_some();
-    // 已有基线提交的仓库（或 HEAD 损坏且无法解析符号引用时），rev-parse HEAD 失败视为采集不完整。
-    if head_commit.is_none()
-        && (baseline.base_commit.is_some()
-            || git_stdout_trimmed(effective_cwd, &["symbolic-ref", "-q", "HEAD"]).is_none())
-    {
-        collection_complete = false;
-    }
+    let mut collection_complete = status_out.is_some()
+        && match unborn {
+            Some(true) => true,
+            Some(false) => branch.is_some() && head_commit.is_some(),
+            None => false,
+        };
     let current_dirty = status_out
         .map(|o| parse_porcelain_paths(&o.stdout))
         .unwrap_or_default();
@@ -412,7 +671,7 @@ pub fn collect_git_evidence(
 
     if let Some(base) = baseline.base_commit.as_deref() {
         let range = format!("{base}..HEAD");
-        if let Ok(log_out) = git_cmd(
+        if let Ok(log_out) = deadline.cmd(
             effective_cwd,
             &["log", "--format=%h%x09%s", "--max-count=32", &range],
         ) && log_out.status.success()
@@ -428,7 +687,7 @@ pub fn collect_git_evidence(
         } else {
             collection_complete = false;
         }
-        if let Ok(names_out) = git_cmd(effective_cwd, &["diff", "--name-only", &range])
+        if let Ok(names_out) = deadline.cmd(effective_cwd, &["diff", "--name-only", &range])
             && names_out.status.success()
         {
             for line in String::from_utf8_lossy(&names_out.stdout).lines() {
@@ -440,7 +699,7 @@ pub fn collect_git_evidence(
         } else {
             collection_complete = false;
         }
-        if let Ok(stat_out) = git_cmd(effective_cwd, &["diff", "--stat", &range])
+        if let Ok(stat_out) = deadline.cmd(effective_cwd, &["diff", "--stat", &range])
             && stat_out.status.success()
         {
             let stat = String::from_utf8_lossy(&stat_out.stdout).trim().to_owned();
@@ -452,7 +711,7 @@ pub fn collect_git_evidence(
         }
     }
 
-    if let Ok(wt_out) = git_cmd(effective_cwd, &["diff", "--stat"])
+    if let Ok(wt_out) = deadline.cmd(effective_cwd, &["diff", "--stat"])
         && wt_out.status.success()
     {
         let wt_stat = String::from_utf8_lossy(&wt_out.stdout).trim().to_owned();
@@ -531,6 +790,7 @@ pub fn check_managed_source_repo_drift(
         return;
     };
     let Some(current_dirty) = capture_dirty_files(source_cwd) else {
+        evidence.collection_complete = false;
         return;
     };
     let pre_set: BTreeSet<&str> = preexisting.iter().map(String::as_str).collect();
@@ -556,26 +816,27 @@ pub fn merge_managed_worktree_with_title(
     wt: &ManagedWorktreeState,
     task_title: Option<&str>,
 ) -> Result<String, String> {
+    let deadline = GitDeadline::after(90);
     if wt.cleaned {
         return Err("managed worktree has already been cleaned up".to_owned());
     }
     if !wt.repo_root.is_dir() {
         return Err("primary repository directory is unavailable".to_owned());
     }
-    if repo_has_in_progress_git_op(&wt.repo_root) {
+    if repo_has_in_progress_git_op(deadline, &wt.repo_root)
+        .ok_or("cannot verify primary repository operation state")?
+    {
         return Err(
             "primary repository has an in-progress Git operation; finish or abort it before merging"
                 .to_owned(),
         );
     }
-    let current_branch = git_stdout_trimmed(
-        &wt.repo_root,
-        &["symbolic-ref", "--short", "-q", "HEAD"],
-    )
-    .ok_or_else(|| {
-        "primary repository is on a detached HEAD; switch to the target branch before merging"
-            .to_owned()
-    })?;
+    let current_branch = deadline
+        .text(&wt.repo_root, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .ok_or_else(|| {
+            "primary repository is on a detached HEAD; switch to the target branch before merging"
+                .to_owned()
+        })?;
     if current_branch == wt.branch {
         return Err("primary repository cannot merge the task branch into itself".to_owned());
     }
@@ -591,7 +852,8 @@ pub fn merge_managed_worktree_with_title(
         ));
     }
     // Refuse merging into a dirty primary repository before touching the worktree.
-    let main_dirty = git_cmd(&wt.repo_root, &["status", "--porcelain=v1"])
+    let main_dirty = deadline
+        .cmd(&wt.repo_root, &["status", "--porcelain=v1"])
         .map_err(|e| format!("failed to inspect primary repo status: {e}"))?;
     if !main_dirty.status.success() {
         return Err("failed to inspect primary repo status".to_owned());
@@ -607,7 +869,8 @@ pub fn merge_managed_worktree_with_title(
     }
 
     // If worktree still has uncommitted changes from an accepted task, auto-commit them safely inside the worktree.
-    let wt_dirty = git_cmd(&wt.worktree_dir, &["status", "--porcelain=v1", "-uall"])
+    let wt_dirty = deadline
+        .cmd(&wt.worktree_dir, &["status", "--porcelain=v1", "-uall"])
         .map_err(|e| format!("failed to inspect worktree status: {e}"))?;
     if !wt_dirty.status.success() {
         return Err("failed to inspect worktree status".to_owned());
@@ -626,7 +889,8 @@ pub fn merge_managed_worktree_with_title(
             ));
         }
 
-        let add_out = git_cmd(&wt.worktree_dir, &["add", "-A"])
+        let add_out = deadline
+            .cmd(&wt.worktree_dir, &["add", "-A"])
             .map_err(|e| format!("failed to stage worktree changes: {e}"))?;
         if !add_out.status.success() {
             let stderr = String::from_utf8_lossy(&add_out.stderr).trim().to_owned();
@@ -646,22 +910,23 @@ pub fn merge_managed_worktree_with_title(
             Some(title) => format!("chore(muselink): {title}"),
             None => "chore(muselink): commit accepted task changes".to_owned(),
         };
-        let commit_out = git_cmd(
-            &wt.worktree_dir,
-            &[
-                "-c",
-                "user.name=MuseLink",
-                "-c",
-                "user.email=muselink@local",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "--no-verify",
-                "-m",
-                &commit_msg,
-            ],
-        )
-        .map_err(|e| format!("failed to commit worktree changes: {e}"))?;
+        let commit_out = deadline
+            .cmd(
+                &wt.worktree_dir,
+                &[
+                    "-c",
+                    "user.name=MuseLink",
+                    "-c",
+                    "user.email=muselink@local",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "--no-verify",
+                    "-m",
+                    &commit_msg,
+                ],
+            )
+            .map_err(|e| format!("failed to commit worktree changes: {e}"))?;
         if !commit_out.status.success() {
             let stderr = String::from_utf8_lossy(&commit_out.stderr)
                 .trim()
@@ -678,29 +943,55 @@ pub fn merge_managed_worktree_with_title(
     }
 
     let branch_ref = format!("refs/heads/{}", wt.branch);
-    let task_tip_oid =
-        git_stdout_trimmed(&wt.repo_root, &["rev-parse", "-q", "--verify", &branch_ref])
-            .ok_or_else(|| format!("task branch `{}` no longer exists", wt.branch))?;
+    let task_tip_oid = deadline
+        .text(&wt.repo_root, &["rev-parse", "-q", "--verify", &branch_ref])
+        .ok_or_else(|| format!("task branch `{}` no longer exists", wt.branch))?;
 
-    let out = git_cmd(&wt.repo_root, &["merge", "--no-edit", &wt.branch])
-        .map_err(|e| format!("failed to run git merge: {e}"))?;
+    let target_ref = format!("refs/heads/{current_branch}");
+    let check_target = |check_deadline: GitDeadline| {
+        let out = check_deadline
+            .cmd(
+                &wt.repo_root,
+                &["merge-base", "--is-ancestor", &task_tip_oid, &target_ref],
+            )
+            .ok()?;
+        match out.status.code() {
+            Some(0) => Some(true),
+            Some(1) => Some(false),
+            _ => None,
+        }
+    };
+    let out = match deadline.cmd(&wt.repo_root, &["merge", "--no-edit", &wt.branch]) {
+        Ok(out) => out,
+        Err(err) => {
+            let inspect = GitDeadline::after(5);
+            let pending = repo_has_in_progress_git_op(inspect, &wt.repo_root);
+            let included = check_target(inspect);
+            return Err(format!(
+                "git merge: {err}. Git operation in progress: {}. Task commit in target branch `{current_branch}`: {}. Check git status and verify the target before retrying",
+                observed(pending),
+                observed(included)
+            ));
+        }
+    };
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        let _ = git_cmd(&wt.repo_root, &["merge", "--abort"]);
-        return Err(
-            format!("git merge failed and was aborted: {stderr} {stdout}")
-                .trim()
-                .to_owned(),
-        );
+        let aborted = deadline
+            .cmd(&wt.repo_root, &["merge", "--abort"])
+            .is_ok_and(|o| o.status.success());
+        let action = if aborted {
+            "was aborted"
+        } else {
+            "could not confirm rollback, check git status"
+        };
+        return Err(format!("git merge failed and {action}: {stderr} {stdout}")
+            .trim()
+            .to_owned());
     }
 
-    let target_ref = format!("refs/heads/{current_branch}");
-    let merged_into_target = git_cmd(
-        &wt.repo_root,
-        &["merge-base", "--is-ancestor", &task_tip_oid, &target_ref],
-    )
-    .is_ok_and(|o| o.status.success());
+    let merged_into_target = check_target(deadline)
+        .ok_or("merge completed but target verification failed, check git status")?;
     if !merged_into_target {
         return Err(format!(
             "merge completed but task commit was not found in target branch `{current_branch}`"
@@ -711,14 +1002,59 @@ pub fn merge_managed_worktree_with_title(
 
 /// 丢弃并清理受管 Worktree 及临时任务分支。
 pub fn discard_managed_worktree(wt: &ManagedWorktreeState) -> Result<(), String> {
-    if let Some(wt_str) = wt.worktree_dir.to_str() {
-        let _ = git_cmd(&wt.repo_root, &["worktree", "remove", "--force", wt_str]);
+    let deadline = GitDeadline::after(90);
+    let path = &wt.worktree_dir;
+    let reference = format!("refs/heads/{}", wt.branch);
+    let present = || match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("cannot inspect worktree directory: {e}")),
+    };
+    let run = |args: &[&str]| -> Result<(), String> {
+        let op = args[..2].join(" ");
+        let out = deadline
+            .cmd(&wt.repo_root, args)
+            .map_err(|e| format!("git {op}: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git {op} failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
+    };
+    let task = path
+        .file_name()
+        .and_then(|id| id.to_str())
+        .ok_or("invalid worktree name")?;
+    if !path.is_absolute()
+        || path.parent().and_then(Path::file_name) != Some("worktrees".as_ref())
+        || wt.branch.strip_prefix("muselink/") != Some(task)
+        || !wt.effective_cwd.starts_with(path)
+        || reject_reparse_ancestors(path).is_err()
+    {
+        return Err("unsafe managed worktree directory or branch".into());
     }
-    if wt.worktree_dir.exists() {
-        let _ = std::fs::remove_dir_all(&wt.worktree_dir);
+    if present()? {
+        let wt_str = path.to_str().ok_or("non-utf8 worktree path")?;
+        // Only Git may remove its registered worktree. Never recursively delete
+        // an unknown residual directory, or drop its branch on removal failure.
+        run(&["worktree", "remove", "--force", "--", wt_str])?;
+        if present()? {
+            return Err("worktree directory remains after git worktree remove".into());
+        }
     }
-    let _ = git_cmd(&wt.repo_root, &["worktree", "prune"]);
-    let _ = git_cmd(&wt.repo_root, &["branch", "-D", &wt.branch]);
+    run(&["worktree", "prune"])?;
+    if ref_exists(deadline, &wt.repo_root, &reference)? {
+        run(&["branch", "-D", "--", &wt.branch])?;
+        if ref_exists(deadline, &wt.repo_root, &reference)? {
+            return Err(format!("branch {reference} remains after git branch -D"));
+        }
+    }
+    if present()? {
+        return Err("worktree directory remains after cleanup".into());
+    }
     Ok(())
 }
 
@@ -727,68 +1063,61 @@ pub fn export_unmerged_patch(wt: &ManagedWorktreeState) -> Option<String> {
     if wt.cleaned || !wt.worktree_dir.exists() {
         return None;
     }
+    let deadline = GitDeadline::after(45);
     let mut sections = Vec::new();
-
-    // 1. Commits on the task branch since base_commit.
     let range = format!("{}..HEAD", wt.base_commit);
-    if let Ok(out) = git_cmd(&wt.worktree_dir, &["format-patch", "--stdout", &range])
-        && out.status.success()
-    {
+    for (label, args) in [
+        (
+            format!("Unmerged Commits ({range})"),
+            &["format-patch", "--stdout", &range][..],
+        ),
+        ("Uncommitted Tracked Diff".into(), &["diff", "HEAD"][..]),
+        (
+            "Untracked Files in Worktree".into(),
+            &["ls-files", "--others", "--exclude-standard"][..],
+        ),
+    ] {
+        let out = deadline.cmd(&wt.worktree_dir, args).ok()?;
+        if !out.status.success() {
+            return None;
+        }
         let text = String::from_utf8_lossy(&out.stdout);
         if !text.trim().is_empty() {
-            sections.push(format!("# === Unmerged Commits ({range}) ===\n{text}"));
+            sections.push(format!("# === {label} ===\n{text}"));
         }
     }
+    (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
 
-    // 2. Uncommitted tracked changes in the worktree.
-    if let Ok(out) = git_cmd(&wt.worktree_dir, &["diff", "HEAD"])
-        && out.status.success()
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
-        if !text.trim().is_empty() {
-            sections.push(format!("# === Uncommitted Tracked Diff ===\n{text}"));
-        }
-    }
-
-    // 3. Note any untracked files (names only, to keep patch small).
-    if let Ok(out) = git_cmd(
-        &wt.worktree_dir,
-        &["ls-files", "--others", "--exclude-standard"],
-    ) && out.status.success()
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
-        if !text.trim().is_empty() {
-            sections.push(format!("# === Untracked Files in Worktree ===\n{text}"));
-        }
-    }
-
-    if sections.is_empty() {
-        None
-    } else {
-        Some(sections.join("\n\n"))
+fn observed(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
     }
 }
 
-fn repo_has_in_progress_git_op(repo_root: &Path) -> bool {
-    let Some(git_dir_raw) = git_stdout_trimmed(repo_root, &["rev-parse", "--git-dir"]) else {
-        return false;
-    };
+fn repo_has_in_progress_git_op(deadline: GitDeadline, repo_root: &Path) -> Option<bool> {
+    let git_dir_raw = deadline.text(repo_root, &["rev-parse", "--git-dir"])?;
     let p = PathBuf::from(&git_dir_raw);
     let git_dir = if p.is_absolute() {
         p
     } else {
         repo_root.join(p)
     };
-    [
+    for name in [
         "MERGE_HEAD",
         "REBASE_HEAD",
         "CHERRY_PICK_HEAD",
         "REVERT_HEAD",
         "rebase-merge",
         "rebase-apply",
-    ]
-    .iter()
-    .any(|name| git_dir.join(name).exists())
+    ] {
+        if git_dir.join(name).try_exists().ok()? {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// 检查受管 Worktree 的提交是否已通过外部手动合并（例如手动解冲突后提交）并入主仓库目标分支。
@@ -807,7 +1136,7 @@ pub fn is_worktree_branch_merged(
         return false;
     }
     // Main repository is mid-merge, mid-rebase, mid-cherry-pick, or mid-revert.
-    if repo_has_in_progress_git_op(&wt.repo_root) {
+    if repo_has_in_progress_git_op(GitDeadline::after(10), &wt.repo_root) != Some(false) {
         return false;
     }
     let worktree_branch_ref = format!("refs/heads/{}", wt.branch);
@@ -836,8 +1165,8 @@ pub fn is_worktree_branch_merged(
     };
     // Worktree still has uncommitted changes not yet merged back.
     if wt.worktree_dir.exists()
-        && let Ok(out) = git_cmd(&wt.worktree_dir, &["status", "--porcelain=v1"])
-        && (!out.status.success() || !String::from_utf8_lossy(&out.stdout).trim().is_empty())
+        && !git_cmd(&wt.worktree_dir, &["status", "--porcelain=v1"])
+            .is_ok_and(|out| out.status.success() && out.stdout.is_empty())
     {
         return false;
     }
@@ -849,7 +1178,7 @@ pub fn is_worktree_branch_merged(
             let oid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
             if oid.is_empty() { None } else { Some(oid) }
         }
-        _ => fallback_head_commit
+        Ok(out) if out.status.code() == Some(1) => fallback_head_commit
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .and_then(|oid| {
@@ -860,6 +1189,7 @@ pub fn is_worktree_branch_merged(
                     .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
                     .filter(|s| !s.is_empty())
             }),
+        _ => return false,
     };
     let Some(oid) = target_oid else {
         return false;
@@ -891,23 +1221,18 @@ pub fn worktree_has_unmerged_changes_checked(
         return false;
     }
     let range = format!("{}..HEAD", wt.base_commit);
-    if let Ok(out) = git_cmd(&wt.worktree_dir, &["rev-list", "--count", &range])
-        && out.status.success()
-        && String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .parse::<u64>()
-            .unwrap_or(0)
-            > 0
-    {
-        return true;
-    }
-    if let Ok(out) = git_cmd(&wt.worktree_dir, &["status", "--porcelain=v1"])
-        && out.status.success()
-        && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
-    {
-        return true;
-    }
-    false
+    let count = git_cmd(&wt.worktree_dir, &["rev-list", "--count", &range])
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<u64>()
+                .ok()
+        });
+    count != Some(0)
+        || !git_cmd(&wt.worktree_dir, &["status", "--porcelain=v1"])
+            .is_ok_and(|out| out.status.success() && out.stdout.is_empty())
 }
 
 fn is_sensitive_repo_path(path: &str) -> bool {
@@ -955,14 +1280,21 @@ pub fn collect_task_file_diffs(
     base_commit: Option<&str>,
     changed_files: &[String],
 ) -> Vec<TaskFileDiff> {
+    let deadline = GitDeadline::after(45);
     if !cwd.is_dir() || changed_files.is_empty() {
         return Vec::new();
     }
-    let repo_root = git_stdout_trimmed(cwd, &["rev-parse", "--show-toplevel"])
+    let Some(repo_root) = deadline
+        .text(cwd, &["rev-parse", "--show-toplevel"])
         .map(PathBuf::from)
-        .unwrap_or_else(|| cwd.to_path_buf());
+    else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     for raw_path in changed_files.iter().take(MAX_DIFF_FILES) {
+        if deadline.remaining().is_zero() {
+            break;
+        }
         let rel = raw_path.trim().trim_start_matches("./").replace('\\', "/");
         if rel.is_empty()
             || rel.contains('\0')
@@ -972,22 +1304,22 @@ pub fn collect_task_file_diffs(
             continue;
         }
         let diff_out = if let Some(base) = base_commit.filter(|b| !b.is_empty()) {
-            git_cmd(
+            deadline.cmd(
                 &repo_root,
                 &["diff", "--no-color", "--unified=3", base, "--", &rel],
             )
         } else {
-            git_cmd(
+            deadline.cmd(
                 &repo_root,
                 &["diff", "--no-color", "--unified=3", "HEAD", "--", &rel],
             )
         };
 
-        let raw_patch = diff_out
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
+        let Ok(diff) = diff_out else { continue };
+        if !diff.status.success() {
+            continue;
+        }
+        let raw_patch = String::from_utf8_lossy(&diff.stdout);
 
         if !raw_patch.trim().is_empty() {
             let (patch, truncated) = truncate_utf8_bytes(&raw_patch, MAX_DIFF_FILE_BYTES);
@@ -1089,4 +1421,365 @@ pub fn collect_task_file_diffs(
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+
+    struct Fixture(PathBuf);
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("muse-git-{}", crate::core::token::generate()));
+            fs::create_dir(&dir).unwrap();
+            fs::create_dir_all(dir.join(".git/refs/heads")).unwrap();
+            fs::create_dir(dir.join(".git/objects")).unwrap();
+            fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+            Self(dir)
+        }
+
+        fn worktree(&self) -> ManagedWorktreeState {
+            let dir = self.0.join("worktrees/demo");
+            ManagedWorktreeState {
+                repo_root: self.0.clone(),
+                effective_cwd: dir.clone(),
+                worktree_dir: dir,
+                branch: "muselink/demo".into(),
+                base_commit: "abc123".into(),
+                target_branch: Some("main".into()),
+                merged: false,
+                cleaned: false,
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            FAKE_GIT.set(None);
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    // Re-enter just this test as a portable fake executable, without a shell
+    // or process-wide environment changes in the parent test runner.
+    fn helper(dir: &Path, mode: &str) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.current_dir(dir)
+            .args([
+                "--exact",
+                "core::agent_tasks::git_ops::tests::fake_git_process",
+                "--nocapture",
+            ])
+            .env("MUSE_TEST_GIT_MODE", mode);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        cmd
+    }
+
+    #[test]
+    fn fake_git_process() {
+        let Ok(mode) = std::env::var("MUSE_TEST_GIT_MODE") else {
+            return;
+        };
+        assert_eq!(std::env::var("GIT_TERMINAL_PROMPT").unwrap(), "0");
+        assert_eq!(std::env::var("GCM_INTERACTIVE").unwrap(), "never");
+        match mode.as_str() {
+            "nonzero" => std::process::exit(7),
+            "flood" => {
+                let stderr = thread::spawn(|| {
+                    io::stderr()
+                        .write_all(&vec![b'e'; PATCH_LIMIT + 1])
+                        .unwrap()
+                });
+                io::stdout()
+                    .write_all(&vec![b'o'; PATCH_LIMIT + 1])
+                    .unwrap();
+                stderr.join().unwrap();
+                return;
+            }
+            "leader" | "child" | "grandchild" => {
+                fs::write(&mode, std::process::id().to_string()).unwrap();
+                if mode != "grandchild" {
+                    let next = if mode == "leader" {
+                        "child"
+                    } else {
+                        "grandchild"
+                    };
+                    helper(Path::new("."), next).status().unwrap();
+                    return;
+                }
+            }
+            "merge" => fs::write(".git/MERGE_HEAD", "demo").unwrap(),
+            "add" => fs::create_dir_all("worktrees/demo").unwrap(),
+            "sleep" => {}
+            _ => panic!("unexpected helper mode"),
+        }
+        thread::sleep(Duration::from_secs(15));
+    }
+
+    #[cfg(windows)]
+    fn alive(pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, GetLastError};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: query-only handle for the fixture PID, closed exactly once.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                assert_eq!(GetLastError(), ERROR_INVALID_PARAMETER);
+                return false;
+            }
+            let mut code = 0;
+            let ok = GetExitCodeProcess(handle, &mut code);
+            CloseHandle(handle);
+            assert_ne!(ok, 0);
+            code == 259
+        }
+    }
+
+    #[cfg(unix)]
+    fn alive(pid: u32) -> bool {
+        // SAFETY: signal zero only tests for the process.
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+
+    #[test]
+    fn git_timeout_reaps_process_tree_and_respects_deadline() {
+        let dir = Fixture::new();
+        FAKE_GIT.set(Some(|cwd, _| {
+            TestGit::Command(helper(cwd, "leader"), Duration::from_secs(5))
+        }));
+        let start = Instant::now();
+        let expired = GitDeadline(start).cmd(&dir.0, &["status"]).unwrap_err();
+        assert_eq!(expired.kind(), io::ErrorKind::TimedOut);
+        assert!(!dir.0.join("leader").exists());
+        let error = GitDeadline::after(2).cmd(&dir.0, &["status"]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(4));
+        for name in ["leader", "child", "grandchild"] {
+            let pid = fs::read_to_string(dir.0.join(name))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let end = Instant::now() + Duration::from_secs(2);
+            while alive(pid) && Instant::now() < end {
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!alive(pid), "{name} survived");
+        }
+    }
+
+    fn reply(code: i32, text: &str) -> TestGit {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+        #[cfg(unix)]
+        let code = code << 8;
+        TestGit::Output(Output {
+            status: std::process::ExitStatus::from_raw(code as _),
+            stdout: text.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        })
+    }
+
+    fn hang(cwd: &Path, mode: &str) -> TestGit {
+        TestGit::Command(helper(cwd, mode), Duration::from_millis(800))
+    }
+
+    #[test]
+    fn git_caps_both_pipes_and_rejects_incomplete_evidence_and_patch() {
+        let dir = Fixture::new();
+        let end = || Instant::now() + Duration::from_secs(5);
+        assert!(matches!(
+            run_git_bounded(Command::new(dir.0.join("missing")), end(), OUTPUT_LIMIT),
+            GitRun::SpawnFailed(_)
+        ));
+        assert!(
+            matches!(run_git_bounded(helper(&dir.0, "nonzero"), end(), OUTPUT_LIMIT),
+            GitRun::NonZero(data) if data.output.status.code() == Some(7))
+        );
+        let result = run_git_bounded(
+            helper(&dir.0, "flood"),
+            Instant::now() + Duration::from_secs(5),
+            OUTPUT_LIMIT,
+        );
+        let GitRun::Success(data) = result else {
+            panic!("{result:?}")
+        };
+        assert!(data.stdout_truncated && data.stderr_truncated);
+        assert_eq!(data.output.stdout.len(), OUTPUT_LIMIT);
+        assert_eq!(data.output.stderr.len(), OUTPUT_LIMIT);
+        FAKE_GIT.set(Some(|cwd, args| match args {
+            ["status", ..] | ["diff", "HEAD"] => {
+                TestGit::Command(helper(cwd, "flood"), Duration::from_secs(5))
+            }
+            ["rev-parse", ..] | ["format-patch", ..] => reply(0, "demo"),
+            _ => reply(0, ""),
+        }));
+        let base = GitBaseline {
+            git_available: true,
+            base_commit: Some("base".into()),
+            ..Default::default()
+        };
+        let evidence = collect_git_evidence(&dir.0, WorkspaceMode::Inplace, &base, &[], &[]);
+        assert!(evidence.git_available && !evidence.collection_complete);
+        let wt = dir.worktree();
+        fs::create_dir_all(&wt.worktree_dir).unwrap();
+        assert!(export_unmerged_patch(&wt).is_none());
+        FAKE_GIT.set(Some(|cwd, args| match args {
+            ["format-patch", ..] => hang(cwd, "sleep"),
+            _ => reply(0, "partial"),
+        }));
+        assert!(export_unmerged_patch(&wt).is_none());
+        // Non-UTF-8 diff bytes (e.g. GBK/Shift-JIS source files) must remain exportable lossily.
+        FAKE_GIT.set(Some(|_, args| match args {
+            ["diff", "HEAD"] => {
+                #[cfg(unix)]
+                use std::os::unix::process::ExitStatusExt;
+                #[cfg(windows)]
+                use std::os::windows::process::ExitStatusExt;
+                TestGit::Output(Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: b"diff --git a/gbk.txt b/gbk.txt\n+\xD6\xD0\xCE\xC4\n".to_vec(),
+                    stderr: Vec::new(),
+                })
+            }
+            _ => reply(0, ""),
+        }));
+        let non_utf8_patch = export_unmerged_patch(&wt).unwrap();
+        assert!(non_utf8_patch.contains("diff --git a/gbk.txt b/gbk.txt"));
+    }
+
+    #[test]
+    fn failed_empty_repo_check_cannot_certify_evidence() {
+        let dir = Fixture::new();
+        FAKE_GIT.set(Some(|_, args| match args {
+            ["symbolic-ref", ..] => reply(0, "refs/heads/main"),
+            ["show-ref", ..] => reply(128, ""),
+            ["rev-parse", ..] => reply(0, "demo"),
+            _ => reply(0, ""),
+        }));
+        let base = GitBaseline {
+            git_available: true,
+            ..Default::default()
+        };
+        let evidence = collect_git_evidence(&dir.0, WorkspaceMode::Inplace, &base, &[], &[]);
+        assert!(!evidence.collection_complete);
+    }
+
+    #[test]
+    fn git_probe_and_add_timeouts_never_fall_back() {
+        let dir = Fixture::new();
+        let wt = dir.worktree();
+        let create = || create_managed_worktree(&dir.0, &wt.worktree_dir, &wt.branch);
+        FAKE_GIT.set(Some(|cwd, _| hang(cwd, "sleep")));
+        assert!(matches!(create(), Err(WorktreeCreateError::Failed(e)) if e.contains("timed out")));
+        FAKE_GIT.set(Some(|cwd, args| match args {
+            ["rev-parse", "--show-toplevel"] => reply(0, cwd.to_str().unwrap()),
+            ["rev-parse", ..] => reply(0, "abc123"),
+            ["symbolic-ref", ..] => reply(0, "main"),
+            ["worktree", "add", ..] => hang(cwd, "add"),
+            ["show-ref", ..] => reply(0, ""),
+            _ => panic!("unexpected cleanup: {args:?}"),
+        }));
+        let Err(WorktreeCreateError::Failed(e)) = create() else {
+            panic!("expected failure")
+        };
+        assert!(
+            e.contains("timed out")
+                && e.contains("Directory present: yes")
+                && e.contains("branch registered: yes"),
+            "{e}"
+        );
+        assert!(wt.worktree_dir.is_dir());
+    }
+
+    #[test]
+    fn git_drift_failure_and_discard_residue_are_visible() {
+        let dir = Fixture::new();
+        let wt = dir.worktree();
+        FAKE_GIT.set(Some(|cwd, _| hang(cwd, "sleep")));
+        let base = GitBaseline {
+            source_preexisting_dirty_files: Some(vec![]),
+            ..Default::default()
+        };
+        let mut evidence = GitEvidence {
+            workspace_mode: WorkspaceMode::ManagedWorktree,
+            collection_complete: true,
+            ..Default::default()
+        };
+        check_managed_source_repo_drift(&mut evidence, &dir.0, &base);
+        assert!(!evidence.collection_complete);
+        FAKE_GIT.set(Some(|_, _| reply(0, "")));
+        assert!(
+            discard_managed_worktree(&wt)
+                .unwrap_err()
+                .contains("branch refs/heads/muselink/demo remains")
+        );
+        FAKE_GIT.set(Some(|_, args| match args {
+            ["show-ref", ..] => reply(1, ""),
+            ["worktree", "prune"] => reply(0, ""),
+            _ => panic!("unexpected deletion: {args:?}"),
+        }));
+        discard_managed_worktree(&wt).unwrap();
+        fs::create_dir_all(&wt.worktree_dir).unwrap();
+        fs::write(wt.worktree_dir.join("keep"), "demo").unwrap();
+        FAKE_GIT.set(Some(|_, _| reply(0, "")));
+        assert!(
+            discard_managed_worktree(&wt)
+                .unwrap_err()
+                .contains("directory remains")
+        );
+        assert!(wt.worktree_dir.join("keep").exists());
+    }
+
+    #[test]
+    fn git_merge_timeout_rechecks_operation_and_target_without_rollback() {
+        let dir = Fixture::new();
+        let wt = dir.worktree();
+        fs::create_dir_all(&wt.worktree_dir).unwrap();
+        fs::write(dir.0.join(".git/index.lock"), "keep").unwrap();
+        FAKE_GIT.set(Some(|cwd, args| match args {
+            ["rev-parse", "--git-dir"] => reply(0, ".git"),
+            ["symbolic-ref", ..] => reply(0, "main"),
+            ["status", ..] => reply(0, ""),
+            ["rev-parse", ..] => reply(0, "tip"),
+            ["merge", "--no-edit", ..] if cwd.join("included").exists() => hang(cwd, "sleep"),
+            ["merge", "--no-edit", ..] => hang(cwd, "merge"),
+            ["merge-base", "--is-ancestor", "tip", "refs/heads/main"] => {
+                reply(i32::from(!cwd.join("included").exists()), "")
+            }
+            _ => panic!("unexpected operation: {args:?}"),
+        }));
+        let merge = || merge_managed_worktree_with_title(&wt, None).unwrap_err();
+        let pending = merge();
+        assert!(
+            pending.contains("timed out")
+                && pending.contains("in progress: yes")
+                && pending.contains("main`: no"),
+            "{pending}"
+        );
+        fs::remove_file(dir.0.join(".git/MERGE_HEAD")).unwrap();
+        fs::write(dir.0.join("included"), "tip").unwrap();
+        let included = merge();
+        assert!(
+            included.contains("timed out")
+                && included.contains("in progress: no")
+                && included.contains("main`: yes"),
+            "{included}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.0.join(".git/index.lock")).unwrap(),
+            "keep"
+        );
+    }
 }

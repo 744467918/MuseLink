@@ -876,7 +876,11 @@ struct ActiveRun {
     cancelled_before_spawn: bool,
 }
 
+type LocalDiagnostic = Arc<dyn Fn(&str) + Send + Sync>;
+
 struct RunnerInner {
+    custom_paths_gen: u64,
+    local_diagnostic: Option<LocalDiagnostic>,
     custom_paths: BTreeMap<LocalCliTool, String>,
     detected_cache: Option<Vec<DetectedCliTool>>,
     runs: HashMap<String, CliRunView>,
@@ -891,6 +895,8 @@ struct CachedAgyModels {
 }
 
 pub(crate) struct CliRunner {
+    #[cfg(test)]
+    before_probe: Option<Arc<dyn Fn() + Send + Sync>>,
     inner: Arc<Mutex<RunnerInner>>,
     on_change: Arc<dyn Fn() + Send + Sync>,
     on_finished: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
@@ -909,7 +915,11 @@ impl CliRunner {
         on_change: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         Self {
+            #[cfg(test)]
+            before_probe: None,
             inner: Arc::new(Mutex::new(RunnerInner {
+                custom_paths_gen: 0,
+                local_diagnostic: None,
                 custom_paths,
                 detected_cache: None,
                 runs: HashMap::new(),
@@ -941,8 +951,35 @@ impl CliRunner {
         *self.is_still_unclaimed.lock().unwrap() = Some(cb);
     }
 
+    pub(crate) fn set_local_diagnostic(&self, cb: LocalDiagnostic) {
+        self.inner.lock().unwrap().local_diagnostic = Some(cb);
+    }
+
     pub(crate) fn set_secret_protector(&self, cb: SecretProtectFn) {
         *self.protect_secret.lock().unwrap() = Some(cb);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_for_test(&self, ledger: Ledger, id: &str, run: Execution) {
+        self.inner.lock().unwrap().active.insert(
+            id.into(),
+            ActiveRun {
+                cancel_tx: None,
+                cancelled_before_spawn: false,
+            },
+        );
+        finish_run(
+            &ledger,
+            run,
+            &self.inner,
+            &self.on_change,
+            &self.on_finished,
+            id,
+            "exited",
+            Some(0),
+            None,
+            None,
+        );
     }
 
     #[cfg(test)]
@@ -1034,61 +1071,75 @@ impl CliRunner {
             .collect()
     }
 
-    pub(crate) fn detected_tools(&self) -> Vec<DetectedCliTool> {
-        let custom_paths = {
-            let guard = self.inner.lock().unwrap();
-            if let Some(ref tools) = guard.detected_cache {
-                return tools.clone();
-            }
-            guard.custom_paths.clone()
-        };
-        let fresh = probe_all_tools(&custom_paths);
-        let mut guard = self.inner.lock().unwrap();
-        if guard.custom_paths == custom_paths {
-            guard.detected_cache = Some(fresh.clone());
-            return fresh;
+    fn probe(&self, paths: &BTreeMap<LocalCliTool, String>) -> Vec<DetectedCliTool> {
+        #[cfg(test)]
+        if let Some(hook) = &self.before_probe {
+            hook();
         }
-        let latest = probe_all_tools(&guard.custom_paths);
-        guard.detected_cache = Some(latest.clone());
-        latest
+        probe_all_tools(paths)
+    }
+
+    fn probe_tools_unlocked(&self, force_refresh: bool) -> Vec<DetectedCliTool> {
+        for attempt in 0..3 {
+            let (paths, generation) = {
+                let guard = self.inner.lock().unwrap();
+                if !force_refresh && let Some(tools) = &guard.detected_cache {
+                    return tools.clone();
+                }
+                (guard.custom_paths.clone(), guard.custom_paths_gen)
+            };
+            let fresh = self.probe(&paths);
+            let mut guard = self.inner.lock().unwrap();
+            if generation == guard.custom_paths_gen {
+                guard.detected_cache = Some(fresh.clone());
+                return fresh;
+            }
+            if attempt == 2 {
+                return fresh;
+            }
+        }
+        unreachable!()
+    }
+
+    pub(crate) fn detected_tools(&self) -> Vec<DetectedCliTool> {
+        self.probe_tools_unlocked(false)
     }
 
     pub(crate) fn refresh_detected_tools(&self) -> Vec<DetectedCliTool> {
-        let custom_paths = self.inner.lock().unwrap().custom_paths.clone();
-        let fresh = probe_all_tools(&custom_paths);
-        let mut guard = self.inner.lock().unwrap();
-        let final_tools = if guard.custom_paths == custom_paths {
-            fresh
-        } else {
-            probe_all_tools(&guard.custom_paths)
-        };
-        guard.detected_cache = Some(final_tools.clone());
-        drop(guard);
-        {
-            let mut cache = self.agy_models_cache.lock().unwrap();
-            self.agy_models_gen.fetch_add(1, Ordering::SeqCst);
-            *cache = None;
-        }
-        (self.on_change)();
-        final_tools
+        let tools = self.probe_tools_unlocked(true);
+        self.invalidate_models();
+        tools
     }
 
     pub(crate) fn set_custom_paths(
         &self,
         custom_paths: BTreeMap<LocalCliTool, String>,
     ) -> Vec<DetectedCliTool> {
-        let fresh = probe_all_tools(&custom_paths);
-        let mut guard = self.inner.lock().unwrap();
-        guard.custom_paths = custom_paths;
-        guard.detected_cache = Some(fresh.clone());
-        drop(guard);
+        let generation = {
+            let mut guard = self.inner.lock().unwrap();
+            guard.custom_paths_gen += 1;
+            guard.custom_paths = custom_paths.clone();
+            guard.detected_cache = None;
+            guard.custom_paths_gen
+        };
+        let fresh = self.probe(&custom_paths);
+        {
+            let mut guard = self.inner.lock().unwrap();
+            if guard.custom_paths_gen == generation {
+                guard.detected_cache = Some(fresh.clone());
+            }
+        }
+        self.invalidate_models();
+        fresh
+    }
+
+    fn invalidate_models(&self) {
         {
             let mut cache = self.agy_models_cache.lock().unwrap();
             self.agy_models_gen.fetch_add(1, Ordering::SeqCst);
             *cache = None;
         }
         (self.on_change)();
-        fresh
     }
 
     pub(crate) fn snapshot(
@@ -1446,9 +1497,7 @@ impl CliRunner {
         }
 
         let execution = Execution::new(tool, selection, &cwd, &extra_env, &invocation.args);
-        if let Some(runtime) = ledger.upgrade() {
-            runtime.record_execution(&task_id, execution.clone());
-        }
+        record_local_execution(&ledger, &inner, &task_id, execution.clone());
         let prompt = if ledger.strong_count() > 0 {
             format!(
                 "{prompt}\n- Include cli_run_id \"{}\" in muselink_claim_task for this launch.",
@@ -2055,6 +2104,22 @@ async fn run_managed_cli(
     }
 }
 
+fn record_local_execution(
+    ledger: &Ledger,
+    inner: &Mutex<RunnerInner>,
+    task_id: &str,
+    execution: Execution,
+) {
+    if let Some(runtime) = ledger.upgrade()
+        && let Err(summary) = runtime.record_execution(task_id, execution)
+    {
+        let diagnostic = inner.lock().unwrap().local_diagnostic.clone();
+        if let Some(log) = diagnostic {
+            log(&summary);
+        }
+    }
+}
+
 fn finish_run(
     ledger: &Ledger,
     mut execution: Execution,
@@ -2067,11 +2132,9 @@ fn finish_run(
     output_tail: Option<String>,
     error: Option<String>,
 ) {
-    if let Some(runtime) = ledger.upgrade() {
-        execution.finished_at = Some(now_iso());
-        execution.outcome = state.into();
-        runtime.record_execution(task_id, execution);
-    }
+    execution.finished_at = Some(now_iso());
+    execution.outcome = state.into();
+    record_local_execution(ledger, inner, task_id, execution);
     {
         let mut guard = inner.lock().unwrap();
         guard.active.remove(task_id);
@@ -2093,6 +2156,51 @@ fn finish_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_probe_cannot_block_or_replace_new_paths() {
+        use std::sync::mpsc;
+        for operation in ["cached", "refresh", "set"] {
+            let paths = |name: &str| BTreeMap::from([(LocalCliTool::Codex, name.to_owned())]);
+            let mut runner = CliRunner::new(paths("demo-old"), Arc::new(|| {}));
+            let (started, ready) = mpsc::channel();
+            let (resume, wait) = mpsc::channel();
+            let wait = Mutex::new(wait);
+            let first = std::sync::atomic::AtomicBool::new(true);
+            let inner = runner.inner.clone();
+            runner.before_probe = Some(Arc::new(move || {
+                if first.swap(false, Ordering::SeqCst) {
+                    assert!(inner.try_lock().is_ok());
+                    started.send(()).unwrap();
+                    wait.lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap();
+                }
+            }));
+            let runner = Arc::new(runner);
+            let slow = runner.clone();
+            let worker = std::thread::spawn(move || match operation {
+                "cached" => slow.detected_tools(),
+                "refresh" => slow.refresh_detected_tools(),
+                _ => slow.set_custom_paths(paths("demo-old")),
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            runner.set_custom_paths(paths("demo-new"));
+            resume.send(()).unwrap();
+            worker.join().unwrap();
+            let guard = runner.inner.lock().unwrap();
+            assert_eq!(guard.custom_paths, paths("demo-new"));
+            let cached = guard
+                .detected_cache
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|t| t.tool == LocalCliTool::Codex)
+                .unwrap();
+            assert_eq!(cached.custom_path.as_deref(), Some("demo-new"));
+        }
+    }
 
     #[test]
     fn managed_model_args_preserve_stdin_and_permissions() {

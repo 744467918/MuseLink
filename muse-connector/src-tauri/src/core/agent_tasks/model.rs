@@ -1481,3 +1481,93 @@ pub(crate) fn clean_context_pointers(items: Vec<ContextPointer>) -> Vec<ContextP
     }
     out
 }
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+    use serde_json::json;
+
+    const SPEC: &str = r#"{
+        "title":"Demo","goal":"Review sample","root":"demo","cwd":"repo",
+        "acceptance_criteria":["ok"],"out_of_scope":["docs"],"scope_paths":["src"],
+        "context_refs":["src/lib.rs"],"instructions":"Read sample","require_plan_review":true,
+        "workspace_mode":"managed_worktree","space":"demo","parent_task_id":"demo-parent",
+        "depends_on":["demo-parent"],"timeout_sec":600,"max_revisions":2,"idempotency_key":"demo-key"
+    }"#;
+    const HASH: &str = "sha256-330243745ae0ba99f2acfd810066205763358b3e30ce8488a9cbce55418f06fd";
+
+    #[test]
+    fn v073_approval_hash() {
+        let spec: TaskSpec = serde_json::from_str(SPEC).unwrap();
+        assert_eq!(spec.compute_hash(), HASH);
+        assert_eq!(
+            serde_json::to_value(spec).unwrap(),
+            serde_json::from_str::<Value>(SPEC).unwrap()
+        );
+    }
+
+    #[test]
+    fn v073_task_space_and_records_round_trip() {
+        let ts = "2026-01-01T00:00:00Z";
+        let space = json!({"space_id":"s1","name":"demo","description":"sample",
+            "default_root":"demo","default_cwd_rel":"repo","archived":false,
+            "created_at":ts,"updated_at":ts});
+        let parsed: TaskSpace = serde_json::from_value(space.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), space);
+
+        for (status, archived) in [
+            ("awaiting_approval", false),
+            ("queued", false),
+            ("claimed", false),
+            ("planning", false),
+            ("running", false),
+            ("awaiting_review", false),
+            ("completed", false),
+            ("awaiting_muse_ack", false),
+            ("completed", true),
+        ] {
+            let mut sample = json!({
+                "task_id":"demo-task","space_id":"s1","token_id":"demo-token-hash",
+                "token_label":"demo","spec":serde_json::from_str::<Value>(SPEC).unwrap(),
+                "spec_hash":HASH,"status":status,"archived":archived,
+                "workspace_mode":"managed_worktree","source_cwd":"/demo/repo",
+                "effective_cwd":"/demo/repo","revision":1,"event_seq":5,
+                "last_change_seq":9,"handoff_count":0,"max_handoffs":3,
+                "host_restarted_stale":false,"dependency_override":false,
+                "direction":if status == "awaiting_muse_ack" {"agent_to_muse"} else {"muse_to_agent"},
+                "from":null,"to":null,"messages":[],"muse_ack_note":null,"muse_acked_at":null,
+                "inherited_from_task_id":null,"clarifications":[],"revisions":[],
+                "created_at":ts,"updated_at":ts
+            });
+            if archived {
+                sample["archived_at"] = json!(ts);
+            }
+            if status == "completed" {
+                sample["effective_cwd"] = json!("/demo/worktrees/demo-task");
+                sample["managed_worktree"] = json!({
+                    "repo_root":"/demo/repo","worktree_dir":"/demo/worktrees/demo-task",
+                    "effective_cwd":"/demo/worktrees/demo-task","branch":"muselink/demo-task",
+                    "base_commit":"0123456789ab","target_branch":"main","merged":false,"cleaned":false
+                });
+                sample["handoff_count"] = json!(1);
+                sample["previous_attempt"] = json!({
+                    "worker":null,"reason":"handoff","progress_summary":"sample","auto_drafted":false,
+                    "released_by":"demo","released_at":ts,"changed_files":["src/lib.rs"],
+                    "diff_stat":"one file","worktree_preserved":true
+                });
+                sample["cli_executions"] = json!([{
+                    "run_id":"demo-run","tool":"codex","started_at":ts,"finished_at":ts,
+                    "outcome":"exited","requested":"demo-model","source":"once",
+                    "requested_effort":"high","configured":null,"reported":["demo-model"],
+                    "reported_effort":"high","claimed":true,"worker_id":"demo-worker","handoff":1
+                }]);
+            }
+            let task: TaskRecord = serde_json::from_value(sample.clone()).unwrap();
+            assert_eq!(task.spec.compute_hash(), task.spec_hash);
+            let saved = serde_json::to_value(task).unwrap();
+            assert_eq!(saved, sample, "{status}");
+            let reloaded: TaskRecord = serde_json::from_value(saved).unwrap();
+            assert_eq!(serde_json::to_value(reloaded).unwrap(), sample);
+        }
+    }
+}

@@ -206,7 +206,11 @@ pub struct ServiceController {
     remote_approval: Arc<RemoteApprovalRuntime>,
     connection_switch: Arc<ConnectionSwitchRuntime>,
     access_update: Mutex<()>,
+    // Lock order: cli_path_save_lock (if needed) -> desktop_save_lock -> desktop.
     cli_path_save_lock: Mutex<()>,
+    desktop_save_lock: std::sync::Mutex<()>,
+    #[cfg(test)]
+    before_desktop_save: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     auto_dispatch_lock: std::sync::Mutex<()>,
     desktop: RwLock<DesktopState>,
     runtime: Mutex<Runtime>,
@@ -482,6 +486,10 @@ impl ServiceController {
                 status_for_cli.send_modify(|_| {});
             }),
         ));
+        let local_logs = logs.clone();
+        cli_runner.set_local_diagnostic(Arc::new(move |summary| {
+            local_logs.runtime_event(RuntimeLogCategory::Internal, "warning", summary);
+        }));
         let controller = Arc::new(Self {
             profile,
             api,
@@ -497,6 +505,9 @@ impl ServiceController {
             connection_switch: ConnectionSwitchRuntime::new(),
             access_update: Mutex::new(()),
             cli_path_save_lock: Mutex::new(()),
+            desktop_save_lock: std::sync::Mutex::new(()),
+            #[cfg(test)]
+            before_desktop_save: std::sync::OnceLock::new(),
             auto_dispatch_lock: std::sync::Mutex::new(()),
             desktop: RwLock::new(desktop),
             runtime: Mutex::new(Runtime {
@@ -2619,17 +2630,25 @@ impl ServiceController {
         );
         result.map(|_| ())
     }
+    fn persist_desktop(&self, next: &DesktopState) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(hook) = self.before_desktop_save.get() {
+            hook();
+        }
+        self.profile.save_desktop(next)
+    }
+
     fn update_desktop(
         &self,
         update: impl FnOnce(&mut DesktopState) -> Result<bool, String>,
     ) -> Result<bool, String> {
-        let mut current = self.desktop.write().unwrap();
-        let mut next = current.clone();
+        let _writer = self.desktop_save_lock.lock().unwrap();
+        let mut next = self.desktop_state();
         if !update(&mut next)? {
             return Ok(false);
         }
-        self.profile.save_desktop(&next)?;
-        *current = next;
+        self.persist_desktop(&next)?;
+        *self.desktop.write().unwrap() = next;
         Ok(true)
     }
     pub async fn toggle(&self, enable: bool) -> Result<TunnelStatus, String> {
@@ -2657,9 +2676,11 @@ impl ServiceController {
         } else {
             // 即便磁盘失败也先停止服务，界面明确提示暂停偏好未保存。
             let save = {
-                let mut state = self.desktop.write().unwrap();
-                state.desired_enabled = false;
-                self.profile.save_desktop(&state)
+                let _writer = self.desktop_save_lock.lock().unwrap();
+                let mut next = self.desktop_state();
+                next.desired_enabled = false;
+                self.desktop.write().unwrap().desired_enabled = false;
+                self.persist_desktop(&next)
             };
             let stopped = self.stop_locked(&mut runtime).await;
             save?;
@@ -3252,9 +3273,9 @@ impl ServiceController {
         let current_detected = self.cli_runner.detected_tools();
         let (saved_paths, should_dispatch) =
             {
-                let mut current = self.desktop.write().unwrap();
-                let old_paths = current.agent_task_cli_paths.clone();
-                let mut next = current.clone();
+                let _writer = self.desktop_save_lock.lock().unwrap();
+                let mut next = self.desktop_state();
+                let old_paths = next.agent_task_cli_paths.clone();
                 if let Some(ref custom) = trimmed {
                     next.agent_task_cli_paths.insert(tool, custom.clone());
                 } else {
@@ -3269,7 +3290,7 @@ impl ServiceController {
                     &current_detected,
                 ));
                 self.access.apply_cli_write_protection(transition_paths);
-                if let Err(err) = self.profile.save_desktop(&next) {
+                if let Err(err) = self.persist_desktop(&next) {
                     self.access.apply_cli_write_protection(
                         protected_cli_write_paths_with_detected(&old_paths, &current_detected),
                     );
@@ -3277,7 +3298,7 @@ impl ServiceController {
                 }
                 let should_dispatch =
                     next.agent_task_auto_run_enabled && next.agent_task_auto_run_tool == Some(tool);
-                *current = next;
+                *self.desktop.write().unwrap() = next;
                 (saved_paths, should_dispatch)
             };
         let tools = self.cli_runner.set_custom_paths(saved_paths.clone());
@@ -3317,6 +3338,8 @@ impl ServiceController {
 
     pub fn refresh_local_cli_tools(&self) -> Vec<DetectedCliTool> {
         let tools = self.cli_runner.refresh_detected_tools();
+        // A concurrent refresh must not narrow the transition union during a path save.
+        let _writer = self.desktop_save_lock.lock().unwrap();
         let saved_paths = self.desktop_state().agent_task_cli_paths;
         self.access
             .apply_cli_write_protection(protected_cli_write_paths_with_detected(
@@ -5114,6 +5137,90 @@ mod tests {
             onboarding_qa: false,
         }
     }
+    #[tokio::test]
+    async fn desktop_saves_serialize_without_blocking_readers() {
+        use std::sync::mpsc;
+        let profile = profile();
+        profile.initialize_development().unwrap();
+        let mut initial = profile.load_desktop().unwrap();
+        initial
+            .agent_task_cli_paths
+            .insert(LocalCliTool::Claude, "/demo/bin/claude".into());
+        initial.device_name = "before".into();
+        profile.save_desktop(&initial).unwrap();
+        let ctrl = ServiceController::open_inner(profile.clone(), Some(0));
+
+        let (entered, ready) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let wait = std::sync::Mutex::new(wait);
+        let first = AtomicBool::new(true);
+        assert!(
+            ctrl.before_desktop_save
+                .set(Box::new(move || {
+                    if first.swap(false, Ordering::SeqCst) {
+                        entered.send(()).unwrap();
+                        wait.lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(15))
+                            .unwrap();
+                    }
+                }))
+                .is_ok()
+        );
+
+        let writer = ctrl.clone();
+        let clear = tauri::async_runtime::spawn(async move {
+            writer
+                .set_agent_task_cli_path(LocalCliTool::Claude, None)
+                .await
+                .unwrap()
+        });
+        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(ctrl.desktop_save_lock.try_lock().is_err());
+        let other = ctrl.clone();
+        let (attempt, started) = mpsc::channel();
+        let update = std::thread::spawn(move || {
+            attempt.send(()).unwrap();
+            other
+                .update_desktop(|state| {
+                    state.device_name = "after".into();
+                    Ok(true)
+                })
+                .unwrap()
+        });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let reader = ctrl.clone();
+        let (sent, read) = mpsc::channel();
+        let reads = std::thread::spawn(move || {
+            for _ in 0..1000 {
+                let state = reader.desktop_state();
+                assert_eq!(state.device_name, "before");
+                assert!(
+                    state
+                        .agent_task_cli_paths
+                        .contains_key(&LocalCliTool::Claude)
+                );
+            }
+            sent.send(()).unwrap();
+        });
+        read.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!update.is_finished());
+        resume.send(()).unwrap();
+        reads.join().unwrap();
+        clear.await.unwrap();
+        assert!(update.join().unwrap());
+        ctrl.shutdown().await;
+        drop(ctrl);
+        let saved = profile.load_desktop().unwrap();
+        assert_eq!(saved.device_name, "after");
+        assert!(
+            !saved
+                .agent_task_cli_paths
+                .contains_key(&LocalCliTool::Claude)
+        );
+        std::fs::remove_dir_all(profile.home).unwrap();
+    }
+
     #[tokio::test]
     async fn device_name_preserves_legacy_state_and_rejects_invalid_saves() {
         let profile = profile();

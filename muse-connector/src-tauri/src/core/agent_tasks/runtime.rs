@@ -213,6 +213,7 @@ struct PendingWrites {
 }
 
 struct RuntimeState {
+    metadata_busy: bool,
     pending: PendingWrites,
     enabled: bool,
     default_workspace_mode: WorkspaceMode,
@@ -345,6 +346,9 @@ pub struct AgentTaskRuntime {
     pending_revocations: Mutex<PendingRevocationLedger>,
     archived_bytes_cache: Mutex<Option<ArchivedBytesCacheEntry>>,
     handoff_writer: Mutex<()>,
+    metadata_idle: Condvar,
+    #[cfg(test)]
+    before_execution_save: OnceLock<Box<dyn Fn() + Send + Sync>>,
     changed: Condvar,
     events_tx: watch::Sender<u64>,
     audit: OnceLock<Arc<dyn TaskAuditSink>>,
@@ -352,6 +356,36 @@ pub struct AgentTaskRuntime {
     on_change: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     on_wait_entered: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+}
+
+struct MetadataIoGuard<'a> {
+    runtime: &'a AgentTaskRuntime,
+    active: bool,
+}
+
+impl<'a> MetadataIoGuard<'a> {
+    fn finish(mut self) -> MutexGuard<'a, RuntimeState> {
+        let mut st = self.runtime.state.lock().unwrap();
+        st.metadata_busy = false;
+        self.active = false;
+        self.runtime.metadata_idle.notify_all();
+        st
+    }
+}
+
+impl Drop for MetadataIoGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut st = self
+                .runtime
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.metadata_busy = false;
+            self.active = false;
+            self.runtime.metadata_idle.notify_all();
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -433,6 +467,7 @@ impl AgentTaskRuntime {
             archived_bytes_cache: Mutex::new(None),
             handoff_writer: Mutex::new(()),
             state: Mutex::new(RuntimeState {
+                metadata_busy: false,
                 pending: PendingWrites::default(),
                 enabled: initial_enabled,
                 default_workspace_mode,
@@ -459,6 +494,9 @@ impl AgentTaskRuntime {
                 committed_idempotency,
                 committed_short_code_seq,
             }),
+            metadata_idle: Condvar::new(),
+            #[cfg(test)]
+            before_execution_save: OnceLock::new(),
             changed: Condvar::new(),
             events_tx,
             audit: OnceLock::new(),
@@ -497,7 +535,7 @@ impl AgentTaskRuntime {
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.write_state();
         if st.enabled != enabled {
             st.enabled = enabled;
             let _ = self.finish(st);
@@ -505,7 +543,7 @@ impl AgentTaskRuntime {
     }
 
     pub fn set_default_workspace_mode(&self, mode: WorkspaceMode) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.write_state();
         if st.default_workspace_mode != mode {
             st.default_workspace_mode = mode;
             let _ = self.finish(st);
@@ -513,7 +551,7 @@ impl AgentTaskRuntime {
     }
 
     pub fn set_inbox_mode(&self, mode: AgentTaskInboxMode) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.write_state();
         if st.inbox_mode != mode {
             st.inbox_mode = mode;
             let _ = self.finish(st);
@@ -521,7 +559,7 @@ impl AgentTaskRuntime {
     }
 
     pub fn set_mcp_status(&self, running: bool, port: Option<u16>, token_hint: Option<String>) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.write_state();
         st.mcp_running = running;
         st.mcp_port = port;
         st.mcp_token_hint = token_hint;
@@ -1183,7 +1221,7 @@ impl AgentTaskRuntime {
         if !git_ops::is_worktree_branch_merged(&wt, head_commit.as_deref()) {
             return false;
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.write_state();
         let mut updated = false;
         if let Some(record) = st.tasks.get_mut(task_id)
             && record.status == AgentTaskStatus::Completed
@@ -1238,7 +1276,7 @@ impl AgentTaskRuntime {
             created_at: now.clone(),
             updated_at: now,
         };
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.write_state();
         st.spaces.push(space.clone());
         st.pending.spaces = true;
         self.finish(st)?;
@@ -1321,7 +1359,7 @@ impl AgentTaskRuntime {
         name: Option<&str>,
         description: Option<&str>,
     ) -> Result<TaskSpace, TaskError> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.write_state();
         let Some(space) = st.spaces.iter_mut().find(|s| s.space_id == space_id) else {
             return Err(TaskError::NotFound);
         };
@@ -1931,7 +1969,7 @@ impl AgentTaskRuntime {
             && !git_ops::worktree_has_unmerged_changes(&wt)
             && git_ops::discard_managed_worktree(&wt).is_ok()
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.write_state();
             if let Some(record) = st.tasks.get_mut(task_id)
                 && let Some(mwt) = record.managed_worktree.as_mut()
                 && !mwt.cleaned
@@ -2324,7 +2362,7 @@ impl AgentTaskRuntime {
         if max_logged_seq > record.event_seq {
             record.event_seq = max_logged_seq;
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.write_state();
         if !st.tasks.contains_key(task_id) {
             st.change_seq = st.change_seq.max(record.last_change_seq);
             if let Some(seq) = record.short_code.as_deref().and_then(parse_short_code_seq) {
@@ -2681,7 +2719,7 @@ impl AgentTaskRuntime {
 
         // Fast path: cancel all affected tasks atomically in a single flush.
         let batch_err = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.write_state();
             let now = now_iso();
             let (roots, children): (Vec<_>, Vec<_>) = ordered.iter().cloned().partition(|e| {
                 st.tasks.get(&e.task_id).is_some_and(|t| {
@@ -2738,7 +2776,7 @@ impl AgentTaskRuntime {
         let mut failed_entries = Vec::new();
         let mut last_err = first_err;
         for entry in ordered {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.write_state();
             let Some(t) = st.tasks.get_mut(&entry.task_id) else {
                 continue;
             };
@@ -2770,7 +2808,7 @@ impl AgentTaskRuntime {
         // Reconcile any external dependents outside this target batch without risking
         // rollback of already-persisted cancellations above.
         if !succeeded_ids.is_empty() {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.write_state();
             let has_external_dependent = st.tasks.values().any(|t| {
                 !target_set.contains(&t.task_id)
                     && t.status.is_active()
@@ -3114,13 +3152,19 @@ impl AgentTaskRuntime {
         }
     }
 
-    /// CAS 原子认领任务：防止多客户端/Orca 多 Bot 抢单；按需创建隔离 Worktree 并拍摄 Git 基线。
     // These snapshots never create task events, change auto-dispatch keys or
     // expose local settings to the worker. A failed metadata write is nonfatal.
-    pub(crate) fn record_execution(&self, id: &str, mut run: crate::core::cli_model::Execution) {
+    pub(crate) fn record_execution(
+        &self,
+        id: &str,
+        mut run: crate::core::cli_model::Execution,
+    ) -> Result<(), String> {
         const MAX_CLI_EXECUTIONS: usize = 32;
-        let mut st = self.state.lock().unwrap();
-        let Some(task) = st.tasks.get(id) else { return };
+        let st = self.write_state();
+        let Some(task) = st.tasks.get(id) else {
+            return Ok(());
+        };
+        let run_id = run.run_id.clone();
         let mut next = task.clone();
         if let Some(prev) = next
             .cli_executions
@@ -3147,10 +3191,19 @@ impl AgentTaskRuntime {
                 next.cli_executions.drain(..excess);
             }
         }
-        if self.store.save_task_meta(&next).is_ok() {
-            st.committed_tasks.insert(id.to_owned(), next.clone());
-            st.tasks.insert(id.to_owned(), next);
+        // Reserve the writer before unlocking. Readers see the last commit,
+        // and no event/approval writer can race a whole-record replacement.
+        let io_guard = self.begin_metadata_io(st);
+        #[cfg(test)]
+        if let Some(hook) = self.before_execution_save.get() {
+            hook();
         }
+        let saved = self.store.save_task_meta(&next);
+        let mut st = io_guard.finish();
+        saved.map_err(|_| format!("task_id={id} run_id={run_id} task_metadata_save_failed"))?;
+        st.committed_tasks.insert(id.to_owned(), next.clone());
+        st.tasks.insert(id.to_owned(), next);
+        Ok(())
     }
 
     pub(crate) fn mcp_reported_model(&self, id: &str) -> Option<String> {
@@ -3206,6 +3259,7 @@ impl AgentTaskRuntime {
         self.claim_with_run(task_id, worker, external_worktree_path, None)
     }
 
+    /// CAS 原子认领任务：防止多客户端/Orca 多 Bot 抢单；按需创建隔离 Worktree 并拍摄 Git 基线。
     pub fn claim_with_run(
         &self,
         task_id: &str,
@@ -3955,7 +4009,7 @@ impl AgentTaskRuntime {
         }
         let output = git_ops::merge_managed_worktree_with_title(&wt, Some(&title))
             .map_err(TaskError::Conflict)?;
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.write_state();
         if let Some(record) = st.tasks.get_mut(task_id) {
             if let Some(mwt) = record.managed_worktree.as_mut() {
                 mwt.merged = true;
@@ -3983,7 +4037,7 @@ impl AgentTaskRuntime {
             })?
         };
         git_ops::discard_managed_worktree(&wt).map_err(TaskError::Internal)?;
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.write_state();
         if let Some(record) = st.tasks.get_mut(task_id) {
             if let Some(mwt) = record.managed_worktree.as_mut() {
                 mwt.cleaned = true;
@@ -4360,10 +4414,13 @@ impl AgentTaskRuntime {
                         .to_owned(),
                 ));
             }
-            if has_unmerged
-                && let Some(patch) = git_ops::export_unmerged_patch(wt)
-                && self.store.write_unmerged_patch(task_id, &patch).is_ok()
-            {
+            if has_unmerged {
+                let patch = git_ops::export_unmerged_patch(wt).ok_or_else(|| {
+                    TaskError::Conflict("cannot export a complete patch, worktree retained".into())
+                })?;
+                self.store
+                    .write_unmerged_patch(task_id, &patch)
+                    .map_err(TaskError::Internal)?;
                 patch_saved = true;
             }
             git_ops::discard_managed_worktree(wt).map_err(TaskError::Internal)?;
@@ -4372,10 +4429,11 @@ impl AgentTaskRuntime {
         }
 
         let task_dir = self.store.task_dir(task_id);
-        let recycled_name = trash::move_task_dir_to_trash(&task_dir, &title, task_id)
-            .map_err(TaskError::Internal)?;
-
-        let mut st = self.state.lock().unwrap();
+        // Exclude late CLI finishes while moving the task directory.
+        let io_guard = self.begin_metadata_io(self.write_state());
+        let recycled = trash::move_task_dir_to_trash(&task_dir, &title, task_id);
+        let mut st = io_guard.finish();
+        let recycled_name = recycled.map_err(TaskError::Internal)?;
         st.tasks.remove(task_id);
         st.baselines.remove(task_id);
         st.committed_tasks.remove(task_id);
@@ -4438,7 +4496,7 @@ impl AgentTaskRuntime {
         }
         // Clean up any archived custom spaces that are now completely empty.
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.write_state();
             let before = st.spaces.len();
             let remaining_space_ids: std::collections::HashSet<String> =
                 st.tasks.values().map(|t| t.space_id.clone()).collect();
@@ -4496,7 +4554,7 @@ impl AgentTaskRuntime {
                 "default task space cannot be deleted".to_owned(),
             ));
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.write_state();
         if !st.spaces.iter().any(|s| s.space_id == space_id) {
             return Err(TaskError::NotFound);
         }
@@ -4626,7 +4684,7 @@ impl AgentTaskRuntime {
     }
 
     fn rollback_claim(&self, task_id: &str) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.write_state();
         st.preparing.remove(task_id);
         if let Some(record) = st.tasks.get_mut(task_id)
             && record.status == AgentTaskStatus::Claimed
@@ -4646,8 +4704,25 @@ impl AgentTaskRuntime {
         }
     }
 
+    // All task writers, including expiration and dependency reconciliation,
+    // must enter through this gate. Condvar waiting releases the state mutex.
+    fn write_state(&self) -> MutexGuard<'_, RuntimeState> {
+        self.metadata_idle
+            .wait_while(self.state.lock().unwrap(), |s| s.metadata_busy)
+            .unwrap()
+    }
+
+    fn begin_metadata_io(&self, mut st: MutexGuard<'_, RuntimeState>) -> MetadataIoGuard<'_> {
+        st.metadata_busy = true;
+        drop(st);
+        MetadataIoGuard {
+            runtime: self,
+            active: true,
+        }
+    }
+
     fn current_state(&self) -> MutexGuard<'_, RuntimeState> {
-        self.expire_if_needed(self.state.lock().unwrap())
+        self.expire_if_needed(self.write_state())
     }
 
     fn wait_state<'a>(
@@ -4666,7 +4741,11 @@ impl AgentTaskRuntime {
             .changed
             .wait_timeout(st, remaining.min(until_expiry.unwrap_or(remaining)))
             .unwrap();
-        self.expire_if_needed(guard)
+        self.expire_if_needed(
+            self.metadata_idle
+                .wait_while(guard, |s| s.metadata_busy)
+                .unwrap(),
+        )
     }
 
     fn expire_if_needed<'a>(
@@ -4704,7 +4783,7 @@ impl AgentTaskRuntime {
         }
         if changed {
             let _ = self.finish(st);
-            return self.state.lock().unwrap();
+            return self.write_state();
         }
         st
     }
@@ -5983,6 +6062,98 @@ mod tests {
     }
 
     #[test]
+    fn execution_io_failure_is_private_and_concurrent_cancel_survives() {
+        use crate::core::cli_runner::{CliRunner, LocalCliTool};
+        use std::fs;
+        use std::sync::mpsc;
+
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let task = post(&rt, &p, "execution-write", &[]);
+        let id = &task.task_id;
+        let run = crate::core::cli_model::Execution {
+            run_id: "demo-run".into(),
+            tool: LocalCliTool::Codex,
+            started_at: now_iso(),
+            finished_at: None,
+            outcome: "running".into(),
+            requested: Some("private-model".into()),
+            requested_effort: Some("private-effort".into()),
+            source: "once".into(),
+            effort_source: None,
+            configured: None,
+            reported: vec![],
+            reported_effort: None,
+            claimed: false,
+            worker_id: None,
+            handoff: 0,
+        };
+        let meta = rt.store.task_dir(id).join("meta.json");
+        let original = meta.with_extension("backup");
+        fs::rename(&meta, &original).unwrap();
+        fs::create_dir(&meta).unwrap();
+        let summary = rt.record_execution(id, run.clone()).unwrap_err();
+        assert_eq!(
+            summary,
+            format!("task_id={id} run_id=demo-run task_metadata_save_failed")
+        );
+        let runner = CliRunner::new(BTreeMap::new(), Arc::new(|| {}));
+        let (logged, log) = mpsc::channel();
+        runner.set_local_diagnostic(Arc::new(move |msg| logged.send(msg.to_owned()).unwrap()));
+        runner.finish_for_test(Arc::downgrade(&rt), id, run.clone());
+        assert_eq!(runner.active_count(), 0);
+        assert_eq!(log.try_recv().unwrap(), summary);
+        {
+            let st = rt.state.lock().unwrap();
+            assert!(st.tasks[id].cli_executions.is_empty());
+            assert!(st.committed_tasks[id].cli_executions.is_empty());
+            assert_eq!(st.tasks[id].event_seq, task.event_seq);
+        }
+        fs::remove_dir(&meta).unwrap();
+        fs::rename(original, &meta).unwrap();
+
+        let (started, ready) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        assert!(
+            rt.before_execution_save
+                .set(Box::new(move || {
+                    started.send(()).unwrap();
+                    wait.lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap();
+                }))
+                .is_ok()
+        );
+        std::thread::scope(|scope| {
+            let save = scope.spawn(|| rt.record_execution(id, run));
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(rt.state.try_lock().unwrap().metadata_busy);
+            assert!(rt.executions(id).is_empty());
+            let (attempt, entered) = mpsc::channel();
+            let rt = &rt;
+            let cancel = scope.spawn(move || {
+                attempt.send(()).unwrap();
+                rt.cancel_task(None, "desktop:local", id, Some("demo"))
+            });
+            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            resume.send(()).unwrap();
+            save.join().unwrap().unwrap();
+            cancel.join().unwrap().unwrap();
+        });
+        let (disk, _) = rt.store.load_single_task(id).unwrap().unwrap();
+        assert_eq!(disk.status, AgentTaskStatus::Cancelled);
+        assert!(disk.event_seq > task.event_seq);
+        assert_eq!(disk.cli_executions[0].run_id, "demo-run");
+        assert_eq!(rt.get_task_detail(id).unwrap().status, disk.status);
+        assert_eq!(
+            rt.state.lock().unwrap().committed_tasks[id].event_seq,
+            disk.event_seq
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn local_model_history_is_private_and_never_redispatches() {
         use crate::core::{cli_model::Execution, cli_runner::LocalCliTool};
         let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
@@ -6005,12 +6176,12 @@ mod tests {
             worker_id: None,
             handoff: 0,
         };
-        rt.record_execution(id, run.clone());
+        rt.record_execution(id, run.clone()).unwrap();
         run.finished_at = Some(now_iso());
-        rt.record_execution(id, run.clone());
+        rt.record_execution(id, run.clone()).unwrap();
         run.run_id = "second".into();
         run.finished_at = None;
-        rt.record_execution(id, run.clone());
+        rt.record_execution(id, run.clone()).unwrap();
         assert_eq!(
             rt.get_task_detail(id).unwrap().last_change_seq,
             v.last_change_seq
@@ -6022,7 +6193,7 @@ mod tests {
         let claimed_seq = rt.get_task_detail(id).unwrap().last_change_seq;
         run.finished_at = Some(now_iso());
         run.outcome = "failed".into();
-        rt.record_execution(id, run);
+        rt.record_execution(id, run).unwrap();
         assert_eq!(rt.snapshot().in_progress_count, 0);
         assert_eq!(rt.snapshot().needs_attention_count, 1);
         assert_eq!(rt.attention_counts(), (0, 1));
@@ -6068,7 +6239,7 @@ mod tests {
             worker_id: None,
             handoff: 0,
         };
-        rt.record_execution(id, late_finish.clone());
+        rt.record_execution(id, late_finish.clone()).unwrap();
         let reopened = AgentTaskRuntime::new(
             &base.join("home"),
             true,
@@ -6089,7 +6260,7 @@ mod tests {
         // Execution history is capped at 32 entries.
         for i in 0..40 {
             late_finish.run_id = format!("cap-{i}");
-            reopened.record_execution(id, late_finish.clone());
+            reopened.record_execution(id, late_finish.clone()).unwrap();
         }
         assert_eq!(reopened.executions(id).len(), 32);
         let reviewed = reopened.get_task_detail(id).unwrap();
@@ -10283,7 +10454,7 @@ mod tests {
             worker_id: None,
             handoff: 0,
         };
-        rt.record_execution(&task_id, initial_run.clone());
+        rt.record_execution(&task_id, initial_run.clone()).unwrap();
 
         rt.claim_with_run(
             &task_id,
@@ -10321,7 +10492,7 @@ mod tests {
         finished_run.finished_at = Some(now_iso());
         finished_run.outcome = "exited".into();
         finished_run.reported_effort = None;
-        rt.record_execution(&task_id, finished_run);
+        rt.record_execution(&task_id, finished_run).unwrap();
 
         let execs = rt.executions(&task_id);
         assert_eq!(execs.len(), 1);
