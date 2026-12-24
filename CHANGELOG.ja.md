@@ -6,14 +6,31 @@
 
 ## [Unreleased]
 
+## [v0.7.4] - 2026-12-24
+
 ### セキュリティ
-- **トークンごとのタスクの分離を強化**。閲覧権限のないタスクに返信またはキャンセルを試みても、タスクや独立コピーの削除状況が分からないようにしました。
+- **トークンごとのタスク分離と削除・取り消し競合の防御を強化**：権限外のタスクに対する返信・キャンセル・依存先参照で、削除予約やコピー整理の有無を確認する前にトークン可視性を検証するよう改め、タスクの存在有無が漏れないようにしました。あわせて削除と再キュー・外部マージ同期・トークン失効の競合不整合を解消し、Git ファイル名が UTF-8 で無損失復元できない場合も安全側の保護分岐へ入るようにしています。
+  - `core/agent_tasks/{runtime,collaboration}.rs` の全タスク操作および `submit_task` の `depends_on` 検証で `visible_for` を `st.deleting`・ワークツリー操作予約より前に統一配置し（非所有者には `NotFound` / 404、正当な所有者の競合には `Conflict` / 409 を返却）、`cancel_task` 等にも `st.deleting` と `TaskWorktreeOpGuard` を追加、ロック外の Git 実行後に状態ロック再取得時へ削除予約を再検証して失効補償フォールバックを強化しました。`git_ops.rs` では `-z` 出力のパスを UTF-8 として厳密検証し、復元不能時は `collection_complete = false` とマークします。
+
+### 新機能
+- **連携タスクの実行ツール指定（定向ルーティング）、機能照会、および誤受領防止に対応**（[#70](https://github.com/Aenvo/MuseLink/issues/70)・[#71](https://github.com/Aenvo/MuseLink/issues/71)）：Muse は起票前に `GET /agent/v1/agent-tasks/capabilities` で自動実行許可ツールと接続中ローカル MCP クライアントを照会でき（抽象ツール ID のみ返却しローカルパスや設定は非公開）、起票時に `target_worker`（互換エイリアス `target_agent`）で Claude Code・Codex・Antigravity または Cursor・OMP・OpenCode・Windsurf・Cline 等の外部 MCP クライアントを指定できるようになりました。指定済みタスクは他ツールによる誤受領を防止し、ツールごとの自動実行設定と独立クールダウンに対応、デスクトップ詳細ヘッダーではワンクリックの再割り当て・元の指定への復元・承認期限カウントダウン・対象ツール別の引き継ぎ指示コピーを利用できます。既存ユーザーは「接続」画面から最新の接続案内を再コピーして Muse へ送付してください。
+  - `core/agent_tasks/{model,runtime,handoff}.rs`・`core/api.rs`・`core/mcp_server.rs`・`core/cli_runner.rs`・`profile.rs`・`service.rs` に `TargetWorker`（管理下 CLI 3 種＋外部 MCP クライアント 5 種、`target_agent` エイリアス対応）、`GET /agent/v1/agent-tasks/capabilities`（`allowed_auto_tools` とアクティブな `connected_mcp_workers` を返しパス情報は一切露出しない）、ツール単位の `allowed_auto_tools`（旧設定移行時に自動実行対象を暗黙拡大しない）、ツール別クールダウン、デスクトップ `override_agent_task_worker`・復元・別ウィンドウ誤貼り付け防止案内を実装し、4 言語の `agent-setup.ts` を更新しました。
+- **Codex Desktop 同梱 CLI の自動検出に対応**：Windows / macOS でグローバル `PATH` 上に独立版 `codex` CLI が入っていない場合でも、Codex Desktop デスクトップアプリに同梱された CLI を自動検出して「利用可能 · デスクトップ版」と表示し、カスタムパス未設定のままワンクリック／自動実行とモデル取得を利用できるようにしました。
+  - `core/cli_adapters.rs`・`core/cli_runner.rs`・`service.rs` に `DetectedCliSource::DesktopApp` 自動検出を追加し、実行ファイル指紋とシンボリックリンク／リパース実体を検証したうえでプローブ実行前に `AccessRuntime` の動的書き込み保護へ登録（解決不能またはネットワーク共有上なら fail-closed で拒否）。UI では VS Code / Cursor プラグイン版 Claude Code と統一した出典バッジおよび詳細ツールチップを表示します。
+- **スペイン語 README ドキュメントを追加**（[#72](https://github.com/Aenvo/MuseLink/pull/72) · [@iglm](https://github.com/iglm)）：コミュニティ貢献による完全なスペイン語版ドキュメント `README.es.md` を追加し、各言語 README 上部の言語切替バーへ `Español` リンクを追加しました。
+  - `README.es.md` を追加し、`README.md`・`README.en.md`・`README.ja.md`・`README.ko.md` の上部ナビゲーションを更新。`scripts/generate-release-notes.ps1 -ValidateSync` を調整し、公式 4 言語（`zh-CN` / `en` / `ja` / `ko`）の厳格な `README`＋`CHANGELOG` ペア検証を維持したまま、コミュニティ提供の README 単体翻訳を受け入れられるようにしました。
+
+### 改善
+- **有界タイムアウト・プロセスツリー回収付き Git 実行基盤とロック外 I/O リファクタリング**：タスク関連の全 Git コマンドに厳格なタイムアウトと出力上限を適用し、タイムアウトやキャンセル時に子プロセスツリー全体を確実に回収するようにしました。あわせて CLI 検出プローブとデスクトップ設定保存を主要状態ロック外へ分離し、大規模リポジトリや低速ディスクでの引っかかりを軽減しています。
+  - `core/agent_tasks/git_ops.rs` に有界 `GitDeadline`・プロセスツリー回収（Windows `ChildJob` / Unix `setsid`+`killpg`）・タイムアウト後副作用チェックを実装し、`core/cli_runner.rs` の `probe_all_tools` を `self.inner.lock()` 外へ分離、`service.rs` に直列保存用 `desktop_save_lock`（`cli_path_save_lock → desktop_save_lock → desktop` の固定ロック順）を追加するとともに、`v0.7.3` の `DesktopState` / `TaskRecord` / `TaskSpec::compute_hash()` 互換スナップショット回帰テストを整備しました。
+- **モデル検索の短いプレフィックス完全一致優先と連携ワークベンチの操作性向上**：モデル検索で短いプレフィックスや完全なモデル ID を入力した際、完全一致候補を先頭へ昇格させて Enter ですぐ確定できるよう改善しました。あわせてモデル一覧・推論レベル表記の整理、タスク詳細ヘッダーと「⋯」メニューの階層整理、サイドバーのタスク空間クリック領域拡大、アーカイブ済み連携ダイアログの視認性調整を行っています。
+  - `src/components/cli-model.tsx` で `ModelListPanel` の短いプレフィックス優先順位・キーボード／ホバー／Enter 同期・IME 変換中制御を修正し、モデル一覧をフラット化して保存済み既定を先頭表示（`既定 ✓`）、ツール指定済みタスクの起動ポップオーバーでは重複する上部ツール切替バーを非表示化、推論レベルの先頭枠を「既定」に統一しつつ全 9 段階の動的推論レベルを維持しました。`task-detail.tsx`・`task-sidebar.tsx`・`archived-collab-dialog.tsx`・`pages/tasks.tsx`・4 言語 `messages.ts` でルート行のブランドアイコン揃え、承認期限リアルタイムカウントダウン、「⋯」メニューの白字コピー操作 → 区切り線 → アーカイブ＋単一赤字削除階層、アーカイブダイアログの余白・ホバー調整を反映しました。
 
 ### 修正
-- **タスクの更新時に承認状態が元に戻る問題を修正**（[#73](https://github.com/Aenvo/MuseLink/issues/73)）。一覧の応答が遅れても、承認済みのタスクに確認ボタンが再表示されません。アーカイブ済みタスクの古い通知を開いても、更新が繰り返されなくなりました。
-  - アーカイブ一覧を手動で更新できます。選択中のタスクを更新すると外部でのマージ結果を確認します。使用容量は計測後に表示します。
-- **ゴミ箱に移す際の削除設定を保持**。独立コピーの削除をオフにすると、詳細の取得後もオフのままになります。詳細を取得できない場合は再試行できます。
-  - 削除と再キューまたはトークン失効が重なったときの不整合を修正しました。ファイル名を正しく復元できない場合は Git の検証情報を不完全と表示します。
+- **タスク確認／受領後の画面反映遅延・長時間スピナー・`task is not awaiting approval` 誤エラーを根本修正**（[#73](https://github.com/Aenvo/MuseLink/issues/73)）：通知と高速タスク一覧の熱経路から重複ディスク走査と低速 Git 呼び出しを分離し、承認操作の確定結果を即時反映して遅延応答による状態巻き戻しを遮断しました。連打や大量タスク時でも長時間読み込みにならず、アーカイブ済みタスクの古い通知による反復リフレッシュも解消しています。
+  - `core/agent_tasks/{runtime,collaboration}.rs`・`service.rs` に純メモリ `list_tasks_for_notifications()`、アーカイブおよび容量計測を省く高速一覧取得、書き込み時失効付き 15 秒 `worktree_unmerged_cache`、単調増加の `AgentTasksSnapshot.change_seq`（過去終了タスクの補完読み込み時も全体 `change_seq` を進めて通知）と `"task is not awaiting approval"` の 4 言語ローカライズを追加。フロントエンド `pages/tasks.tsx`・`archived-collab-dialog.tsx` を `change_seq` 駆動の単一フライト結合リフレッシュ＋失敗時末尾再試行、`last_change_seq` による古い応答の上書き防止、単体／一括承認の共通処理中ロック、通知 `nonce` 単位の 1 回限定欠落補完、アーカイブ手動更新、明示更新時の外部マージ再検証、および未計測容量の `0 B` 誤表示抑止へ刷新しました。
+- **ゴミ箱移動時の削除設定リセット、独立コピーのパッチ出力漏れ、および非 ASCII エイリアスのエンコード回帰を修正**（[#67](https://github.com/Aenvo/MuseLink/issues/67)）：タスクをゴミ箱へ移す際に独立コピー削除をオフにしても遅延した詳細応答で再チェックされないようにし、詳細取得失敗時は危険な確定を禁止して再試行可能にしました。あわせて detached HEAD を含む独立コピー整理時のパッチ出力漏れを防ぎ、非 ASCII ルートエイリアスの生読み取りエンコード回帰テストを追加しています。
+  - `pages/tasks.tsx` でリクエスト連番とユーザー明示選択によりゴミ箱詳細の非同期取得を保護（失敗・null・古い応答では fail-closed で確定を無効化しキャンセルは常時有効）。`core/agent_tasks/{git_ops,runtime}.rs` で detached HEAD のパッチ出力、`cleaned=true` 永続化および未マージ変更保護を修正し、`core/api.rs` に非 ASCII ルートエイリアスと多バイトパスの `/agent/v1/read?raw=1` 回帰テストを追加しました。
 
 ## [v0.7.3] - 2026-12-23
 

@@ -6,14 +6,31 @@
 
 ## [Unreleased]
 
+## [v0.7.4] - 2026-12-24
+
 ### 보안
-- **토큰별 작업 격리 강화**. 조회 권한이 없는 작업에 답장하거나 취소를 시도해도 작업이나 격리된 복사본이 삭제 중인지 알 수 없도록 했습니다.
+- **토큰별 협업 작업 격리 및 삭제/취소 동시성 보호 강화**: 권한 밖의 작업에 답장·취소하거나 의존성으로 참조할 때 삭제 예약이나 복사본 정리 상태를 확인하기 전에 먼저 토큰 가시성을 검증하도록 변경해 작업 존재 여부 유출을 차단했습니다. 또한 작업 삭제와 재대기열 등록·외부 병합 동기화·토큰 취소 간 동시성 충돌을 해소하고, Git 파일 이름을 UTF-8로 손실 없이 해석할 수 없을 때 보수적 보호 분기로 안전하게 진입하도록 강화했습니다.
+  - `core/agent_tasks/{runtime,collaboration}.rs`의 모든 작업 읽기/쓰기 경로 및 `submit_task` `depends_on` 검증에서 `visible_for`를 `st.deleting`과 워크트리 작업 예약 검사보다 먼저 실행하도록 정렬(비소유자는 `NotFound` / 404, 정당한 소유자 충돌은 `Conflict` / 409 반환)하고, `cancel_task` 등 변경 진입점에 `st.deleting` 및 `TaskWorktreeOpGuard` 보호를 추가했으며, 락 외부 Git 실행 후 상태 락 재획득 시 삭제 예약을 재검증하고 개별 취소 보상 폴백을 강화했습니다. `git_ops.rs`는 `-z` 출력 경로를 UTF-8로 엄격 검증해 복원 불가 시 `collection_complete = false`로 표시합니다.
+
+### 추가됨
+- **협업 작업 대상 실행 도구 지정(타깃 라우팅), 기능 조회 및 오수령 방지 지원** ([#70](https://github.com/Aenvo/MuseLink/issues/70), [#71](https://github.com/Aenvo/MuseLink/issues/71)): 이제 Muse는 작업을 등록하기 전에 `GET /agent/v1/agent-tasks/capabilities`로 자동 실행이 허용된 도구와 연결된 로컬 MCP 클라이언트를 조회할 수 있으며(추상 도구 ID만 반환하고 로컬 경로나 설정은 노출하지 않음), 등록 시 `target_worker`(호환 별칭 `target_agent`)로 Claude Code·Codex·Antigravity 또는 Cursor·OMP·OpenCode·Windsurf·Cline 등 외부 MCP 클라이언트를 지정할 수 있습니다. 지정된 작업은 다른 도구의 오수령을 차단하고 도구별 독립 자동 실행 및 독립 쿨다운을 지원하며, 데스크톱 작업 상세 상단 경로 표시줄에서 즉시 재할당·원래 대상 복원·승인 만료 카운트다운·대상 도구별 인계 지침 복사를 제공합니다. 기존 사용자는 **연결** 페이지에서 최신 연결 안내를 다시 복사해 Muse에 전달하면 바로 활용할 수 있습니다.
+  - `core/agent_tasks/{model,runtime,handoff}.rs`·`core/api.rs`·`core/mcp_server.rs`·`core/cli_runner.rs`·`profile.rs`·`service.rs`에 `TargetWorker`(관리형 CLI 3종 + 외부 MCP 클라이언트 5종, `target_agent` 별칭 포함), `GET /agent/v1/agent-tasks/capabilities`(`allowed_auto_tools` 및 활성 `connected_mcp_workers` 반환, 경로 정보 비노출), 도구별 `allowed_auto_tools`(구버전 마이그레이션 시 자동 실행 범위 암묵적 확대 금지), 도구별 독립 쿨다운, 데스크톱 `override_agent_task_worker`·복원 및 다른 창 오복사 방지 안내를 구현하고 4개 언어 `agent-setup.ts`를 갱신했습니다.
+- **Codex Desktop 내장 CLI 자동 감지 지원**: Windows와 macOS에서 전역 `PATH`에 별도 `codex` CLI가 설치되지 않은 경우에도 Codex Desktop 앱에 내장된 CLI를 자동 감지해 **사용 가능 · 데스크톱 앱**으로 표시하므로, 사용자 지정 경로를 따로 설정하지 않고도 원클릭/자동 실행과 모델 조회를 바로 사용할 수 있습니다.
+  - `core/cli_adapters.rs`·`core/cli_runner.rs`·`service.rs`에 `DetectedCliSource::DesktopApp` 자동 감지를 추가해 실행 파일 지문과 심볼릭 링크/리파스 실제 대상을 검증하고 프로브 실행 전 `AccessRuntime` 동적 쓰기 보호에 등록(해석 실패 또는 네트워크 공유 경로는 fail-closed 차단)했으며, VS Code / Cursor 플러그인 버전 Claude Code와 일관된 출처 배지 및 상세 툴팁을 제공합니다.
+- **스페인어 README 문서 추가** ([#72](https://github.com/Aenvo/MuseLink/pull/72), [@iglm](https://github.com/iglm) 기여): 커뮤니티 기여로 완전한 스페인어 안내 문서 `README.es.md`를 추가하고, 기존 언어별 README 상단 언어 전환 표시줄에 `Español` 링크를 추가했습니다.
+  - `README.es.md`를 추가하고 `README.md`·`README.en.md`·`README.ja.md`·`README.ko.md` 상단 내비게이션을 갱신했으며, `scripts/generate-release-notes.ps1 -ValidateSync`를 조정해 공식 4개 앱 언어(`zh-CN`, `en`, `ja`, `ko`)의 엄격한 `README`+`CHANGELOG` 짝 검증은 유지하면서도 커뮤니티의 단일 `README.<locale>.md` 번역 기여가 CI를 차단하지 않도록 개선했습니다.
+
+### 개선
+- **유계 타임아웃·프로세스 트리 회수 기반 Git 실행기 및 락 외부 I/O 구조 리팩터링**: 작업 관련 모든 Git 호출에 엄격한 시간 제한과 출력 상한을 적용해 시간 초과나 취소 시 하위 프로세스 트리 전체를 즉시 정리하며, CLI 탐지와 데스크톱 설정 저장을 핵심 상태 락 밖으로 분리해 대형 저장소나 느린 디스크 환경에서의 멈춤 현상을 크게 줄였습니다.
+  - `core/agent_tasks/git_ops.rs`에 유계 `GitDeadline`, 프로세스 트리 회수(Windows `ChildJob` / Unix `setsid`+`killpg`) 및 시간 초과 후 부작용 재검증을 구현하고, `core/cli_runner.rs`의 `probe_all_tools`를 `self.inner.lock()` 밖으로 이동, `service.rs`에 직렬 저장용 `desktop_save_lock`(`cli_path_save_lock → desktop_save_lock → desktop` 고정 락 순서)을 도입했으며 `v0.7.3` `DesktopState` / `TaskRecord` / `TaskSpec::compute_hash()` 호환 스냅샷 회귀 테스트를 추가했습니다.
+- **모델 검색 짧은 접두어 정확 일치 우선 및 협업 UI/UX 다듬기**: 모델 검색창에 짧은 접두어나 정확한 모델 ID를 입력하면 정확 일치 항목이 최상단에 우선 배치되어 Enter로 바로 선택할 수 있으며, 모델 드롭다운과 추론 강도 표시를 단순화하고 작업 상단 경로 행·더보기 메뉴 계층·사이드바 작업 공간 클릭 영역 및 보관함 대화 상자 시각 완성도를 정돈했습니다.
+  - `src/components/cli-model.tsx`에서 `ModelListPanel` 짧은 접두어 정렬, 키보드 포커스/호버/Enter 동기화 및 IME 조합 입력 처리를 수정하고, 모델 목록을 평탄화해 저장된 기본 모델을 상단에 `기본 ✓`로 고정, 대상 지정 작업의 실행 팝오버에서는 중복 상단 도구 전환 바를 숨기고 추론 강도 첫 항목을 **기본**으로 통일하면서 전체 9단계 동적 추론 강도 지원을 유지했습니다. `task-detail.tsx`·`task-sidebar.tsx`·`archived-collab-dialog.tsx`·`pages/tasks.tsx`·4개 언어 `messages.ts`에서 경로 행 브랜드 아이콘 정렬, 승인 만료 실시간 카운트다운, `⋯` 메뉴의 흰 글씨 복사본 작업 → 구분선 → 보관 + 유일한 빨간 삭제 항목 계층, 보관함 대화 상자 간격·호버 디테일을 다듬었습니다.
 
 ### 수정
-- **작업을 새로 고칠 때 승인 상태가 되돌아가는 문제 수정**([#73](https://github.com/Aenvo/MuseLink/issues/73)). 목록 응답이 늦어져도 승인한 작업에 확인 버튼이 다시 나타나지 않습니다. 보관된 작업의 이전 알림을 열어도 새로 고침이 반복되지 않습니다.
-  - 보관 목록을 직접 새로 고칠 수 있습니다. 선택한 작업을 새로 고치면 외부 병합 결과를 확인합니다. 디스크 사용량은 측정 후에 표시합니다.
-- **휴지통으로 이동할 때 복사본 삭제 설정 유지**. 복사본 삭제를 끄면 세부 정보를 불러온 후에도 꺼진 상태가 유지됩니다. 불러오지 못하면 다시 시도할 수 있습니다.
-  - 삭제와 재대기열 등록 또는 토큰 취소가 겹칠 때 발생하는 상태 불일치를 수정했습니다. 파일 이름을 손실 없이 해석할 수 없으면 Git 검증 자료를 불완전한 것으로 표시합니다.
+- **작업 확인/수령 후 화면 갱신 지연, 긴 로딩 스피너 및 `task is not awaiting approval` 오오류 근본 수정** ([#73](https://github.com/Aenvo/MuseLink/issues/73)): 알림과 빠른 작업 목록의 핫 패스에서 불필요한 디스크 순회와 느린 Git 조회를 분리하고, 승인 응답을 즉시 권위 있게 반영해 늦게 도착한 이전 목록이 상태를 되돌리지 못하도록 차단했으며, 보관된 작업의 이전 알림이 반복 새로 고침을 유발하던 문제도 해결했습니다.
+  - `core/agent_tasks/{runtime,collaboration}.rs` 및 `service.rs`에 순수 메모리 `list_tasks_for_notifications()`, 보관 작업과 디스크 용량 순회를 생략하는 빠른 목록 경로, 쓰기 시 무효화되는 15초 `worktree_unmerged_cache`, 단조 증가 `AgentTasksSnapshot.change_seq`(오래된 종료 작업 보충 로드 시 전역 `change_seq` 증가 및 알림 전송)와 `"task is not awaiting approval"` 4개 언어 현지화를 추가했습니다. 프런트엔드 `pages/tasks.tsx`와 `archived-collab-dialog.tsx`는 `change_seq` 기반 단일 비행 병합 새로 고침과 실패 시 후속 재시도, `last_change_seq` 구스냅샷 덮어쓰기 차단, 단일·일괄 승인 공유 진행 잠금, 알림 `nonce`당 1회 누락 보충 조회, 보관 목록 수동 새로 고침, 명시 새로 고침 시 외부 병합 재확인 및 미측정 용량의 `0 B` 오표시 방지를 적용했습니다.
+- **휴지통 복사본 삭제 설정 초기화, 격리 복사본 패치 내보내기 누락 및 비-ASCII 별칭 인코딩 회귀 수정** ([#67](https://github.com/Aenvo/MuseLink/issues/67)): 작업을 휴지통으로 옮길 때 복사본 정리를 끄면 늦게 도착한 상세 응답이 이를 다시 체크하지 않도록 보호하고, 상세 로드 실패 시 위험한 확인을 막고 재시도를 지원합니다. 또한 detached HEAD 상태의 격리 복사본 정리 시 미병합 패치 내보내기가 생략되던 위험을 봉쇄하고, 비-ASCII 루트 별칭의 원본 읽기 인코딩 회귀 테스트를 보강했습니다.
+  - `pages/tasks.tsx`에서 요청 순번과 사용자 명시 선택 추적으로 휴지통 비동기 상세 로딩을 보호(오류·null·만료 응답 시 fail-closed로 확인 차단 및 취소 항상 허용)하고, `core/agent_tasks/{git_ops,runtime}.rs`에서 detached HEAD 패치 내보내기, `cleaned=true` 영속화 및 미병합 변경 보호를 수정했으며, `core/api.rs`에 비-ASCII 루트 별칭 및 경로의 `/agent/v1/read?raw=1` 종단간 인코딩 회귀 테스트를 추가했습니다.
 
 ## [v0.7.3] - 2026-12-23
 

@@ -151,7 +151,7 @@ MuseLink는 계정 안전을 희생하지 않고 Muse의 능력을 확장합니�
 3. Muse 토큰을 생성하고 선택한 연결 방식을 준비합니다(Funnel은 공개 접근 승인, Serve는 Muse를 실행하는 클라우드 PC가 같은 Tailnet에 연결되어 있는지 확인, Cloudflare는 **연결**에서 도메인 및 네임드 터널 구성). 그다음 연결을 시작하고 엔드포인트를 확인합니다.
 4. 이 컴퓨터의 기기 이름을 저장하고 연결 안내를 Muse에 전송합니다. Muse가 해당 이름으로 커넥터를 생성하거나 업데이트했는지 확인한 뒤, Muse가 회신한 보안 카드에 토큰을 붙여넣습니다.
 5. 승인된 범위 내의 민감하지 않은 파일을 선택해 Muse가 반환하는 내용을 확인합니다.
-6. **(선택) 로컬 코딩 Agent 협업 연결**: 좌측 사이드바 하단의 **Agent 연결**을 클릭해 설정이나 CLI 명령을 복사하고 Claude Code, Codex, Antigravity, Cursor 등 MCP 지원 로컬 Agent를 `127.0.0.1` 로컬 MCP에 연결합니다(Claude Code·Codex·Antigravity `agy`는 자동 실행 및 **사용자 지정 경로** 검증을 지원하며 VS Code / Cursor 플러그인 버전 Claude Code도 자동 감지). 이후 Muse에서 작업을 전달하면 **협업** 페이지에서 승인, Git Diff 검토 및 안전한 병합을 진행할 수 있습니다.
+6. **(선택) 로컬 코딩 Agent 협업 연결**: 좌측 사이드바 하단의 **Agent 연결**을 클릭해 설정이나 CLI 명령을 복사하고 Claude Code, Codex, Antigravity, Cursor 등 MCP 지원 로컬 Agent를 `127.0.0.1` 로컬 MCP에 연결합니다(Claude Code·Codex·Antigravity `agy`는 도구별 자동 실행 및 **사용자 지정 경로** 검증을 지원하며 VS Code / Cursor 플러그인 버전 Claude Code와 Codex Desktop 내장 CLI도 자동 감지). 이후 Muse에서 작업을 전달하면(특정 실행 도구를 지정해 오수령을 차단할 수 있으며 외부에는 추상 도구 ID만 공개하고 로컬 경로는 노출하지 않음) **협업** 페이지에서 승인, 필요 시 재할당, Git Diff 검토 및 안전한 병합을 진행할 수 있습니다.
 
    **Agent 연결 → 모델 관리**에서 Claude Code·Codex·Antigravity별 기본 모델을 저장할 수 있으며(CLI 자체 설정은 변경하지 않음), 대기 중인 작업 하단의 **바로 실행** 옆 드롭다운에서 이번 실행의 도구와 모델을 바로 전환할 수도 있습니다(Codex는 로컬 캐시 모델 자동 표시, Claude는 로컬 설정과 기본 별칭 통합, Antigravity는 필요 시 `agy models` 조회). 설정값과 CLI 자체 보고 모델은 로컬 원장에만 기록되어 **실행 기록 및 경로**에서 확인할 수 있으며(외부 전송 없음, 제공업체 최종 라우팅 검증 아님), 관리형 프로세스가 결과를 제출하지 않고 종료되면 **실행 중단**이 표시되어 확인 후 기존 변경 사항을 유지한 채 **작업 다시 열기**를 진행할 수 있습니다.
 

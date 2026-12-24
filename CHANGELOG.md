@@ -6,14 +6,31 @@
 
 ## [Unreleased]
 
+## [v0.7.4] - 2026-12-24
+
 ### 安全修复
-- **保持协作任务的令牌隔离**。回复或取消无权查看的任务时，不再透露该任务是否正在删除或清理副本。
+- **加固协作任务跨令牌隔离与删除/撤销并发防护**：回复、取消或引用依赖任务时先验证令牌可见范围再检查删除预留，无权访问的任务不再透露是否正在删除或清理副本；同步消除了任务删除与交棒、外部合并同步及令牌撤销并发时的状态冲突，并在 Git 文件名无法无损解码时自动进入保守保护分支。
+  - 在 `core/agent_tasks/{runtime,collaboration}.rs` 中将全部任务读写变更及 `submit_task` `depends_on` 校验调整为先执行 `visible_for` 再校验 `st.deleting` 与副本预留（非所有者统一返回 `NotFound` / 404，合法所有者冲突返回 `Conflict` / 409），为 `cancel_task` 等变更入口补齐 `st.deleting` 与 `TaskWorktreeOpGuard` 保护，离锁执行 Git 后重获状态锁复核删除预留并完善撤销补偿与逐条降级；在 `git_ops.rs` 中以 `-z` 逐项校验 UTF-8 路径，解码失败时将 `collection_complete` 置为 `false` 避免跳过未合并改动。
+
+### 新增功能
+- **支持协作任务定向指定执行工具、能力查询与防误抢**（[#70](https://github.com/Aenvo/MuseLink/issues/70)、[#71](https://github.com/Aenvo/MuseLink/issues/71)）：Muse 现可在派发任务前通过 `GET /agent/v1/agent-tasks/capabilities` 查询允许自动执行的工具与已接入的本机 MCP 客户端（仅返回抽象工具标识，不暴露本机路径或配置），并在派单时通过 `target_worker`（兼容别名 `target_agent`）定向指派 Claude Code、Codex、Antigravity，或 Cursor、OMP、OpenCode、Windsurf、Cline 等外部 MCP 客户端；定向任务严格防其他工具误抢，支持按工具独立开启自动执行与独立冷却，桌面端任务顶部路由行可一键改派、恢复原定执行人、查看待确认过期倒计时并按目标工具复制接手指令。建议现有用户在「连接」页重新复制最新接入说明发给 Muse 以启用该能力。
+  - 在 `core/agent_tasks/{model,runtime,handoff}.rs`、`core/api.rs`、`core/mcp_server.rs`、`core/cli_runner.rs`、`profile.rs` 与 `service.rs` 中新增 `TargetWorker`（3 个托管 CLI + 5 个外部 MCP 客户端及 `target_agent` 别名）、`GET /agent/v1/agent-tasks/capabilities`（返回 `allowed_auto_tools` 与活跃 `connected_mcp_workers`，零路径泄露）、按工具粒度启停的 `allowed_auto_tools`（旧版迁移不静默扩大自动执行授权）、单工具独立冷却队列，以及桌面端 `override_agent_task_worker` 改派/恢复与防错窗口接手提示；同步更新四语 `agent-setup.ts` 的能力查询、定向派单与 `accept` 自动收口指引。
+- **自动探测 Codex Desktop 桌面版内置 CLI**：在 Windows 与 macOS 上未单独安装全局 `codex` CLI 时，MuseLink 现会自动发现 Codex Desktop 桌面应用内置的命令行程序并标注「可用 · 桌面版」，开箱即可用于一键/自动执行与模型探测，无需手动填写自定义路径。
+  - 在 `core/cli_adapters.rs`、`core/cli_runner.rs` 与 `service.rs` 中新增 `DetectedCliSource::DesktopApp` 自动探测，校验二进制指纹与符号链接/重解析真实目标并在探针运行前将其纳入 `AccessRuntime` 动态写保护（解析失败或位于网络共享时 fail-closed 拒绝），前端与 VS Code / Cursor 版 Claude Code 插件保持一致的来源标注与悬停详情。
+- **新增西班牙语 README 使用文档**（[#72](https://github.com/Aenvo/MuseLink/pull/72)，感谢 [@iglm](https://github.com/iglm)）：新增完整的西班牙语文档 `README.es.md`，并在各语言 README 顶部语言切换栏补充 `Español` 入口，方便西班牙语社区了解与部署 MuseLink。
+  - 新增 `README.es.md` 并同步更新中、英、日、韩四语 `README*.md` 顶部导航栏；调整 `scripts/generate-release-notes.ps1` 的 `-ValidateSync` 校验逻辑，在保持中/英/日/韩 4 个官方应用语言严格 `README` + `CHANGELOG` 成对同步的同时，允许社区仅贡献单文件 `README.<locale>.md` 而不阻塞 CI。
+
+### 优化
+- **重构 Git 子进程有界超时清理与服务锁外 I/O 底座**：全部任务相关 Git 调用现均受硬超时与输出上限约束，超时或取消时立即回收整棵子进程树；同时将 CLI 探测与桌面状态写盘移出核心状态锁，显著降低大仓库或慢磁盘环境下的卡顿风险。
+  - 在 `core/agent_tasks/git_ops.rs` 中实现有界 `GitDeadline`、进程树回收（Windows `ChildJob` / Unix `setsid`+`killpg`）与超时副作用复核；在 `core/cli_runner.rs` 与 `service.rs` 中将 `probe_all_tools` 移出 `self.inner.lock()` 并新增 `desktop_save_lock` 串行落盘（严格维持 `cli_path_save_lock → desktop_save_lock → desktop` 锁序），并补充 `v0.7.3` `DesktopState` / `TaskRecord` / `TaskSpec::compute_hash()` 兼容快照回归测试。
+- **优化模型搜索短前缀精确命中与协作工作台交互体验**：在模型搜索框中输入短前缀或精确模型 ID 时，精确匹配项现优先置顶并支持直接回车选中；同步精简模型下拉列表与思考档位标签、统一任务顶部路由行与右上角菜单分层、扩大侧栏任务空间点击热区，并打磨已归档协作弹窗视觉层次。
+  - 在 `src/components/cli-model.tsx` 中修复 `ModelListPanel` 短前缀排序、键盘焦点/悬停/回车与输入法组合态同步，扁平化模型列表并将已存默认项置顶标记「默认 ✓」、定向任务弹窗隐藏重复顶部工具切换栏、思考档位首项更名为「默认」并保留全部 9 档动态思考级别；在 `task-detail.tsx`、`task-sidebar.tsx`、`archived-collab-dialog.tsx`、`pages/tasks.tsx` 与四语 `messages.ts` 中统一路由行品牌图标齐平、新增待确认任务实时过期倒计时、整理「⋯」菜单为白字副本操作 → 分割线 → 归档 + 唯一红色删除项并优化归档弹窗交互。
 
 ### 修复
-- **修复协作任务刷新和审批状态回退**（[#73](https://github.com/Aenvo/MuseLink/issues/73)）。延迟返回的列表不再让已确认任务重新显示确认按钮，打开已归档任务的旧通知也不会反复刷新。
-  - 归档列表支持手动刷新。刷新当前任务会复核外部合并结果，尚未统计的磁盘占用不再显示为零。
-- **保留移至回收站时的清理选择**。关闭副本清理后，延迟返回的详情不会重新勾选它。无法读取详情时可重试。
-  - 修复删除与重新入队或令牌撤销并发时的状态冲突。Git 文件名无法无损解码时，验收证据会标为不完整。
+- **根治任务确认/接取后界面刷新延迟、长时间转圈与误报 `task is not awaiting approval` 的问题**（[#73](https://github.com/Aenvo/MuseLink/issues/73)）：拆分通知与快速列表热路径以避免重复磁盘遍历与慢 Git 查询，审批操作现即时以权威结果落态并阻止延迟返回的旧列表回退状态，快速重复点击或大量任务下不再长时间转圈；同时修复打开已归档任务旧通知触发反复刷新的问题。
+  - 在 `core/agent_tasks/{runtime,collaboration}.rs` 与 `service.rs` 中新增纯内存 `list_tasks_for_notifications()`、跳过归档与磁盘遍历的快速列表路径、带写操作失效的 15 秒 `worktree_unmerged_cache` 与单调递增 `AgentTasksSnapshot.change_seq`（补载旧终态任务时推进全局 `change_seq` 并推送变更通知），并补齐 `"task is not awaiting approval"` 四语本地化；前端 `pages/tasks.tsx` 与 `archived-collab-dialog.tsx` 改由 `change_seq` 驱动单飞合并刷新与失败尾部补拉、按 `last_change_seq` 合并防止旧快照覆盖、为单项与批量审批共享在途保护、按通知 `nonce` 单次补拉缺失目标、支持归档列表手动刷新与显式刷新复核外部合并结果，未实测磁盘体积前不再显示为 `0 B`。
+- **修复回收站清理选择被延迟详情重置、隔离副本补丁导出缺口与非 ASCII 别名编码回归**（[#67](https://github.com/Aenvo/MuseLink/issues/67)）：移至回收站时关闭副本清理后，延迟返回的任务详情不再重新勾选它，详情加载失败时禁止危险确认并支持重试；同时彻底封堵隔离副本清理与分离 HEAD 场景下跳过补丁导出的风险，并补齐非 ASCII 根目录别名编码回归验证。
+  - 在 `pages/tasks.tsx` 中以请求序号与用户显式选择守卫回收站异步详情水合（失败、空对象或过期响应均 fail-closed 禁止确认且保持取消可用）；在 `core/agent_tasks/{git_ops,runtime}.rs` 中修复分离 HEAD 补丁导出、`cleaned=true` 状态落盘及未合并改动保护；在 `core/api.rs` 补充非 ASCII 根目录别名与中文路径经 `/agent/v1/read?raw=1` 的端到端编码回归测试。
 
 ## [v0.7.3] - 2026-12-23
 

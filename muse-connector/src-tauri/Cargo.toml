@@ -1,6 +1,6 @@
 [package]
 name = "muse-connector"
-version = "0.7.3"
+version = "0.7.4"
 description = "MuseLink extends what Muse can do on Windows, Linux, and macOS via Muse's official custom connector (no Muse account credentials) — dispatch tasks to local coding Agents (Claude Code, Codex, Antigravity, Cursor, and other MCP-compatible Agents) with isolated Git worktrees, DAG dependencies, and Git-evidence review, run sandboxed commands, and manage multiple devices with per-Muse tokens and out-of-band remote approval."
 license = "MIT"
 repository = "https://github.com/Aenvo/MuseLink"

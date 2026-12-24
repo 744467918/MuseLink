@@ -151,7 +151,7 @@ MuseLink 扩展 Muse 的能力，但不以你的账号安全为代价：一切�
 3. 生成 Muse 专用令牌并准备好所选连接方式：Funnel 按指引授权公网入口，Serve 需确认运行 Muse 的云电脑已加入同一 Tailnet，Cloudflare 在「连接」页配置域名与命名隧道；随后开启连接并验证入口。
 4. 保存这台电脑的设备名称，再把接入说明发给 Muse。确认 Muse 使用该名称创建或更新连接器，把专用令牌粘贴到 Muse 发来的安全卡片。
 5. 在授权范围内挑一份无敏感内容的文件试读，核对 Muse 返回的内容。
-6. **（可选）接入本机编程 Agent 协作**：点击左侧栏底部的「连接 Agent」，复制配置或 CLI 命令将本机支持 MCP 的 Agent（如 Claude Code、Codex、Antigravity、Cursor 等）接入 `127.0.0.1` 本地 MCP（Claude Code、Codex 与 Antigravity `agy` 支持自动托管拉起与「自定义路径」验证，VS Code / Cursor 插件版 Claude Code 亦可自动检出）；之后在 Muse 中直接派发任务，在「协作」页确认放行、审阅 Git Diff 并安全合并回主目录。
+6. **（可选）接入本机编程 Agent 协作**：点击左侧栏底部的「连接 Agent」，复制配置或 CLI 命令将本机支持 MCP 的 Agent（如 Claude Code、Codex、Antigravity、Cursor 等）接入 `127.0.0.1` 本地 MCP（Claude Code、Codex 与 Antigravity `agy` 支持按工具独立托管拉起与「自定义路径」验证，VS Code / Cursor 插件版 Claude Code 与 Codex Desktop 内置 CLI 亦可自动检出）；之后在 Muse 中直接派发任务（可定向指定执行工具并防其他 Agent 误抢，仅对外暴露抽象工具标识而不泄露本机路径），在「协作」页确认放行、按需改派执行工具、审阅 Git Diff 并安全合并回主目录。
 
    在「连接 Agent → 管理模型」可为 Claude Code、Codex、Antigravity 分别保存默认模型（仅影响之后启动的任务，不修改工具本身设置）；待接取任务底部也可直接展开下拉面板临时切换本次工具与模型（Codex 自动读取本机缓存列表、Claude 汇总本机配置与常用别名、Antigravity 按需读取 `agy models`）。任务本地账本会记录配置/自报模型（不外发，服务商最终路由仍以对应工具为准），展开「执行记录与目录」可查看明细；若托管进程中途退出未交付，任务将显示「执行中断」，确认「重新开放接手」即可保留已有改动交给其他工具继续。
 
