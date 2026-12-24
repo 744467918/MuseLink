@@ -652,12 +652,20 @@ async fn merge_task_worktree(
 #[tauri::command]
 async fn discard_task_worktree(
     task_id: String,
+    force_unmerged: Option<bool>,
+    expected_change_seq: Option<u64>,
     state: tauri::State<'_, Services>,
 ) -> Result<(), String> {
     let controller = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || controller.discard_task_worktree(&task_id))
-        .await
-        .map_err(|_| "failed to discard worktree".to_owned())?
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.discard_task_worktree(
+            &task_id,
+            force_unmerged.unwrap_or(false),
+            expected_change_seq,
+        )
+    })
+    .await
+    .map_err(|_| "failed to discard worktree".to_owned())?
 }
 #[tauri::command]
 async fn set_agent_task_archived(

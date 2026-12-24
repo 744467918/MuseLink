@@ -213,7 +213,6 @@ pub struct ServiceController {
     before_desktop_save: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     dispatch_owner: std::sync::OnceLock<std::sync::Weak<Self>>,
     cooldown_wake: std::sync::Mutex<Option<(Instant, tokio::sync::oneshot::Sender<()>)>>,
-    dispatch_pending_on_slot: AtomicBool,
     desktop: RwLock<DesktopState>,
     runtime: Mutex<Runtime>,
     status: watch::Sender<TunnelStatus>,
@@ -512,7 +511,6 @@ impl ServiceController {
             before_desktop_save: std::sync::OnceLock::new(),
             dispatch_owner: std::sync::OnceLock::new(),
             cooldown_wake: std::sync::Mutex::new(None),
-            dispatch_pending_on_slot: AtomicBool::new(false),
             desktop: RwLock::new(desktop),
             runtime: Mutex::new(Runtime {
                 api_task: None,
@@ -585,9 +583,7 @@ impl ServiceController {
             controller
                 .cli_runner
                 .set_on_reservation_released(Arc::new(move || {
-                    if let Some(ctrl) = weak_rel.upgrade()
-                        && ctrl.dispatch_pending_on_slot.swap(false, Ordering::AcqRel)
-                    {
+                    if let Some(ctrl) = weak_rel.upgrade() {
                         ctrl.wake_dispatch_at(Instant::now() + Duration::from_millis(50));
                     }
                 }));
@@ -3802,14 +3798,15 @@ impl ServiceController {
         {
             return;
         }
-        if self.cli_runner.active_and_reserved_count() >= MAX_CONCURRENT_AUTO_RUNS {
-            self.dispatch_pending_on_slot.store(true, Ordering::Release);
+        if !self
+            .cli_runner
+            .check_capacity_or_register_wait(MAX_CONCURRENT_AUTO_RUNS)
+        {
             return;
         }
         let detected = self.cli_runner.cached_detected_tools();
         let mut earliest: Option<Instant> = None;
         let mut retry_route = false;
-        let mut hit_capacity = false;
         for candidate in self.agent_tasks.list_queued_auto_dispatch_candidates() {
             let Some(tool) = (match candidate.target_worker {
                 Some(target) => target.as_managed_cli(),
@@ -3834,7 +3831,6 @@ impl ServiceController {
             match result {
                 Ok(_) => {}
                 Err(AutoStartError::AtCapacity) => {
-                    hit_capacity = true;
                     break;
                 }
                 Err(AutoStartError::ToolCooldown(until)) => {
@@ -3857,12 +3853,6 @@ impl ServiceController {
                     );
                 }
             }
-        }
-        if hit_capacity {
-            self.dispatch_pending_on_slot.store(true, Ordering::Release);
-        } else {
-            self.dispatch_pending_on_slot
-                .store(false, Ordering::Release);
         }
         if retry_route {
             // A change notification may have arrived while its old slot was held.
@@ -4113,15 +4103,20 @@ impl ServiceController {
         let out = self
             .agent_tasks
             .merge_worktree(task_id)
-            .map_err(|e| e.message().to_owned())?;
+            .map_err(|e| Self::localize_task_delete_error(&e))?;
         self.status.send_modify(|_| {});
         Ok(out)
     }
 
-    pub fn discard_task_worktree(&self, task_id: &str) -> Result<(), String> {
+    pub fn discard_task_worktree(
+        &self,
+        task_id: &str,
+        force_unmerged: bool,
+        expected_change_seq: Option<u64>,
+    ) -> Result<(), String> {
         self.agent_tasks
-            .discard_worktree(task_id)
-            .map_err(|e| e.message().to_owned())?;
+            .discard_worktree_with_options(task_id, force_unmerged, expected_change_seq)
+            .map_err(|e| Self::localize_task_delete_error(&e))?;
         self.status.send_modify(|_| {});
         Ok(())
     }
@@ -4134,32 +4129,61 @@ impl ServiceController {
         let view = self
             .agent_tasks
             .set_task_archived(task_id, archived)
-            .map_err(|e| e.message().to_owned())?;
+            .map_err(|e| Self::localize_task_delete_error(&e))?;
         self.status.send_modify(|_| {});
         Ok(view)
     }
 
     fn localize_task_delete_error(err: &crate::core::agent_tasks::TaskError) -> String {
-        match err.message() {
-            "managed worktree contains untracked, binary, or non-UTF-8 changes that cannot be exported as a lossless text patch; worktree retained" => {
-                msg(
-                    "隔离副本包含未跟踪、二进制或非 UTF-8 改动，无法无损导出纯文本补丁，已保留副本。可关闭「同时清理隔离代码副本」仅移走任务记录，或先在详情中手动丢弃副本后再删除。",
-                    "The isolated worktree contains untracked, binary, or non-UTF-8 changes that cannot be exported as a lossless text patch, so the worktree was kept. Turn off \"Also remove isolated worktree\" to recycle only the task record, or discard the worktree manually first.",
-                    "独立コピーに未追跡・バイナリ・非 UTF-8 の変更が含まれるためテキストパッチを完全出力できず、ワークツリーを保持しました。「独立コピーも削除」をオフにしてタスク記録のみ削除するか、先に手動でコピーを破棄してから削除してください。",
-                    "격리 복사본에 미추적·바이너리·비 UTF-8 변경 사항이 있어 무손실 텍스트 패치를 내보낼 수 없어 복사본을 유지했습니다. '격리 복사본 함께 정리'를 끄고 작업 기록만 삭제하거나, 먼저 복사본을 수동 폐기한 뒤 삭제하세요.",
-                )
-            }
+        let raw = err.message();
+        if let Some(kind) = raw.strip_prefix("worktree_patch_unsupported:") {
+            return match kind {
+                "staged_and_unstaged" | "unmerged" => msg(
+                    "隔离副本包含冲突或同时存在暂存区与工作区修改，无法无损导出纯文本补丁，已保留副本。可关闭「同时清理隔离代码副本」仅移走任务记录，或先在副本中核对并清理后再删除。",
+                    "The isolated worktree has merge conflicts or both staged and unstaged changes that cannot be exported losslessly as a single patch, so the worktree was kept. Turn off \"Also remove isolated worktree\" to recycle only the task record, or inspect and clean up the worktree first.",
+                    "独立コピーに競合またはステージ済みと未ステージの両方の変更が含まれるため、単一パッチとして無損失出力できずワークツリーを保持しました。「独立コピーも削除」をオフにしてタスク記録のみ削除するか、先にコピーを確認・整理してから削除してください。",
+                    "격리 복사본에 충돌 또는 스테이징과 작업 트리의 이중 변경이 포함되어 무손실 패치로 내보낼 수 없어 복사본을 유지했습니다. '격리 복사본 함께 정리'를 끄고 작업 기록만 삭제하거나 먼저 복사본을 확인·정리한 뒤 삭제하세요.",
+                ),
+                _ => msg(
+                    "隔离副本包含未跟踪、二进制或非 UTF-8 改动，无法无损导出纯文本补丁，已保留副本。可关闭「同时清理隔离代码副本」仅移走任务记录，或先在详情中确认并强制丢弃副本后再删除。",
+                    "The isolated worktree contains untracked, binary, or non-UTF-8 changes that cannot be exported as a lossless text patch, so the worktree was kept. Turn off \"Also remove isolated worktree\" to recycle only the task record, or inspect and explicitly discard the worktree first.",
+                    "独立コピーに未追跡・バイナリ・非 UTF-8 の変更が含まれるためテキストパッチを完全出力できず、ワークツリーを保持しました。「独立コピーも削除」をオフにしてタスク記録のみ削除するか、先に詳細画面で確認してコピーを破棄してから削除してください。",
+                    "격리 복사본에 미추적·바이너리·비 UTF-8 변경 사항이 있어 무손실 텍스트 패치를 내보낼 수 없어 복사본을 유지했습니다. '격리 복사본 함께 정리'를 끄고 작업 기록만 삭제하거나, 먼저 상세 화면에서 확인 후 복사본을 폐기한 뒤 삭제하세요.",
+                ),
+            };
+        }
+        if raw.starts_with("worktree_patch_transient:") {
+            return msg(
+                "导出隔离副本补丁时 Git 超时或执行失败，为保护改动已保留副本。请稍后重试，或关闭「同时清理隔离代码副本」仅移走任务记录。",
+                "Git timed out or failed while exporting the isolated worktree patch, so the worktree was kept to protect your changes. Retry later, or turn off \"Also remove isolated worktree\" to recycle only the task record.",
+                "独立コピーのパッチ出力中に Git がタイムアウトまたは失敗したため、変更保護のためワークツリーを保持しました。時間をおいて再試行するか、「独立コピーも削除」をオフにしてタスク記録のみ削除してください。",
+                "격리 복사본 패치를 내보내는 중 Git이 시간 초과되었거나 실패하여 변경 사항 보호를 위해 복사본을 유지했습니다. 잠시 후 다시 시도하거나 '격리 복사본 함께 정리'를 끄고 작업 기록만 삭제하세요.",
+            );
+        }
+        match raw {
+            "worktree_discard_has_unmerged" => msg(
+                "隔离副本中仍有未合并的新增改动，已阻止安全清理。请刷新查看改动，或明确选择放弃未合并改动后再清理。",
+                "The isolated worktree still has unmerged changes, so safe cleanup was blocked. Refresh to inspect the changes, or explicitly discard unmerged changes.",
+                "独立コピーに未マージの変更が残っているため安全なクリーンアップを中止しました。更新して変更を確認するか、未マージ変更の破棄を明示的に選択してください。",
+                "격리 복사본에 병합되지 않은 변경 사항이 남아 있어 안전 정리가 차단되었습니다. 새로고침해 변경 사항을 확인하거나 미병합 변경 폐기를 명시적으로 선택하세요.",
+            ),
             "task is already being deleted" | "task is being deleted" => msg(
                 "任务正在删除中，请稍候",
                 "Task is already being deleted",
                 "タスクは現在削除中です",
                 "작업이 이미 삭제 중입니다",
             ),
-            "task changed during deletion; retry" => msg(
-                "删除期间任务状态已变更，请刷新后重试",
-                "Task changed during deletion; refresh and retry",
-                "削除中にタスクの状態が変更されました。更新してから再試行してください",
-                "삭제 중 작업 상태가 변경되었습니다. 새로고침 후 다시 시도하세요",
+            "another worktree operation is in progress for this task" => msg(
+                "该任务正在执行另一项隔离副本操作，请稍候重试",
+                "Another worktree operation is already in progress for this task; retry shortly",
+                "このタスクでは別の独立コピー操作が進行中です。少し待ってから再試行してください",
+                "이 작업에서 다른 격리 복사본 작업이 진행 중입니다. 잠시 후 다시 시도하세요",
+            ),
+            "task changed; refresh and retry" | "task changed during deletion; retry" => msg(
+                "任务状态刚刚发生变更，请刷新后重试",
+                "Task state changed; refresh and retry",
+                "タスクの状態が変更されました。更新してから再試行してください",
+                "작업 상태가 변경되었습니다. 새로고침 후 다시 시도하세요",
             ),
             other => other.to_owned(),
         }
@@ -13437,10 +13461,10 @@ mod tests {
             .reserve_auto_dispatch("hold_2", Codex, 0, 1, MAX_CONCURRENT_AUTO_RUNS)
             .unwrap();
 
-        // Queue a 3rd task while slots are full -> schedule marks dispatch_pending_on_slot.
+        // Queue a 3rd task while slots are full -> schedule marks pending_slot_wakeup.
         let late = p2_queue(&ctrl, &p, Some(Codex), false);
         ctrl.schedule_auto_cli_dispatch();
-        assert!(ctrl.dispatch_pending_on_slot.load(Ordering::Acquire));
+        assert!(ctrl.cli_runner.has_pending_slot_wakeup());
         assert!(ctrl.agent_tasks.executions(&late).is_empty());
 
         // Drop both reservations (simulating both prepares failing) -> must auto-wake and launch `late`.
@@ -13513,13 +13537,52 @@ mod tests {
     fn p4_untracked_worktree_delete_error_is_localized_with_escape_guidance() {
         crate::profile::set_current_language(Language::Chinese);
         let err = crate::core::agent_tasks::TaskError::Conflict(
-            "managed worktree contains untracked, binary, or non-UTF-8 changes that cannot be exported as a lossless text patch; worktree retained"
-                .into(),
+            "worktree_patch_unsupported:untracked".into(),
         );
         let localized = ServiceController::localize_task_delete_error(&err);
         assert!(
             localized.contains("未跟踪") && localized.contains("同时清理隔离代码副本"),
             "expected localized Chinese escape guidance, got: {localized}"
         );
+        let transient = crate::core::agent_tasks::TaskError::Conflict(
+            "worktree_patch_transient:git timed out".into(),
+        );
+        let localized_transient = ServiceController::localize_task_delete_error(&transient);
+        assert!(
+            localized_transient.contains("超时")
+                && localized_transient.contains("同时清理隔离代码副本")
+                && !localized_transient.contains("丢弃"),
+            "transient patch error must not suggest discarding worktree: {localized_transient}"
+        );
+    }
+
+    #[tokio::test]
+    async fn p4_round2_stop_run_cancelling_reservation_wakes_waiting_auto_dispatch() {
+        use LocalCliTool::*;
+        let (ctrl, p) = p2_controller().await;
+        ctrl.set_agent_task_allowed_auto_tools(vec![Codex]).unwrap();
+        ctrl.set_agent_task_cli_settings(true, None, CliPermissionMode::WorkspaceAuto)
+            .await
+            .unwrap();
+
+        let _r1 = ctrl
+            .cli_runner
+            .reserve_auto_dispatch("hold_stop_1", Codex, 0, 1, MAX_CONCURRENT_AUTO_RUNS)
+            .unwrap();
+        let _r2 = ctrl
+            .cli_runner
+            .reserve_auto_dispatch("hold_stop_2", Codex, 0, 1, MAX_CONCURRENT_AUTO_RUNS)
+            .unwrap();
+
+        let late = p2_queue(&ctrl, &p, Some(Codex), false);
+        ctrl.schedule_auto_cli_dispatch();
+        assert!(ctrl.cli_runner.has_pending_slot_wakeup());
+        assert!(ctrl.agent_tasks.executions(&late).is_empty());
+
+        // B6: Cancelling a reservation via stop_run (while _r1 is still alive!) must still wake `late`.
+        assert!(ctrl.cli_runner.stop_run("hold_stop_1"));
+        p2_wait(&ctrl, || !ctrl.agent_tasks.executions(&late).is_empty()).await;
+        assert_eq!(ctrl.agent_tasks.executions(&late)[0].tool, Codex);
+        p2_finish(&ctrl).await;
     }
 }

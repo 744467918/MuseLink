@@ -141,6 +141,9 @@ window.renderQA = (patch) => {
     windowVisible: true,
     async run(_, command, args) {
       window.calls.push({ command, args });
+      if (state.commandErrors?.[command]) {
+        return { ok: false, error: state.commandErrors[command] };
+      }
       if (command === "resolve_network_folder") return args.path.startsWith("/Volumes/")
         ? { ok: true, data: args.path } : { ok: false, error: "invalid mount" };
       if (command === "pick_directory") return { ok: true, data: state.path ?? null };
@@ -187,7 +190,7 @@ window.renderQA = (patch) => {
             <Connect bridge={bridge} snapshot={bridge.snapshot} confirm={() => {}} />
           </div>
         ) : state.view === "page" ? (
-          <div className="flex h-screen"><Tasks bridge={bridge} confirm={() => {}} /></div>
+          <TasksTest bridge={bridge} />
         ) : state.view === "timer" ? (
           <>
             <GrantAnnouncements snapshot={bridge.snapshot} />
@@ -217,6 +220,24 @@ window.renderQA = (patch) => {
     </LanguageProvider>,
   ));
 };
+
+function TasksTest({ bridge }) {
+  const [confirmation, setConfirmation] = useState(null);
+  return (
+    <>
+      <div className="flex h-screen">
+        <Tasks bridge={bridge} confirm={setConfirmation} />
+      </div>
+      <ConfirmAction
+        value={confirmation}
+        close={() => setConfirmation(null)}
+        busy={!!bridge.busy}
+        error={bridge.error}
+        restoreFocus={() => {}}
+      />
+    </>
+  );
+}
 
 function SettingsTest({ bridge }) {
   const [confirmation, setConfirmation] = useState(null);

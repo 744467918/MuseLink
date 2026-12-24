@@ -157,6 +157,7 @@ export default function TasksPage({
   const [messageText, setMessageText] = useState("");
   const [trashTarget, setTrashTarget] = useState<TaskDetailView | null>(null);
   const [trashIncludeWorktree, setTrashIncludeWorktree] = useState(true);
+  const [trashError, setTrashError] = useState<string | null>(null);
   const [requeueDialog, setRequeueDialog] = useState<{
     task: TaskDetailView;
     note: string;
@@ -712,10 +713,17 @@ export default function TasksPage({
   const openTrashDialog = (task: TaskDetailView) => {
     setTrashTarget(task);
     setTrashIncludeWorktree(Boolean(task.worktree_branch && !task.worktree_cleaned));
+    setTrashError(null);
+  };
+
+  const closeTrashDialog = () => {
+    setTrashTarget(null);
+    setTrashError(null);
   };
 
   const confirmMoveToTrash = async () => {
     if (!trashTarget) return;
+    setTrashError(null);
     const task = trashTarget;
     const hasManagedWt = Boolean(task.worktree_branch && !task.worktree_cleaned);
     const includeWt = hasManagedWt && trashIncludeWorktree;
@@ -731,12 +739,14 @@ export default function TasksPage({
       undefined,
     );
     if (res.ok) {
-      setTrashTarget(null);
+      closeTrashDialog();
       const savedNote = res.data.patch_saved
         ? trash.movedWithPatch(formatBytes(res.data.freed_bytes))
         : trash.movedWithBytes(formatBytes(res.data.freed_bytes));
       toast.success(savedNote);
       await loadTasks();
+    } else {
+      setTrashError(diagnostic(res.error ?? t("移至回收站失败，请稍后重试")));
     }
   };
 
@@ -798,19 +808,26 @@ export default function TasksPage({
   };
 
   const handleDiscardWorktree = (task: TaskDetailView) => {
-    const alreadyMerged = task.worktree_merged;
+    const safeToClean = Boolean(task.worktree_merged && !task.worktree_has_unmerged);
+    const hasPostMergeChanges = Boolean(task.worktree_merged && task.worktree_has_unmerged);
     confirm({
-      title: alreadyMerged ? t("清理临时副本？") : t("放弃未合并的代码改动？"),
-      description: alreadyMerged
+      title: safeToClean ? t("清理临时副本？") : t("放弃未合并的代码改动？"),
+      description: safeToClean
         ? t("改动已合并回原项目，此操作只删除临时副本目录，不影响现有代码。")
-        : t("将删除此任务的独立副本及未合并改动，原项目文件不受影响。此操作无法撤销。"),
-      action: alreadyMerged ? t("清理副本") : t("放弃改动"),
-      variant: alreadyMerged ? "default" : "danger",
+        : hasPostMergeChanges
+          ? t("该副本此前虽已合并，但之后又产生了新的未合并改动。继续将永久删除这些新增改动，原项目文件不受影响。此操作无法撤销。")
+          : t("将删除此任务的独立副本及未合并改动，原项目文件不受影响。此操作无法撤销。"),
+      action: safeToClean ? t("清理副本") : t("放弃改动"),
+      variant: safeToClean ? "default" : "danger",
       execute: async () => {
         const res = await bridge.run(
           t("正在清理隔离副本"),
           "discard_task_worktree",
-          { taskId: task.task_id },
+          {
+            taskId: task.task_id,
+            forceUnmerged: !safeToClean,
+            expectedChangeSeq: task.last_change_seq,
+          },
           t("隔离副本已清理"),
         );
         await loadTasks();
@@ -1487,7 +1504,7 @@ export default function TasksPage({
       </Dialog>
 
       {/* 移至系统回收站 / 废纸篓确认弹窗 */}
-      <Dialog open={trashTarget !== null} onOpenChange={(open) => { if (!open) setTrashTarget(null); }}>
+      <Dialog open={trashTarget !== null} onOpenChange={(open) => { if (!open) closeTrashDialog(); }}>
         <DialogContent className="max-w-lg rounded-xl">
           <DialogHeader>
             <DialogTitle>{trash.confirmTaskTitle}</DialogTitle>
@@ -1509,7 +1526,13 @@ export default function TasksPage({
                     <span className="font-medium text-foreground">
                       {t("同时清理隔离代码副本（释放 {0}）", formatBytes(trashTarget.disk_usage.worktree_bytes))}
                     </span>
-                    <Switch checked={trashIncludeWorktree} onCheckedChange={setTrashIncludeWorktree} />
+                    <Switch
+                      checked={trashIncludeWorktree}
+                      onCheckedChange={(checked) => {
+                        setTrashIncludeWorktree(checked);
+                        setTrashError(null);
+                      }}
+                    />
                   </label>
                   {trashIncludeWorktree && trashTarget.worktree_has_unmerged ? (
                     <div className="rounded-md border border-status-error/45 bg-status-error/10 p-2 text-xs text-status-error">
@@ -1522,10 +1545,35 @@ export default function TasksPage({
                   {t("此操作不会删除或修改你的原项目目录文件。")}
                 </p>
               )}
+
+              {trashError ? (
+                <div
+                  role="alert"
+                  className="flex flex-col gap-2 rounded-md border border-status-error/45 bg-status-error/10 p-2.5 text-xs text-status-error"
+                >
+                  <p className="whitespace-pre-wrap break-words leading-relaxed">{trashError}</p>
+                  {trashTarget.worktree_branch && !trashTarget.worktree_cleaned && trashIncludeWorktree ? (
+                    <div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 text-xs"
+                        onClick={() => {
+                          setTrashIncludeWorktree(false);
+                          setTrashError(null);
+                        }}
+                      >
+                        {t("改为仅移走任务记录")}
+                      </Button>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           ) : null}
           <DialogFooter>
-            <Button variant="outline" onClick={() => setTrashTarget(null)}>
+            <Button variant="outline" onClick={closeTrashDialog}>
               {t("取消")}
             </Button>
             <Button variant="danger" disabled={busy} onClick={() => void confirmMoveToTrash()}>

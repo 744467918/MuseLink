@@ -1209,25 +1209,28 @@ export function TaskDetail({
             </button>
           ) : null}
 
-          {task.worktree_branch && !task.worktree_cleaned ? (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => {
-                setMoreOpen(false);
-                onDiscardWorktree(task);
-              }}
-              className={cn(
-                "flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left transition-colors disabled:pointer-events-none disabled:opacity-50",
-                task.worktree_merged
-                  ? "text-foreground hover:bg-accent"
-                  : "text-status-error hover:bg-status-error/10",
-              )}
-            >
-              <Trash2 className="size-3.5 shrink-0" />
-              <span>{task.worktree_merged ? t("清理临时副本") : t("放弃本次副本改动")}</span>
-            </button>
-          ) : null}
+          {task.worktree_branch && !task.worktree_cleaned ? (() => {
+            const safeToClean = Boolean(task.worktree_merged && !task.worktree_has_unmerged);
+            return (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setMoreOpen(false);
+                  onDiscardWorktree(task);
+                }}
+                className={cn(
+                  "flex w-full cursor-pointer items-center gap-2 rounded-[5px] px-2 py-1.5 text-left transition-colors disabled:pointer-events-none disabled:opacity-50",
+                  safeToClean
+                    ? "text-foreground hover:bg-accent"
+                    : "text-status-error hover:bg-status-error/10",
+                )}
+              >
+                <Trash2 className="size-3.5 shrink-0" />
+                <span>{safeToClean ? t("清理临时副本") : t("放弃本次副本改动")}</span>
+              </button>
+            );
+          })() : null}
 
           {canArchive ? (
             <button

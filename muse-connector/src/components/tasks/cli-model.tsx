@@ -523,6 +523,8 @@ function ModelListPanel({
                     setHighlightActive(true);
                   }}
                   onMouseEnter={() => {
+                    const focused = document.activeElement as HTMLElement | null;
+                    if (focused?.matches?.("[data-model-item]")) return;
                     setHighlightedIndex(index);
                     setHighlightActive(true);
                   }}

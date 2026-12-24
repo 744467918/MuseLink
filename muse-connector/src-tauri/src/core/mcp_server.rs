@@ -920,7 +920,7 @@ fn tool_definitions() -> Value {
                 "required": ["task_id", "worker_kind", "worker_id"],
                 "properties": {
                     "task_id": { "type": "string" },
-                    "cli_run_id": { "type": "string", "description": "Optional local launch reference, only when supplied in a MuseLink pickup prompt." },
+                    "cli_run_id": { "type": ["string", "null"], "minLength": 1, "description": "Optional local launch reference (string or null), only when supplied in a MuseLink pickup prompt." },
                     "worker_kind": { "type": "string", "description": "Client kind, e.g. antigravity, cursor, codex, claude_code, orca" },
                     "worker_id": { "type": "string", "description": "Unique identifier for this worker session" },
                     "worker_name": { "type": "string", "description": "Human-readable client display name" },
@@ -1996,6 +1996,19 @@ mod tests {
         )
         .await;
         assert_eq!(ok_null_claim["status"], "running");
+
+        // C1: muselink_claim_task schema advertises cli_run_id as ["string", "null"].
+        let defs = tool_definitions();
+        let claim_tool = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "muselink_claim_task")
+            .unwrap();
+        assert_eq!(
+            claim_tool["inputSchema"]["properties"]["cli_run_id"]["type"],
+            json!(["string", "null"])
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

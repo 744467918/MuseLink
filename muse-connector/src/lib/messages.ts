@@ -2549,6 +2549,9 @@ export const english = {
   "请指向底层 agy 命令行程序而非 Antigravity 桌面端（Windows 默认通常位于 %LOCALAPPDATA%\\agy\\bin\\agy.exe，macOS/Linux 通常位于 ~/.local/bin/agy）。": "Point to the underlying agy CLI executable rather than the Antigravity desktop app (typically %LOCALAPPDATA%\\agy\\bin\\agy.exe on Windows or ~/.local/bin/agy on macOS/Linux).",
   "检测到 {0} 插件版 Claude Code：若 ~/.claude/settings.json 未配置对应项，将在拉起时仅通过本机内存继承白名单环境变量与模型，绝不落盘或写入日志。": "Detected the {0} plugin build of Claude Code: missing allowlisted environment variables and model settings are passed in memory only at launch when not set in ~/.claude/settings.json, never saved to disk or logs.",
   "托管执行使用你本机 CLI 的账号与额度，MuseLink 仅负责确认入箱、独立副本隔离、进程治理与结果验收。": "Managed runs use your local CLI's own account and quota; MuseLink only handles task approval, isolated worktree execution, process lifecycle, and review.",
+  "该副本此前虽已合并，但之后又产生了新的未合并改动。继续将永久删除这些新增改动，原项目文件不受影响。此操作无法撤销。": "This worktree was previously merged, but new unmerged changes were made afterward. Continuing will permanently delete those new changes without affecting your main project files. This cannot be undone.",
+  "移至回收站失败，请稍后重试": "Failed to move to recycle bin; please try again",
+  "改为仅移走任务记录": "Move task record only instead",
 } as const;
 
 export const japanese: Record<keyof typeof english, string> = {
@@ -5102,6 +5105,9 @@ export const japanese: Record<keyof typeof english, string> = {
   "请指向底层 agy 命令行程序而非 Antigravity 桌面端（Windows 默认通常位于 %LOCALAPPDATA%\\agy\\bin\\agy.exe，macOS/Linux 通常位于 ~/.local/bin/agy）。": "Antigravity デスクトップアプリではなく基盤の agy CLI 実行ファイルを指定してください（Windows は通常 %LOCALAPPDATA%\\agy\\bin\\agy.exe、macOS/Linux は ~/.local/bin/agy です）。",
   "检测到 {0} 插件版 Claude Code：若 ~/.claude/settings.json 未配置对应项，将在拉起时仅通过本机内存继承白名单环境变量与模型，绝不落盘或写入日志。": "{0} プラグイン版 Claude Code を検出しました。~/.claude/settings.json に未設定の許可済み環境変数とモデルのみ起動時にメモリ経由で引き継ぎ、ディスクやログには保存しません。",
   "托管执行使用你本机 CLI 的账号与额度，MuseLink 仅负责确认入箱、独立副本隔离、进程治理与结果验收。": "自動実行はローカル CLI 側のアカウントと利用枠を使用します。MuseLink はタスク承認・独立コピー隔離・プロセス管理・検収のみを行います。",
+  "该副本此前虽已合并，但之后又产生了新的未合并改动。继续将永久删除这些新增改动，原项目文件不受影响。此操作无法撤销。": "このワークツリーは以前マージされましたが、その後新たに未マージの変更が加わっています。続行するとこれらの新しい変更は完全に削除されます（元のプロジェクトファイルには影響しません）。この操作は元に戻せません。",
+  "移至回收站失败，请稍后重试": "ゴミ箱への移動に失敗しました。時間をおいて再試行してください",
+  "改为仅移走任务记录": "タスク記録のみ削除に切り替え",
 };
 
 export const korean: Record<keyof typeof english, string> = {
@@ -7655,4 +7661,7 @@ export const korean: Record<keyof typeof english, string> = {
   "请指向底层 agy 命令行程序而非 Antigravity 桌面端（Windows 默认通常位于 %LOCALAPPDATA%\\agy\\bin\\agy.exe，macOS/Linux 通常位于 ~/.local/bin/agy）。": "Antigravity 데스크톱 앱이 아니라 하위 agy CLI 실행 파일을 지정하세요(Windows는 보통 %LOCALAPPDATA%\\agy\\bin\\agy.exe, macOS/Linux는 ~/.local/bin/agy입니다).",
   "检测到 {0} 插件版 Claude Code：若 ~/.claude/settings.json 未配置对应项，将在拉起时仅通过本机内存继承白名单环境变量与模型，绝不落盘或写入日志。": "{0} 플러그인 버전 Claude Code가 감지되었습니다. ~/.claude/settings.json에 없는 허용 목록 환경 변수와 모델만 실행 시 메모리로 전달되며 디스크나 로그에는 저장되지 않습니다.",
   "托管执行使用你本机 CLI 的账号与额度，MuseLink 仅负责确认入箱、独立副本隔离、进程治理与结果验收。": "관리형 실행은 로컬 CLI의 계정과 할당량을 사용하며, MuseLink는 작업 승인, 독립 복사본 격리, 프로세스 관리 및 검수만 담당합니다.",
+  "该副本此前虽已合并，但之后又产生了新的未合并改动。继续将永久删除这些新增改动，原项目文件不受影响。此操作无法撤销。": "이 격리 복사본은 이전에 병합되었지만 그 이후 새로운 미병합 변경 사항이 생겼습니다. 계속하면 해당 변경 사항이 영구 삭제되며 원본 프로젝트 파일에는 영향을 주지 않습니다. 이 작업은 되돌릴 수 없습니다.",
+  "移至回收站失败，请稍后重试": "휴지통으로 이동하지 못했습니다. 잠시 후 다시 시도하세요",
+  "改为仅移走任务记录": "작업 기록만 이동으로 전환",
 };

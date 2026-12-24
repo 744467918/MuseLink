@@ -147,46 +147,71 @@ pub(crate) fn parse_target_worker(raw: &str) -> Result<TargetWorker, String> {
     }
 }
 
-fn match_worker_prefix(lower: &str, prefix: &str) -> bool {
-    lower == prefix
-        || lower
-            .strip_prefix(prefix)
-            .is_some_and(|rest| rest.starts_with(['-', '_', ' ', '/']))
+fn is_version_token(s: &str) -> bool {
+    if s.is_empty() || s.len() > 32 {
+        return false;
+    }
+    let rest = s.strip_prefix('v').unwrap_or(s);
+    rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
 }
 
-/// 解析 MCP `worker_kind` 或 `clientInfo.name` 对应的抽象 `TargetWorker`（仅返回预定义枚举，绝不透出原始字符串）。
-pub(crate) fn parse_worker_kind_target(worker_kind: &str) -> Option<TargetWorker> {
-    if let Ok(exact) = parse_target_worker(worker_kind) {
+fn known_mcp_client_base(lower: &str) -> Option<TargetWorker> {
+    if let Ok(exact) = parse_target_worker(lower) {
         return Some(exact);
     }
-    let trimmed = worker_kind.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 || worker_kind.chars().any(char::is_control) {
+    match lower {
+        "claude-desktop" | "claude_desktop" | "claude-code-mcp" | "claude_code_mcp"
+        | "claude-mcp" | "claude_mcp" => Some(TargetWorker::Claude),
+        "codex-mcp-client" | "codex_mcp_client" | "codex-desktop" | "codex_desktop"
+        | "openai-codex-mcp" => Some(TargetWorker::Codex),
+        "antigravity-ide"
+        | "antigravity_ide"
+        | "antigravity-desktop"
+        | "antigravity_desktop"
+        | "agy-ide"
+        | "agy_ide"
+        | "agy-desktop"
+        | "agy_desktop" => Some(TargetWorker::Antigravity),
+        "cursor-vscode" | "cursor_vscode" | "cursor-desktop" | "cursor_desktop" | "cursor-mcp"
+        | "cursor_mcp" => Some(TargetWorker::Cursor),
+        "omp-mcp" | "omp_mcp" | "oh-my-pi-mcp" => Some(TargetWorker::Omp),
+        "opencode-desktop" | "opencode_desktop" | "opencode-mcp" | "opencode_mcp" => {
+            Some(TargetWorker::Opencode)
+        }
+        "windsurf-vscode" | "windsurf_vscode" | "windsurf-desktop" | "windsurf_desktop"
+        | "windsurf-mcp" | "windsurf_mcp" => Some(TargetWorker::Windsurf),
+        "cline-vscode" | "cline_vscode" | "cline-mcp" | "cline_mcp" => Some(TargetWorker::Cline),
+        _ => None,
+    }
+}
+
+/// 严格推断 MCP `clientInfo.name` 对应的 `TargetWorker`：仅接受已知别名、已知官方客户端标识，
+/// 或前述标识后接版本后缀（如 `cursor/0.49.0`、`cursor v1.2`、`omp-19.8.11`），拒绝任意自由后缀。
+pub(crate) fn infer_mcp_client_target_worker(client_name: &str) -> Option<TargetWorker> {
+    let trimmed = client_name.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || client_name.chars().any(char::is_control) {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if match_worker_prefix(&lower, "claude") {
-        Some(TargetWorker::Claude)
-    } else if match_worker_prefix(&lower, "codex") || match_worker_prefix(&lower, "openai-codex") {
-        Some(TargetWorker::Codex)
-    } else if match_worker_prefix(&lower, "antigravity") || match_worker_prefix(&lower, "agy") {
-        Some(TargetWorker::Antigravity)
-    } else if match_worker_prefix(&lower, "cursor") {
-        Some(TargetWorker::Cursor)
-    } else if match_worker_prefix(&lower, "omp") || match_worker_prefix(&lower, "oh-my-pi") {
-        Some(TargetWorker::Omp)
-    } else if match_worker_prefix(&lower, "opencode") || match_worker_prefix(&lower, "open-code") {
-        Some(TargetWorker::Opencode)
-    } else if match_worker_prefix(&lower, "windsurf") {
-        Some(TargetWorker::Windsurf)
-    } else if match_worker_prefix(&lower, "cline") {
-        Some(TargetWorker::Cline)
-    } else {
-        None
+    if let Some(exact) = known_mcp_client_base(&lower) {
+        return Some(exact);
     }
-}
-
-pub(crate) fn infer_mcp_client_target_worker(client_name: &str) -> Option<TargetWorker> {
-    parse_worker_kind_target(client_name)
+    for (idx, ch) in lower.char_indices() {
+        if !matches!(ch, '/' | ' ' | '-' | '_') {
+            continue;
+        }
+        let base = &lower[..idx];
+        let suffix = &lower[idx + ch.len_utf8()..];
+        if is_version_token(suffix)
+            && let Some(target) = known_mcp_client_base(base)
+        {
+            return Some(target);
+        }
+    }
+    None
 }
 
 impl LocalCliTool {
@@ -1023,10 +1048,8 @@ fn desktop_verify_failed_msg() -> String {
     )
 }
 
-fn verified_desktop_cli(path: &Path, probe: &impl Fn(&Path) -> bool) -> bool {
-    let Some(key) = desktop_fingerprint(path) else {
-        return false;
-    };
+fn verified_desktop_cli(path: &Path, probe: &impl Fn(&Path) -> bool) -> Option<DesktopFingerprint> {
+    let key = desktop_fingerprint(path)?;
     // Concurrent refreshes share one probe, while failed probes expire after a short TTL
     // and can be cleared immediately by explicit refreshes.
     let slot = {
@@ -1064,7 +1087,7 @@ fn verified_desktop_cli(path: &Path, probe: &impl Fn(&Path) -> bool) -> bool {
             }
         }
     };
-    ok && desktop_fingerprint(path).as_ref() == Some(&key)
+    (ok && desktop_fingerprint(path).as_ref() == Some(&key)).then_some(key)
 }
 
 fn probe_all_tools(custom_paths: &BTreeMap<LocalCliTool, String>) -> Vec<DetectedCliTool> {
@@ -1147,7 +1170,7 @@ fn probe_tools_with(
             if tool == LocalCliTool::Codex
                 && let Some(path) = candidates()
                     .into_iter()
-                    .find(|path| verified_desktop_cli(path, &probe))
+                    .find(|path| verified_desktop_cli(path, &probe).is_some())
             {
                 return DetectedCliTool {
                     tool,
@@ -1273,6 +1296,7 @@ struct ResolvedCliTarget {
 
 struct ActiveRun {
     cancel_tx: Option<oneshot::Sender<()>>,
+    cancelled: bool,
 }
 
 type LocalDiagnostic = Arc<dyn Fn(&str) + Send + Sync>;
@@ -1294,7 +1318,7 @@ pub(crate) struct AutoDispatchReservation {
 
 impl Drop for AutoDispatchReservation {
     fn drop(&mut self) {
-        let released = {
+        let wake = {
             let mut guard = self
                 .inner
                 .lock()
@@ -1302,12 +1326,12 @@ impl Drop for AutoDispatchReservation {
             // A cancelled reservation may already have a newer owner for this task.
             if guard.reservations.get(&self.task_id) == Some(&self.entry) {
                 guard.reservations.remove(&self.task_id);
-                true
+                std::mem::take(&mut guard.pending_slot_wakeup)
             } else {
                 false
             }
         };
-        if released
+        if wake
             && let Some(cb) = self
                 .on_released
                 .lock()
@@ -1322,6 +1346,7 @@ impl Drop for AutoDispatchReservation {
 struct RunnerInner {
     reservations: HashMap<String, AutoReservation>,
     next_reservation: u64,
+    pending_slot_wakeup: bool,
     custom_paths_gen: u64,
     local_diagnostic: Option<LocalDiagnostic>,
     custom_paths: BTreeMap<LocalCliTool, String>,
@@ -1340,6 +1365,8 @@ struct CachedAgyModels {
 pub(crate) struct CliRunner {
     #[cfg(test)]
     before_probe: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    before_spawn: RunnerCallbackSlot,
     inner: Arc<Mutex<RunnerInner>>,
     on_change: Arc<dyn Fn() + Send + Sync>,
     on_finished: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
@@ -1361,9 +1388,12 @@ impl CliRunner {
         Self {
             #[cfg(test)]
             before_probe: None,
+            #[cfg(test)]
+            before_spawn: Arc::new(Mutex::new(None)),
             inner: Arc::new(Mutex::new(RunnerInner {
                 reservations: HashMap::new(),
                 next_reservation: 0,
+                pending_slot_wakeup: false,
                 custom_paths_gen: 0,
                 local_diagnostic: None,
                 custom_paths,
@@ -1412,11 +1442,13 @@ impl CliRunner {
 
     #[cfg(test)]
     pub(crate) fn finish_for_test(&self, ledger: Ledger, id: &str, run: Execution) {
-        self.inner
-            .lock()
-            .unwrap()
-            .active
-            .insert(id.into(), ActiveRun { cancel_tx: None });
+        self.inner.lock().unwrap().active.insert(
+            id.into(),
+            ActiveRun {
+                cancel_tx: None,
+                cancelled: false,
+            },
+        );
         finish_run(
             &ledger,
             run,
@@ -1473,9 +1505,41 @@ impl CliRunner {
         self.inner.lock().unwrap().detected_cache = Some(items);
     }
 
+    #[cfg(test)]
     pub(crate) fn active_and_reserved_count(&self) -> usize {
         let guard = self.inner.lock().unwrap();
         guard.active.len() + guard.reservations.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_spawn_hook_for_test(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.before_spawn.lock().unwrap() = Some(cb);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_slot_wakeup(&self) -> bool {
+        self.inner.lock().unwrap().pending_slot_wakeup
+    }
+
+    fn notify_reservation_released(&self) {
+        if let Some(cb) = self
+            .on_reservation_released
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            cb();
+        }
+    }
+
+    pub(crate) fn check_capacity_or_register_wait(&self, limit: usize) -> bool {
+        let mut guard = self.inner.lock().unwrap();
+        if guard.active.len() + guard.reservations.len() >= limit {
+            guard.pending_slot_wakeup = true;
+            false
+        } else {
+            true
+        }
     }
 
     pub(crate) fn reserve_auto_dispatch(
@@ -1530,6 +1594,7 @@ impl CliRunner {
                 return Err(AutoStartError::RetryExhausted);
             }
             if guard.active.len() + guard.reservations.len() >= limit {
+                guard.pending_slot_wakeup = true;
                 return Err(AutoStartError::AtCapacity);
             }
         }
@@ -1840,9 +1905,9 @@ impl CliRunner {
                 let executable = item
                     .executable
                     .map(PathBuf::from)
-                    .filter(|path| verified_desktop_cli(path, &desktop_probe))
                     .ok_or_else(desktop_verify_failed_msg)?;
-                let fp = desktop_fingerprint(&executable).ok_or_else(desktop_verify_failed_msg)?;
+                let fp = verified_desktop_cli(&executable, &desktop_probe)
+                    .ok_or_else(desktop_verify_failed_msg)?;
                 Ok(ResolvedCliTarget {
                     executable,
                     editor_settings_path: None,
@@ -2005,13 +2070,6 @@ impl CliRunner {
                     guard.auto_dispatched.clear();
                 }
                 guard.auto_dispatched.insert((task_id.clone(), change_seq));
-                guard
-                    .auto_preflight_failures
-                    .remove(&(task_id.clone(), change_seq));
-            } else {
-                guard
-                    .auto_preflight_failures
-                    .retain(|(id, _), _| id != &task_id);
             }
             Self::insert_run_view(&mut guard, &task_id, view.clone());
             guard.reservations.remove(&task_id);
@@ -2019,6 +2077,7 @@ impl CliRunner {
                 task_id.clone(),
                 ActiveRun {
                     cancel_tx: Some(cancel_tx),
+                    cancelled: false,
                 },
             );
         }
@@ -2068,7 +2127,7 @@ impl CliRunner {
 
         let execution = Execution::new(tool, selection, &cwd, &extra_env, &invocation.args);
         if let Err(err) = record_local_execution(&ledger, &inner, &task_id, execution.clone()) {
-            {
+            let wake_slot = {
                 let mut guard = inner.lock().unwrap();
                 guard.active.remove(&task_id);
                 if let Some(change_seq) = auto_dispatch {
@@ -2097,15 +2156,30 @@ impl CliRunner {
                         error: Some(err.clone()),
                     },
                 );
-            }
+                std::mem::take(&mut guard.pending_slot_wakeup)
+            };
             (on_change)();
-            if let Some(cb) = self.on_reservation_released.lock().unwrap().clone() {
-                cb();
+            if wake_slot {
+                self.notify_reservation_released();
             }
             return Err(AutoStartError::Failed(err));
         }
 
-        if cancel_rx.try_recv().is_ok() {
+        let cancelled_before_spawn = {
+            let mut guard = inner.lock().unwrap();
+            if let Some(change_seq) = auto_dispatch {
+                guard
+                    .auto_preflight_failures
+                    .remove(&(task_id.clone(), change_seq));
+            } else {
+                guard
+                    .auto_preflight_failures
+                    .retain(|(id, _), _| id != &task_id);
+            }
+            guard.active.get(&task_id).is_none_or(|run| run.cancelled)
+                || cancel_rx.try_recv().is_ok()
+        };
+        if cancelled_before_spawn {
             finish_run(
                 &ledger,
                 execution,
@@ -2144,6 +2218,8 @@ impl CliRunner {
         let expected_desktop_target = target
             .desktop_fingerprint
             .map(|fp| (target.executable.clone(), fp));
+        #[cfg(test)]
+        let before_spawn = self.before_spawn.lock().unwrap().clone();
         tauri::async_runtime::spawn(async move {
             run_managed_cli(
                 ledger,
@@ -2165,6 +2241,8 @@ impl CliRunner {
                 run_timeout,
                 pre_claim_timeout,
                 cancel_rx,
+                #[cfg(test)]
+                before_spawn,
             )
             .await;
         });
@@ -2328,32 +2406,48 @@ impl CliRunner {
     }
 
     pub(crate) fn stop_run(&self, task_id: &str) -> bool {
-        let (stopped, cancel_tx) = {
+        let (stopped, cancel_tx, wake_slot) = {
             let mut guard = self.inner.lock().unwrap();
             if let Some(run) = guard.active.get_mut(task_id) {
-                (true, run.cancel_tx.take())
+                run.cancelled = true;
+                (true, run.cancel_tx.take(), false)
+            } else if guard.reservations.remove(task_id).is_some() {
+                let wake = std::mem::take(&mut guard.pending_slot_wakeup);
+                (true, None, wake)
             } else {
-                (guard.reservations.remove(task_id).is_some(), None)
+                (false, None, false)
             }
         };
         if let Some(tx) = cancel_tx {
             let _ = tx.send(());
         }
+        if wake_slot {
+            self.notify_reservation_released();
+        }
         stopped
     }
 
     pub(crate) fn stop_all(&self) {
-        let senders: Vec<oneshot::Sender<()>> = {
+        let (senders, wake_slot) = {
             let mut guard = self.inner.lock().unwrap();
+            let had_reservations = !guard.reservations.is_empty();
             guard.reservations.clear();
-            guard
+            let wake = had_reservations && std::mem::take(&mut guard.pending_slot_wakeup);
+            let senders: Vec<oneshot::Sender<()>> = guard
                 .active
                 .values_mut()
-                .filter_map(|run| run.cancel_tx.take())
-                .collect()
+                .filter_map(|run| {
+                    run.cancelled = true;
+                    run.cancel_tx.take()
+                })
+                .collect();
+            (senders, wake)
         };
         for tx in senders {
             let _ = tx.send(());
+        }
+        if wake_slot {
+            self.notify_reservation_released();
         }
     }
 }
@@ -2411,8 +2505,13 @@ async fn run_managed_cli(
     run_timeout: Duration,
     pre_claim_timeout: Duration,
     mut cancel_rx: oneshot::Receiver<()>,
+    #[cfg(test)] before_spawn: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
-    if cancel_rx.try_recv().is_ok() {
+    let early_cancelled = {
+        let guard = inner.lock().unwrap();
+        guard.active.get(&task_id).is_none_or(|run| run.cancelled) || cancel_rx.try_recv().is_ok()
+    };
+    if early_cancelled {
         finish_run(
             &ledger,
             execution,
@@ -2473,9 +2572,37 @@ async fn run_managed_cli(
         });
     }
 
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(err) => {
+    #[cfg(test)]
+    if let Some(hook) = before_spawn {
+        hook();
+    }
+
+    // Serialize the final cancellation check with synchronous `cmd.spawn()` under `inner`
+    // (no `.await` while held) so `stop_run` cannot race into the spawn window.
+    let spawn_result = {
+        let guard = inner.lock().unwrap();
+        let cancelled = guard.active.get(&task_id).is_none_or(|run| run.cancelled)
+            || cancel_rx.try_recv().is_ok();
+        if cancelled { None } else { Some(cmd.spawn()) }
+    };
+    let mut child = match spawn_result {
+        None => {
+            finish_run(
+                &ledger,
+                execution,
+                &inner,
+                &on_change,
+                &on_finished,
+                &task_id,
+                "stopped",
+                None,
+                None,
+                Some("stopped by user".to_owned()),
+            );
+            return;
+        }
+        Some(Ok(child)) => child,
+        Some(Err(err)) => {
             finish_run(
                 &ledger,
                 execution,
@@ -2820,6 +2947,7 @@ fn finish_run(
     {
         let mut guard = inner.lock().unwrap();
         guard.active.remove(task_id);
+        guard.pending_slot_wakeup = false;
         if let Some(view) = guard.runs.get_mut(task_id) {
             view.state = state;
             view.finished_at = Some(now_iso());
@@ -2852,8 +2980,16 @@ mod tests {
         path
     }
 
+    fn desktop_cache_test_lock() -> &'static Mutex<()> {
+        static LOCK: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| Mutex::new(()));
+        &LOCK
+    }
+
     #[test]
     fn p2_desktop_priority_rejection_and_fingerprint_refresh() {
+        let _guard = desktop_cache_test_lock()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         use LocalCliTool::Codex;
         let base =
             std::env::temp_dir().join(format!("muse-desktop-{}", crate::core::token::generate()));
@@ -2964,9 +3100,9 @@ mod tests {
         }
         let path = link.join("resources").join(real.file_name().unwrap());
         assert!(path.is_file());
-        assert!(!verified_desktop_cli(&path, &|_| panic!(
-            "must reject link before probing"
-        )));
+        assert!(
+            verified_desktop_cli(&path, &|_| panic!("must reject link before probing")).is_none()
+        );
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -4305,6 +4441,9 @@ mod tests {
 
     #[test]
     fn p4_desktop_candidates_protected_before_probe_and_failed_probe_recovers_on_refresh() {
+        let _guard = desktop_cache_test_lock()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         // P0-04: fixed Codex Desktop candidates are write-protected even before first probe.
         let candidates = cli_adapters::codex_desktop_candidates();
         if !candidates.is_empty() {
@@ -4333,10 +4472,10 @@ mod tests {
                 false
             }
         };
-        assert!(!verified_desktop_cli(&path, &fail_first));
+        assert!(verified_desktop_cli(&path, &fail_first).is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         // Short-TTL caches failure before refresh.
-        assert!(!verified_desktop_cli(&path, &fail_first));
+        assert!(verified_desktop_cli(&path, &fail_first).is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // Clearing failed cache (as done by refresh_detected_tools) allows immediate recovery.
@@ -4365,8 +4504,9 @@ mod tests {
                 true
             })
         });
-        assert!(t1.join().unwrap());
-        assert!(t2.join().unwrap());
+        let fp1 = t1.join().unwrap();
+        let fp2 = t2.join().unwrap();
+        assert!(fp1.is_some() && fp1 == fp2);
         assert_eq!(
             ok_calls.load(Ordering::SeqCst),
             1,
@@ -4586,6 +4726,265 @@ mod tests {
         assert!(
             !spawned_marker.exists(),
             "stopped launch must never spawn CLI process"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p4_round2_strict_mcp_client_inference() {
+        assert_eq!(
+            infer_mcp_client_target_worker("cursor"),
+            Some(TargetWorker::Cursor)
+        );
+        assert_eq!(
+            infer_mcp_client_target_worker("cursor-vscode"),
+            Some(TargetWorker::Cursor)
+        );
+        assert_eq!(
+            infer_mcp_client_target_worker("cursor/0.49.1"),
+            Some(TargetWorker::Cursor)
+        );
+        assert_eq!(
+            infer_mcp_client_target_worker("codex-mcp-client"),
+            Some(TargetWorker::Codex)
+        );
+        assert_eq!(
+            infer_mcp_client_target_worker("claude-desktop"),
+            Some(TargetWorker::Claude)
+        );
+        assert_eq!(
+            infer_mcp_client_target_worker("omp-19.8.11"),
+            Some(TargetWorker::Omp)
+        );
+        assert_eq!(
+            infer_mcp_client_target_worker("opencode v1.2.0"),
+            Some(TargetWorker::Opencode)
+        );
+        for rejected in [
+            "cursor-other",
+            "codex-helper",
+            "omp-",
+            "cline/anything",
+            "my-cursor",
+            "cursor-vscode-evil",
+        ] {
+            assert_eq!(
+                infer_mcp_client_target_worker(rejected),
+                None,
+                "must reject non-version suffix `{rejected}`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn p4_round2_stop_before_spawn_and_save_failure_retry_exhaustion() {
+        use crate::core::access_runtime::AccessRuntime;
+        use crate::core::agent_tasks::{AgentTaskRuntime, WorkspaceMode};
+        use crate::core::agent_tokens::{AgentPrincipal, AgentTaskInboxMode, AgentTokenScopes};
+        use crate::profile::{ProfileKind, RuntimeProfile};
+
+        let base = std::env::temp_dir().join(format!(
+            "muse-p4r2-spawn-retry-{}",
+            crate::core::token::generate()
+        ));
+        let home = base.join("home");
+        let work = base.join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let spawned_marker = base.join("spawned.flag");
+        let mock_cli = write_test_script(
+            &base,
+            "mock-claude",
+            &format!(
+                "@echo off\r\necho spawned > \"{}\"\r\nexit /b 0\r\n",
+                spawned_marker.display()
+            ),
+            &format!(
+                "#!/bin/sh\necho spawned > \"{}\"\nexit 0\n",
+                spawned_marker.display()
+            ),
+        );
+
+        let profile = RuntimeProfile {
+            home: home.clone(),
+            kind: ProfileKind::Development,
+            onboarding_qa: false,
+        };
+        let (access, _) = AccessRuntime::open(&profile);
+        let runtime = AgentTaskRuntime::new(
+            &home,
+            true,
+            WorkspaceMode::Inplace,
+            AgentTaskInboxMode::NotifyDirect,
+            access,
+        );
+        let policy = crate::core::access::AccessPolicy {
+            mode: crate::core::access::ScopeMode::Folders,
+            roots: [("work".into(), work.clone())].into(),
+            read: crate::core::access::GrantScope::Folders,
+            write: crate::core::access::GrantScope::Folders,
+            search: crate::core::access::GrantScope::Folders,
+            ..Default::default()
+        };
+        runtime.access_for_test().save(policy, false).unwrap();
+        let principal = AgentPrincipal {
+            token_id: "tok_r2".into(),
+            muse_name: Some("Muse".into()),
+            previous_muse_name: None,
+            note: String::new(),
+            token_hint: "mfa_r2".into(),
+            scopes: AgentTokenScopes {
+                search: true,
+                read: true,
+                write: true,
+                exec: false,
+                agent_tasks: true,
+            },
+            agent_task_inbox_mode: AgentTaskInboxMode::NotifyDirect,
+            roots: None,
+        };
+
+        let runner = Arc::new(CliRunner::new(
+            BTreeMap::from([(
+                LocalCliTool::Claude,
+                mock_cli.to_string_lossy().into_owned(),
+            )]),
+            Arc::new(|| {}),
+        ));
+        let _ = runner.detected_tools();
+
+        // B5: 3 consecutive record_execution disk failures on the same (task_id, change_seq)
+        // must exhaust MAX_AUTO_PREFLIGHT_RETRIES and return RetryExhausted on the 4th reserve.
+        let (_, fail_created) = runtime
+            .submit_task(
+                &principal,
+                crate::core::agent_tasks::AgentTaskSubmitRequest {
+                    target_worker: Some("claude".into()),
+                    title: "Retry exhaustion".into(),
+                    goal: "Ensure 3 save failures stop infinite auto retry".into(),
+                    root: "work".into(),
+                    cwd: String::new(),
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["none".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::Inplace),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(300),
+                    max_revisions: Some(1),
+                    idempotency_key: "idem-p4r2-b5".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        let fail_dir = runtime.task_dir_for_test(&fail_created.task_id);
+        std::fs::remove_dir_all(&fail_dir).unwrap();
+        std::fs::write(&fail_dir, b"block-meta-save").unwrap();
+
+        for attempt in 0..MAX_AUTO_PREFLIGHT_RETRIES {
+            let res = runner
+                .reserve_auto_dispatch(&fail_created.task_id, LocalCliTool::Claude, 0, 1, 2)
+                .unwrap_or_else(|e| panic!("attempt {attempt} should reserve, got {e:?}"));
+            let err = runner.start_auto_selected(
+                Selection::default(),
+                Arc::downgrade(&runtime),
+                res,
+                1,
+                || Ok(()),
+                work.clone(),
+                "hello".into(),
+                CliPermissionMode::WorkspaceAuto,
+                Duration::from_secs(30),
+            );
+            assert!(matches!(err, Err(AutoStartError::Failed(_))));
+        }
+        assert!(matches!(
+            runner.reserve_auto_dispatch(&fail_created.task_id, LocalCliTool::Claude, 0, 1, 2),
+            Err(AutoStartError::RetryExhausted)
+        ));
+        // A newer change_seq is allowed to retry cleanly.
+        assert!(
+            runner
+                .reserve_auto_dispatch(&fail_created.task_id, LocalCliTool::Claude, 0, 2, 2)
+                .is_ok()
+        );
+
+        // B4: stop_run arriving inside run_managed_cli right before cmd.spawn() must prevent spawn.
+        let (_, b4_created) = runtime
+            .submit_task(
+                &principal,
+                crate::core::agent_tasks::AgentTaskSubmitRequest {
+                    target_worker: Some("claude".into()),
+                    title: "Stop right before spawn".into(),
+                    goal: "Ensure stop_run serializes with cmd.spawn".into(),
+                    root: "work".into(),
+                    cwd: String::new(),
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["none".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::Inplace),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(300),
+                    max_revisions: Some(1),
+                    idempotency_key: "idem-p4r2-b4".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        runner.set_before_spawn_hook_for_test(Arc::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        }));
+        let res_b4 = runner
+            .reserve_manual(&b4_created.task_id, LocalCliTool::Claude, 0)
+            .unwrap();
+        let _ = runner
+            .start_selected(
+                Selection::default(),
+                Arc::downgrade(&runtime),
+                res_b4,
+                || Ok(()),
+                work,
+                "hello".into(),
+                CliPermissionMode::WorkspaceAuto,
+                Duration::from_secs(30),
+            )
+            .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(runner.stop_run(&b4_created.task_id));
+        release_tx.send(()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while runner.active_count() > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(runner.active_count(), 0);
+        let snap = runner.snapshot(false, None, CliPermissionMode::WorkspaceAuto);
+        let run_view = snap
+            .runs
+            .iter()
+            .find(|r| r.task_id == b4_created.task_id)
+            .unwrap();
+        assert_eq!(run_view.state, "stopped");
+        assert!(
+            !spawned_marker.exists(),
+            "stop_run right before cmd.spawn() must never spawn the child process"
         );
 
         let _ = std::fs::remove_dir_all(&base);

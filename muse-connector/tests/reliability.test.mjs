@@ -1768,3 +1768,119 @@ test("external MCP target (Cursor) shows neutral MCP guidance instead of unavail
     args: {taskId:"qa", newTool:null, expectedChangeSeq:16},
   });
 });
+
+test("post-merge unmerged worktree requires destructive discard with forceUnmerged=true while clean merged uses safe cleanup", async t => {
+  const postMergeDirtyTask = {
+    ...modelTask,
+    status: "completed",
+    last_change_seq: 21,
+    worktree_branch: "muselink/qa-post-merge",
+    worktree_merged: true,
+    worktree_cleaned: false,
+    worktree_has_unmerged: true,
+    disk_usage: { record_bytes: 1024, handoff_bytes: 0, worktree_bytes: 4096, total_bytes: 5120 },
+  };
+  const {page, calls} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    taskRows: [postMergeDirtyTask],
+  });
+
+  await page.getByRole("button", {name:"More task actions"}).click();
+  const discardItem = page.getByRole("button", {name:"Discard isolated copy"});
+  await discardItem.waitFor();
+  assert.equal(await page.getByRole("button", {name:"Clean up copy"}).count(), 0);
+  await discardItem.click();
+  await page.getByText(/previously merged, but new unmerged changes were made afterward/i).waitFor();
+  await page.getByRole("button", {name:"Discard changes"}).click();
+  assert.deepEqual((await calls()).at(-1), {
+    command: "discard_task_worktree",
+    args: {taskId:"qa", forceUnmerged:true, expectedChangeSeq:21},
+  });
+
+  // Clean merged worktree still uses safe cleanup with forceUnmerged=false.
+  const cleanMergedTask = {
+    ...postMergeDirtyTask,
+    last_change_seq: 22,
+    worktree_has_unmerged: false,
+  };
+  const {page: page2, calls: calls2} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    taskRows: [cleanMergedTask],
+  });
+  await page2.getByRole("button", {name:"More task actions"}).click();
+  await page2.getByRole("button", {name:"Clean up copy"}).click();
+  await page2.getByRole("button", {name:"Clean up worktree"}).click();
+  assert.deepEqual((await calls2()).at(-1), {
+    command: "discard_task_worktree",
+    args: {taskId:"qa", forceUnmerged:false, expectedChangeSeq:22},
+  });
+});
+
+test("trash dialog displays delete failure inline inside modal and offers record-only switch", async t => {
+  const errText = "Git timed out while exporting the isolated worktree patch; worktree kept.";
+  const terminalTask = {
+    ...modelTask,
+    status: "completed",
+    worktree_branch: "muselink/qa-trash",
+    worktree_merged: false,
+    worktree_cleaned: false,
+    worktree_has_unmerged: true,
+    disk_usage: { record_bytes: 1024, handoff_bytes: 0, worktree_bytes: 4096, total_bytes: 5120 },
+  };
+  const {page, calls} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    taskRows: [terminalTask],
+    commandErrors: { delete_agent_task_to_trash: errText },
+  });
+
+  await page.getByRole("button", {name:"More task actions"}).click();
+  await page.getByRole("button", {name:/Move to (Trash|Recycle Bin)/i}).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.waitFor();
+  await dialog.getByRole("button", {name:/Move to (Trash|Recycle Bin)/i}).click();
+
+  // B9: Error must be visibly rendered inside the modal dialog itself.
+  const alert = dialog.getByRole("alert");
+  await alert.waitFor();
+  assert.ok((await alert.innerText()).includes(errText));
+
+  // Clicking the escape button unchecks worktree cleanup and clears the inline error.
+  await dialog.getByRole("button", {name:"Move task record only instead"}).click();
+  assert.equal(await dialog.getByRole("alert").count(), 0);
+  const wtSwitch = dialog.getByRole("switch");
+  assert.equal(await wtSwitch.getAttribute("aria-checked"), "false");
+  assert.equal((await calls()).at(-1).command, "delete_agent_task_to_trash");
+});
+
+test("hovering another model item while keyboard focus is on a model button keeps highlight synced with Enter", async t => {
+  const {page} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    cli_models: {
+      configured: {},
+      recent: {codex: ["gpt-6.3-astra"]},
+      available: {codex: ["gpt-6.3"]},
+      model_labels: {},
+      effort_options: {},
+    },
+    taskRows: [modelTask],
+  });
+  const choose = page.getByRole("button", {name:/Choose tool and model/});
+  await choose.click();
+  const search = page.getByRole("textbox", {name:"Search or enter a model ID"});
+  await search.fill("gpt-6.3");
+
+  const items = page.locator("[data-model-item]");
+  await items.first().waitFor();
+  // Focus button 0 (`gpt-6.3`) via Tab, then hover mouse over button 1 (`gpt-6.3-astra`).
+  await search.press("Tab");
+  await items.nth(1).hover();
+  // C3: Highlight must stay on focused button 0 and Enter must select button 0.
+  assert.equal(await items.nth(0).getAttribute("data-highlighted"), "true");
+  assert.equal(await items.nth(1).getAttribute("data-highlighted"), null);
+  await page.keyboard.press("Enter");
+  assert.equal(await choose.getAttribute("aria-label"), "Choose tool and model · Codex · gpt-6.3");
+});
