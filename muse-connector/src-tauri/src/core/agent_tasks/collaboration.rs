@@ -210,6 +210,9 @@ impl AgentTaskRuntime {
 
     pub fn unblock_task(&self, id: &str, actor_label: &str) -> Result<TaskDetailView, TaskError> {
         let mut st = self.current_state();
+        if st.deleting.contains(id) {
+            return Err(TaskError::Conflict("task is being deleted".to_owned()));
+        }
         let t = st.tasks.get_mut(id).ok_or(TaskError::NotFound)?;
         if t.status != BlockedByDependency {
             return Err(TaskError::Conflict(
@@ -362,6 +365,9 @@ impl AgentTaskRuntime {
         let is_desktop = worker_id.is_none() && actor == "desktop:local";
         // Capture the owner's exact version before leaving the mutex for Git.
         let (version, cwd, mode, baseline, scope, excluded, worktree) = {
+            if st.deleting.contains(id) {
+                return Err(TaskError::Conflict("task is being deleted".to_owned()));
+            }
             let t = st.tasks.get(id).ok_or(TaskError::NotFound)?;
             if st.is_effectively_archived(t) {
                 return Err(TaskError::Conflict(

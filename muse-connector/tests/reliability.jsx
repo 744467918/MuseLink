@@ -36,7 +36,24 @@ window.__TAURI_INTERNALS__ = {
       if (window.deferCanPrune) return new Promise(resolve => { window.resolveCanPrune = resolve; });
       return !window.unreadableStore;
     }
-    if (command === "list_agent_tasks") return state.taskRows;
+    if (command === "list_agent_tasks") {
+      window.listTaskCalls = (window.listTaskCalls ?? 0) + 1;
+      if (window.deferListTasks) {
+        return new Promise((resolve) => {
+          window.pendingListTasks = window.pendingListTasks ?? [];
+          window.pendingListTasks.push(() => resolve(state.taskRows));
+        });
+      }
+      return state.taskRows;
+    }
+    if (command === "get_agent_task") {
+      window.getTaskCalls = (window.getTaskCalls ?? 0) + 1;
+      return (
+        state.taskDetails?.[args.taskId] ??
+        (state.taskRows ?? []).find((t) => t.task_id === args.taskId) ??
+        null
+      );
+    }
     if (command === "cli_model_config") {
       if (state.cli_models) return state.cli_models;
       return {
@@ -122,6 +139,7 @@ window.__TAURI_INTERNALS__ = {
 };
 window.emitClear = () => listeners["bridge-log-gap"]({ payload: "cleared" });
 window.emitLog = payload => listeners["bridge-log"]({ payload });
+window.emitTasksChanged = (seq = 1) => listeners["agent-tasks-changed"]?.({ payload: seq });
 
 const state = {
   view: "roots", open: true, tokens: [], timed_grants: [],
@@ -178,6 +196,18 @@ window.renderQA = (patch) => {
       }
       if (command === "clear_logs") {
         return { ok: true, data: { removed: state.clearRemoved ?? 2 } };
+      }
+      if (command === "decide_agent_task_approval") {
+        return {
+          ok: true,
+          data: {
+            task_id: args.taskId,
+            status: args.approve ? "queued" : "denied",
+            last_change_seq: 99,
+            terminal_reason: args.approve ? null : "denied by user",
+            updated_at: "2026-12-24T10:00:00Z",
+          },
+        };
       }
       return { ok: true, data: { revoked_grants: 1, skipped_grants: 0, aborted_jobs: 0, cleared_sessions: 0 } };
     },

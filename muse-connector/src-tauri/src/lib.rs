@@ -339,12 +339,20 @@ async fn clear_mcp_clients(state: tauri::State<'_, Services>) -> Result<(), Stri
 #[tauri::command]
 async fn list_agent_tasks(
     space_id: Option<String>,
+    include_archived: Option<bool>,
+    include_disk_usage: Option<bool>,
     state: tauri::State<'_, Services>,
 ) -> Result<Vec<core::cli_model::DesktopTask>, String> {
     let controller = state.inner().clone();
+    let include_archived = include_archived.unwrap_or(false);
+    let include_disk_usage = include_disk_usage.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         controller
-            .list_agent_tasks(space_id.as_deref())
+            .list_agent_tasks_with_options(
+                space_id.as_deref(),
+                include_archived,
+                include_disk_usage,
+            )
             .into_iter()
             .map(|t| controller.desktop_task(t))
             .collect()
@@ -3361,7 +3369,7 @@ pub fn run() {
                 let transition_task_id = last_notified_task_id.clone();
                 let mut rx = startup.agent_tasks().subscribe();
                 let mut tracker = notifications::TaskNotificationTracker::default();
-                tracker.seed(&startup.list_agent_tasks(None));
+                tracker.seed(&startup.list_agent_tasks_for_notifications());
                 tauri::async_runtime::spawn(async move {
                     while rx.changed().await.is_ok() {
                         if let Some(window) = task_handle.get_webview_window("main") {
@@ -3371,7 +3379,7 @@ pub fn run() {
                         }
                         tray::refresh(&task_handle);
                         let desktop = task_ctrl.desktop_state();
-                        let tasks = task_ctrl.list_agent_tasks(None);
+                        let tasks = task_ctrl.list_agent_tasks_for_notifications();
                         let pending = tracker.collect_transitions(desktop.language, &tasks);
                         if desktop.task_notifications_enabled
                             && !notifications::is_main_window_focused(&task_handle)

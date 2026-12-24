@@ -3952,6 +3952,23 @@ impl ServiceController {
         self.agent_tasks.list_space_tasks(space_id)
     }
 
+    pub fn list_agent_tasks_with_options(
+        &self,
+        space_id: Option<&str>,
+        include_archived: bool,
+        include_disk_usage: bool,
+    ) -> Vec<TaskDetailView> {
+        self.agent_tasks.list_space_tasks_with_options(
+            space_id,
+            include_archived,
+            include_disk_usage,
+        )
+    }
+
+    pub fn list_agent_tasks_for_notifications(&self) -> Vec<TaskDetailView> {
+        self.agent_tasks.list_tasks_for_notifications()
+    }
+
     pub fn get_agent_task(&self, task_id: &str) -> Option<TaskDetailView> {
         self.agent_tasks.get_task_detail(task_id)
     }
@@ -3965,7 +3982,7 @@ impl ServiceController {
         let view = self
             .agent_tasks
             .decide_approval(task_id, approve, "desktop:local", reason)
-            .map_err(|e| e.message().to_owned())?;
+            .map_err(|e| Self::localize_task_delete_error(&e))?;
         self.status.send_modify(|_| {});
         Ok(view)
     }
@@ -4045,7 +4062,7 @@ impl ServiceController {
         let view = self
             .agent_tasks
             .cancel_task(None, "desktop:local", task_id, reason)
-            .map_err(|e| e.message().to_owned())?;
+            .map_err(|e| Self::localize_task_delete_error(&e))?;
         self.status.send_modify(|_| {});
         Ok(view)
     }
@@ -4172,6 +4189,12 @@ impl ServiceController {
                 "The isolated worktree still has unmerged changes, so safe cleanup was blocked. Refresh to inspect the changes, or explicitly discard unmerged changes.",
                 "独立コピーに未マージの変更が残っているため安全なクリーンアップを中止しました。更新して変更を確認するか、未マージ変更の破棄を明示的に選択してください。",
                 "격리 복사본에 병합되지 않은 변경 사항이 남아 있어 안전 정리가 차단되었습니다. 새로고침해 변경 사항을 확인하거나 미병합 변경 폐기를 명시적으로 선택하세요.",
+            ),
+            "task is not awaiting approval" => msg(
+                "该任务已完成确认或状态已变更，正在同步最新状态",
+                "This task is no longer awaiting approval; syncing latest status",
+                "このタスクはすでに確認済みか状態が変更されています。最新状態を同期しています",
+                "이 작업은 이미 확인되었거나 상태가 변경되었습니다. 최신 상태를 동기화하는 중입니다",
             ),
             "task is already being deleted" | "task is being deleted" => msg(
                 "任务正在删除中，请稍候",
@@ -13576,6 +13599,13 @@ mod tests {
             localized_detached.contains("分离 HEAD")
                 && localized_detached.contains("同时清理隔离代码副本"),
             "detached_or_switched_head must map to detached HEAD guidance, got: {localized_detached}"
+        );
+        let not_awaiting =
+            crate::core::agent_tasks::TaskError::Conflict("task is not awaiting approval".into());
+        let localized_not_awaiting = ServiceController::localize_task_delete_error(&not_awaiting);
+        assert!(
+            localized_not_awaiting.contains("已完成确认"),
+            "expected localized Chinese approval-conflict guidance, got: {localized_not_awaiting}"
         );
     }
 

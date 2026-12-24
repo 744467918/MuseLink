@@ -12,10 +12,11 @@ mod handoff;
 mod inspection;
 use super::model::{
     ContextPointer, DEFAULT_MAX_HANDOFFS, DEFAULT_MAX_INBOX_HANDOFFS, FailedAttempt,
-    MessageSenderRole, MuseHandoffNoticeView, MuseResult, MuseResultNoticeView, MuseResultOutcome,
-    PreviousAttempt, SideEffectRecord, TaskDirection, TaskEndpoint, TaskMessage, TaskMessageKind,
-    UpstreamTaskContext, clean_context_pointers, clean_failed_attempts, clean_side_effects,
-    clean_unverified, merge_failed_attempts, merge_side_effects, parse_short_code_seq,
+    HandoffFileEntry, MessageSenderRole, MuseHandoffNoticeView, MuseResult, MuseResultNoticeView,
+    MuseResultOutcome, PreviousAttempt, SideEffectRecord, TaskDirection, TaskDiskUsage,
+    TaskEndpoint, TaskMessage, TaskMessageKind, UpstreamTaskContext, clean_context_pointers,
+    clean_failed_attempts, clean_side_effects, clean_unverified, merge_failed_attempts,
+    merge_side_effects, parse_short_code_seq,
 };
 pub use inspection::TaskQuery;
 use std::time::{Duration, Instant};
@@ -346,6 +347,16 @@ impl PendingRevocationLedger {
     }
 }
 
+struct WorktreeUnmergedCacheEntry {
+    change_seq: u64,
+    merged: bool,
+    cleaned: bool,
+    has_unmerged: bool,
+    checked_at: Instant,
+}
+
+const WORKTREE_UNMERGED_CACHE_TTL: Duration = Duration::from_secs(15);
+
 pub struct AgentTaskRuntime {
     store: TaskStore,
     access: Arc<AccessRuntime>,
@@ -353,6 +364,7 @@ pub struct AgentTaskRuntime {
     /// 持久化待补偿撤销账本（独立于 `state` 锁，严禁与 `state` 嵌套加锁）。
     pending_revocations: Mutex<PendingRevocationLedger>,
     archived_bytes_cache: Mutex<Option<ArchivedBytesCacheEntry>>,
+    worktree_unmerged_cache: Mutex<HashMap<String, WorktreeUnmergedCacheEntry>>,
     handoff_writer: Mutex<()>,
     metadata_idle: Condvar,
     #[cfg(test)]
@@ -511,6 +523,7 @@ impl AgentTaskRuntime {
             access,
             pending_revocations: Mutex::new(pending_revocations),
             archived_bytes_cache: Mutex::new(None),
+            worktree_unmerged_cache: Mutex::new(HashMap::new()),
             handoff_writer: Mutex::new(()),
             state: Mutex::new(RuntimeState {
                 metadata_busy: false,
@@ -938,6 +951,7 @@ impl AgentTaskRuntime {
             archived_spaces_count,
             archived_tasks_count,
             archived_bytes: 0,
+            change_seq: st.change_seq,
         };
         drop(st);
         if !archived_dirs.is_empty() {
@@ -1214,21 +1228,125 @@ impl AgentTaskRuntime {
     }
 
     pub fn list_space_tasks(&self, space_id: Option<&str>) -> Vec<TaskDetailView> {
-        let checked_unmerged = self.sync_completed_unmerged_worktrees(space_id);
+        self.list_space_tasks_with_options(space_id, true, true)
+    }
+
+    /// 桌面通知跃迁追踪专用的纯内存任务视图：零 `git` 子进程、零目录遍历、零文件哈希、零 `events.jsonl` 读盘，
+    /// 绝不阻塞 Tokio 事件推送循环。
+    pub fn list_tasks_for_notifications(&self) -> Vec<TaskDetailView> {
+        let records: Vec<_> = {
+            let st = self.state.lock().unwrap();
+            st.tasks.values().cloned().collect()
+        };
+        records
+            .iter()
+            .map(|t| self.detail_view_of_memory_only(t))
+            .collect()
+    }
+
+    /// 桌面端任务列表查询：
+    /// - `include_archived == false` 时跳过已归档任务与已归档空间内任务；
+    /// - `include_disk_usage == false` 时跳过递归目录体积计算与串行 `sync_completed_unmerged_worktrees`，
+    ///   并复用短 TTL 内存缓存查询 `worktree_has_unmerged`，保证高频列表刷新始终毫秒级返回。
+    pub fn list_space_tasks_with_options(
+        &self,
+        space_id: Option<&str>,
+        include_archived: bool,
+        include_disk_usage: bool,
+    ) -> Vec<TaskDetailView> {
+        let checked_unmerged = if include_disk_usage {
+            self.sync_completed_unmerged_worktrees(space_id)
+        } else {
+            std::collections::HashSet::new()
+        };
         let st = self.current_state();
+        let archived_spaces: std::collections::HashSet<String> = if include_archived {
+            std::collections::HashSet::new()
+        } else {
+            st.spaces
+                .iter()
+                .filter(|s| s.archived)
+                .map(|s| s.space_id.clone())
+                .collect()
+        };
         let records: Vec<_> = st
             .tasks
             .values()
-            .filter(|t| space_id.is_none_or(|sid| t.space_id == sid))
+            .filter(|t| {
+                space_id.is_none_or(|sid| t.space_id == sid)
+                    && (include_archived || (!t.archived && !archived_spaces.contains(&t.space_id)))
+            })
             .cloned()
             .collect();
         drop(st);
         let mut list: Vec<_> = records
             .iter()
-            .map(|t| self.detail_view_of_with_sync_hint(t, checked_unmerged.contains(&t.task_id)))
+            .map(|t| {
+                if include_disk_usage {
+                    self.detail_view_of_with_sync_hint(t, checked_unmerged.contains(&t.task_id))
+                } else {
+                    self.detail_view_of_fast_list(t)
+                }
+            })
             .collect();
         list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         list
+    }
+
+    fn invalidate_worktree_unmerged_cache(&self, task_id: &str) {
+        self.worktree_unmerged_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(task_id);
+    }
+
+    fn record_worktree_unmerged_cache(&self, record: &TaskRecord, has_unmerged: bool) {
+        let Some(wt) = record.managed_worktree.as_ref() else {
+            return;
+        };
+        let mut cache = self
+            .worktree_unmerged_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        cache.insert(
+            record.task_id.clone(),
+            WorktreeUnmergedCacheEntry {
+                change_seq: record.last_change_seq,
+                merged: wt.merged,
+                cleaned: wt.cleaned,
+                has_unmerged,
+                checked_at: Instant::now(),
+            },
+        );
+    }
+
+    fn cached_worktree_has_unmerged(&self, record: &TaskRecord) -> bool {
+        let Some(wt) = record.managed_worktree.as_ref() else {
+            return false;
+        };
+        if wt.cleaned {
+            return false;
+        }
+        {
+            let cache = self
+                .worktree_unmerged_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = cache.get(&record.task_id)
+                && entry.change_seq == record.last_change_seq
+                && entry.merged == wt.merged
+                && entry.cleaned == wt.cleaned
+                && entry.checked_at.elapsed() < WORKTREE_UNMERGED_CACHE_TTL
+            {
+                return entry.has_unmerged;
+            }
+        }
+        let has_unmerged = git_ops::worktree_has_unmerged_changes(wt);
+        self.record_worktree_unmerged_cache(record, has_unmerged);
+        has_unmerged
     }
 
     fn sync_completed_unmerged_worktrees(
@@ -1901,6 +2019,9 @@ impl AgentTaskRuntime {
         req: AgentTaskReplyRequest,
     ) -> Result<AgentTaskStatusView, TaskError> {
         let mut st = self.current_state();
+        if st.deleting.contains(task_id) {
+            return Err(TaskError::Conflict("task is being deleted".to_owned()));
+        }
         let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
         if let Some(tid) = token_id
             && !record.visible_for(tid)
@@ -2136,6 +2257,14 @@ impl AgentTaskRuntime {
         reason: Option<&str>,
     ) -> Result<AgentTaskStatusView, TaskError> {
         let mut st = self.current_state();
+        if st.deleting.contains(task_id) {
+            return Err(TaskError::Conflict("task is being deleted".to_owned()));
+        }
+        if st.worktree_ops.contains(task_id) {
+            return Err(TaskError::Conflict(
+                "another worktree operation is in progress for this task".to_owned(),
+            ));
+        }
         let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
         if let Some(tid) = token_id
             && !record.visible_for(tid)
@@ -2172,11 +2301,21 @@ impl AgentTaskRuntime {
             Some(AgentTaskStatus::Cancelled),
             Some(reason_str),
         );
+        let _wt_guard = if cleanup_wt.is_some() {
+            st.worktree_ops.insert(task_id.to_owned());
+            Some(TaskWorktreeOpGuard {
+                runtime: self,
+                task_id: task_id.to_owned(),
+            })
+        } else {
+            None
+        };
         let view = self.finish_view(st, task_id)?;
         if let Some(wt) = cleanup_wt
             && !git_ops::worktree_has_unmerged_changes(&wt)
             && git_ops::discard_managed_worktree(&wt).is_ok()
         {
+            self.invalidate_worktree_unmerged_cache(task_id);
             let mut st = self.write_state();
             if let Some(record) = st.tasks.get_mut(task_id)
                 && let Some(mwt) = record.managed_worktree.as_mut()
@@ -2207,6 +2346,9 @@ impl AgentTaskRuntime {
         reason: Option<&str>,
     ) -> Result<AgentTaskStatusView, TaskError> {
         let mut st = self.current_state();
+        if st.deleting.contains(task_id) {
+            return Err(TaskError::Conflict("task is being deleted".to_owned()));
+        }
         let Some(record) = st.tasks.get(task_id) else {
             return Err(TaskError::NotFound);
         };
@@ -3988,6 +4130,9 @@ impl AgentTaskRuntime {
             .collect();
 
         let mut st = self.current_state();
+        if st.deleting.contains(task_id) {
+            return Err(TaskError::Conflict("task is being deleted".to_owned()));
+        }
         let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
         ensure_worker_owner(record, worker_id)?;
         if !matches!(
@@ -4061,6 +4206,9 @@ impl AgentTaskRuntime {
             .collect();
 
         let mut st = self.current_state();
+        if st.deleting.contains(task_id) {
+            return Err(TaskError::Conflict("task is being deleted".to_owned()));
+        }
         let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
         ensure_worker_owner(record, worker_id)?;
         if !matches!(
@@ -4114,6 +4262,9 @@ impl AgentTaskRuntime {
             version,
         ) = {
             let st = self.current_state();
+            if st.deleting.contains(task_id) {
+                return Err(TaskError::Conflict("task is being deleted".to_owned()));
+            }
             let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
             ensure_worker_owner(record, worker_id)?;
             if !matches!(
@@ -4156,6 +4307,9 @@ impl AgentTaskRuntime {
         }
 
         let mut st = self.current_state();
+        if st.deleting.contains(task_id) {
+            return Err(TaskError::Conflict("task is being deleted".to_owned()));
+        }
         let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
         ensure_worker_owner(record, worker_id)?;
         if record.last_change_seq != version
@@ -4304,6 +4458,7 @@ impl AgentTaskRuntime {
         }
         let output = git_ops::merge_managed_worktree_with_title(&wt, Some(&title))
             .map_err(TaskError::Conflict)?;
+        self.invalidate_worktree_unmerged_cache(task_id);
         let mut st = self.write_state();
         if let Some(record) = st.tasks.get_mut(task_id) {
             if let Some(mwt) = record.managed_worktree.as_mut() {
@@ -4368,6 +4523,7 @@ impl AgentTaskRuntime {
             ));
         }
         git_ops::discard_managed_worktree(&wt).map_err(TaskError::Internal)?;
+        self.invalidate_worktree_unmerged_cache(task_id);
         let mut st = self.write_state();
         if let Some(record) = st.tasks.get_mut(task_id) {
             if let Some(mwt) = record.managed_worktree.as_mut() {
@@ -4854,6 +5010,7 @@ impl AgentTaskRuntime {
                 patch_saved = true;
             }
             git_ops::discard_managed_worktree(wt).map_err(TaskError::Internal)?;
+            self.invalidate_worktree_unmerged_cache(task_id);
             worktree_cleaned = true;
             freed_bytes = freed_bytes.saturating_add(usage.worktree_bytes);
             // Persist `cleaned = true` with an event so `meta.json` is flushed immediately;
@@ -4901,6 +5058,7 @@ impl AgentTaskRuntime {
         let mut st = io_guard.finish();
         let recycled_name = recycled.map_err(TaskError::Internal)?;
         st.tasks.remove(task_id);
+        self.invalidate_worktree_unmerged_cache(task_id);
         st.baselines.remove(task_id);
         st.committed_tasks.remove(task_id);
         st.committed_baselines.remove(task_id);
@@ -5583,6 +5741,33 @@ impl AgentTaskRuntime {
         self.detail_view_of_with_sync_hint(record, false)
     }
 
+    fn detail_view_of_memory_only(&self, record: &TaskRecord) -> TaskDetailView {
+        let handoff_dir = self.store.handoff_dir(&record.task_id);
+        self.build_task_detail_view(
+            record,
+            handoff_dir,
+            Vec::new(),
+            false,
+            TaskDiskUsage::default(),
+            Vec::new(),
+        )
+    }
+
+    fn detail_view_of_fast_list(&self, record: &TaskRecord) -> TaskDetailView {
+        let handoff_dir = self.store.handoff_dir(&record.task_id);
+        let handoff_files = self.store.scan_handoff_files(&record.task_id);
+        let wt_unmerged = self.cached_worktree_has_unmerged(record);
+        let events = self.store.read_events(&record.task_id);
+        self.build_task_detail_view(
+            record,
+            handoff_dir,
+            handoff_files,
+            wt_unmerged,
+            TaskDiskUsage::default(),
+            events,
+        )
+    }
+
     fn detail_view_of_with_sync_hint(
         &self,
         record: &TaskRecord,
@@ -5593,12 +5778,35 @@ impl AgentTaskRuntime {
         let wt_unmerged = record.managed_worktree.as_ref().is_some_and(|wt| {
             git_ops::worktree_has_unmerged_changes_checked(wt, already_verified_not_merged)
         });
+        if record.managed_worktree.is_some() {
+            self.record_worktree_unmerged_cache(record, wt_unmerged);
+        }
         let wt_dir = record
             .managed_worktree
             .as_ref()
             .filter(|w| !w.cleaned)
             .map(|w| w.worktree_dir.as_path());
         let disk_usage = self.store.compute_task_disk_usage(&record.task_id, wt_dir);
+        let events = self.store.read_events(&record.task_id);
+        self.build_task_detail_view(
+            record,
+            handoff_dir,
+            handoff_files,
+            wt_unmerged,
+            disk_usage,
+            events,
+        )
+    }
+
+    fn build_task_detail_view(
+        &self,
+        record: &TaskRecord,
+        handoff_dir: PathBuf,
+        handoff_files: Vec<HandoffFileEntry>,
+        wt_unmerged: bool,
+        disk_usage: TaskDiskUsage,
+        events: Vec<TaskEvent>,
+    ) -> TaskDetailView {
         TaskDetailView {
             target_worker: record.spec.target_worker,
             effective_target_worker: record.effective_target_worker(),
@@ -5655,7 +5863,7 @@ impl AgentTaskRuntime {
                 res
             }),
             terminal_reason: record.terminal_reason.clone(),
-            events: self.store.read_events(&record.task_id),
+            events,
             created_at: record.created_at.clone(),
             updated_at: record.updated_at.clone(),
         }
@@ -11648,6 +11856,183 @@ mod tests {
             let meta_raw = std::fs::read_to_string(&meta_path).unwrap();
             assert!(meta_raw.contains("\"cleaned\": true"));
         }
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn p4_round5_cancel_delete_race_and_issue73_fast_list_and_notification_views() {
+        use std::sync::mpsc;
+
+        let (base, _project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+
+        // 1. Codex Phase 4.4 P1: cancel_task must reject tasks currently in `st.deleting`
+        //    so a concurrent cancel cannot advance seq and leave a dangling uncleaned record.
+        let (_, race_task) = rt
+            .submit_task(
+                &principal,
+                AgentTaskSubmitRequest {
+                    target_worker: None,
+                    title: "Cancel vs Delete race".into(),
+                    goal: "Ensure cancel_task checks st.deleting".into(),
+                    root: "work".into(),
+                    cwd: "repo".into(),
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["none".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::ManagedWorktree),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(300),
+                    max_revisions: Some(1),
+                    idempotency_key: "idem-p4r5-cancel-del".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        let _ = rt
+            .prepare_managed_worktree_for_cli(&race_task.task_id)
+            .unwrap();
+        rt.set_task_archived(&race_task.task_id, true).unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let fired = std::sync::atomic::AtomicBool::new(false);
+        assert!(
+            rt.before_delete_disk_usage
+                .set(Box::new(move || {
+                    if fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    entered_tx.send(()).unwrap();
+                    release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap();
+                }))
+                .is_ok()
+        );
+        let rt_del = rt.clone();
+        let del_id = race_task.task_id.clone();
+        let handle = std::thread::spawn(move || rt_del.delete_task_to_trash(&del_id, true, true));
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        assert!(matches!(
+            rt.cancel_task(None, "desktop:local", &race_task.task_id, Some("abort")),
+            Err(TaskError::Conflict(ref msg)) if msg == "task is being deleted"
+        ));
+
+        release_tx.send(()).unwrap();
+        let outcome = handle.join().unwrap().unwrap();
+        assert_eq!(outcome.task_id, race_task.task_id);
+        assert!(rt.get_task_detail(&race_task.task_id).is_none());
+
+        // 2. Issue #73: fast list skips archived tasks & disk walks, uses worktree_unmerged cache,
+        //    and notification list is pure memory (zero disk_usage / events / handoff scan).
+        let (_, active_t) = rt
+            .submit_task(
+                &principal,
+                AgentTaskSubmitRequest {
+                    target_worker: None,
+                    title: "Active worktree task".into(),
+                    goal: "Verify fast list vs full detail".into(),
+                    root: "work".into(),
+                    cwd: "repo".into(),
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["none".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::ManagedWorktree),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(300),
+                    max_revisions: Some(1),
+                    idempotency_key: "idem-p4r5-i73-active".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        let (_, archived_t) = rt
+            .submit_task(
+                &principal,
+                AgentTaskSubmitRequest {
+                    target_worker: None,
+                    title: "Archived task".into(),
+                    goal: "Should be skipped by fast list".into(),
+                    root: "work".into(),
+                    cwd: "repo".into(),
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["none".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::Inplace),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(300),
+                    max_revisions: Some(1),
+                    idempotency_key: "idem-p4r5-i73-arch".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        let _ = rt
+            .prepare_managed_worktree_for_cli(&active_t.task_id)
+            .unwrap();
+        rt.set_task_archived(&archived_t.task_id, true).unwrap();
+
+        // Notification list: pure memory (zero disk_usage, zero events).
+        let snap_seq = rt.snapshot().change_seq;
+        assert!(
+            snap_seq > 0,
+            "AgentTasksSnapshot must expose monotonic change_seq"
+        );
+        let notif_views = rt.list_tasks_for_notifications();
+        assert_eq!(notif_views.len(), 2);
+        for v in &notif_views {
+            assert_eq!(v.disk_usage.total_bytes, 0);
+            assert!(v.events.is_empty());
+        }
+
+        // Fast list: excludes archived task, skips disk_usage walk, populates worktree_unmerged_cache.
+        let fast_views = rt.list_space_tasks_with_options(None, false, false);
+        assert_eq!(fast_views.len(), 1);
+        assert_eq!(fast_views[0].task_id, active_t.task_id);
+        assert_eq!(fast_views[0].disk_usage.total_bytes, 0);
+        assert!(
+            rt.worktree_unmerged_cache
+                .lock()
+                .unwrap()
+                .contains_key(&active_t.task_id)
+        );
+
+        // Single-task get_task_detail computes real disk_usage (> 0).
+        let full_detail = rt.get_task_detail(&active_t.task_id).unwrap();
+        assert!(full_detail.disk_usage.record_bytes > 0);
+
+        // Full list (archived-collab-dialog) includes archived tasks and real disk_usage.
+        let full_views = rt.list_space_tasks_with_options(None, true, true);
+        assert_eq!(full_views.len(), 2);
+        assert!(
+            full_views
+                .iter()
+                .find(|v| v.task_id == archived_t.task_id)
+                .unwrap()
+                .disk_usage
+                .record_bytes
+                > 0
+        );
 
         let _ = std::fs::remove_dir_all(base);
     }

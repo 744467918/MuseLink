@@ -260,8 +260,21 @@ fn git_stdout_trimmed(cwd: &Path, args: &[&str]) -> Option<String> {
     GitDeadline::after(10).text(cwd, args)
 }
 
-fn parse_porcelain_paths(output: &[u8]) -> BTreeSet<String> {
+fn normalize_repo_rel_path(path: &str) -> String {
+    let trimmed = path.trim_start_matches("./");
+    #[cfg(windows)]
+    {
+        trimmed.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.to_owned()
+    }
+}
+
+fn parse_porcelain_paths_checked(output: &[u8]) -> (BTreeSet<String>, bool) {
     let mut files = BTreeSet::new();
+    let mut had_non_utf8 = false;
     if output.contains(&0) {
         let mut iter = output.split(|&b| b == 0);
         while let Some(entry) = iter.next() {
@@ -271,17 +284,29 @@ fn parse_porcelain_paths(output: &[u8]) -> BTreeSet<String> {
             let x = entry[0];
             let y = entry[1];
             // Git `-z` already uses `/` as directory separator on all platforms; preserve literal `\` on Unix.
-            let path = String::from_utf8_lossy(&entry[3..]).into_owned();
+            let path = match std::str::from_utf8(&entry[3..]) {
+                Ok(valid) => valid.to_owned(),
+                Err(_) => {
+                    had_non_utf8 = true;
+                    String::from_utf8_lossy(&entry[3..]).into_owned()
+                }
+            };
             if !path.is_empty() {
                 files.insert(path);
             }
             // In `-z` porcelain output, rename/copy entries are followed by a second NUL-terminated
             // original path (`XY new_path\0orig_path\0`). Consume it so it is not parsed as an entry.
-            if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
-                let _ = iter.next();
+            if (matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C'))
+                && let Some(orig) = iter.next()
+                && std::str::from_utf8(orig).is_err()
+            {
+                had_non_utf8 = true;
             }
         }
-        return files;
+        return (files, had_non_utf8);
+    }
+    if std::str::from_utf8(output).is_err() {
+        had_non_utf8 = true;
     }
     let text = String::from_utf8_lossy(output);
     for line in text.lines() {
@@ -291,27 +316,42 @@ fn parse_porcelain_paths(output: &[u8]) -> BTreeSet<String> {
         let rest = &line[3..];
         // Handle rename syntax: "old/path -> new/path"
         let path_part = rest.rsplit(" -> ").next().unwrap_or(rest).trim();
-        let unquoted = path_part.trim_matches('"').replace('\\', "/");
+        let unquoted = normalize_repo_rel_path(path_part.trim_matches('"'));
         if !unquoted.is_empty() {
             files.insert(unquoted);
         }
     }
-    files
+    (files, had_non_utf8)
 }
 
-fn parse_name_only_paths(output: &[u8]) -> Vec<String> {
+fn parse_porcelain_paths(output: &[u8]) -> BTreeSet<String> {
+    parse_porcelain_paths_checked(output).0
+}
+
+fn parse_name_only_paths_checked(output: &[u8]) -> (Vec<String>, bool) {
+    let mut had_non_utf8 = false;
     if output.contains(&0) {
-        output
-            .split(|&b| b == 0)
-            .filter(|seg| !seg.is_empty())
-            .map(|seg| String::from_utf8_lossy(seg).into_owned())
-            .collect()
+        let mut out = Vec::new();
+        for seg in output.split(|&b| b == 0).filter(|seg| !seg.is_empty()) {
+            match std::str::from_utf8(seg) {
+                Ok(valid) => out.push(valid.to_owned()),
+                Err(_) => {
+                    had_non_utf8 = true;
+                    out.push(String::from_utf8_lossy(seg).into_owned());
+                }
+            }
+        }
+        (out, had_non_utf8)
     } else {
-        String::from_utf8_lossy(output)
+        if std::str::from_utf8(output).is_err() {
+            had_non_utf8 = true;
+        }
+        let out = String::from_utf8_lossy(output)
             .lines()
             .filter(|line| !line.is_empty())
-            .map(|line| line.trim_end_matches('\r').replace('\\', "/"))
-            .collect()
+            .map(|line| normalize_repo_rel_path(line.trim_end_matches('\r')))
+            .collect();
+        (out, had_non_utf8)
     }
 }
 
@@ -709,9 +749,12 @@ pub fn collect_git_evidence(
             }
             None => false,
         };
-    let current_dirty = status_out
-        .map(|o| parse_porcelain_paths(&o.stdout))
+    let (current_dirty, dirty_non_utf8) = status_out
+        .map(|o| parse_porcelain_paths_checked(&o.stdout))
         .unwrap_or_default();
+    if dirty_non_utf8 {
+        collection_complete = false;
+    }
 
     let preexisting_set: BTreeSet<String> =
         baseline.preexisting_dirty_files.iter().cloned().collect();
@@ -741,7 +784,11 @@ pub fn collect_git_evidence(
         if let Ok(names_out) = deadline.cmd(effective_cwd, &["diff", "--name-only", "-z", &range])
             && names_out.status.success()
         {
-            for p in parse_name_only_paths(&names_out.stdout) {
+            let (paths, names_non_utf8) = parse_name_only_paths_checked(&names_out.stdout);
+            if names_non_utf8 {
+                collection_complete = false;
+            }
+            for p in paths {
                 if !p.is_empty() {
                     committed_files.insert(p);
                 }
@@ -1482,10 +1529,11 @@ fn is_sensitive_repo_path(path: &str) -> bool {
 }
 
 fn is_out_of_scope_path(path: &str, scope_paths: &[String], out_of_scope: &[String]) -> bool {
-    let norm = path.trim_start_matches("./").replace('\\', "/");
+    let norm = normalize_repo_rel_path(path);
     if !scope_paths.is_empty() {
         let inside_scope = scope_paths.iter().any(|allowed| {
-            let a = allowed.trim_matches('/');
+            let a = normalize_repo_rel_path(allowed);
+            let a = a.trim_matches('/');
             norm == a || norm.starts_with(&format!("{a}/"))
         });
         if !inside_scope {
@@ -1494,7 +1542,7 @@ fn is_out_of_scope_path(path: &str, scope_paths: &[String], out_of_scope: &[Stri
     }
     // Best-effort check if an out_of_scope item explicitly names a path-like prefix.
     for item in out_of_scope {
-        let trimmed = item.trim().replace('\\', "/");
+        let trimmed = normalize_repo_rel_path(item.trim());
         if trimmed.contains('/') && !trimmed.contains(' ') {
             let prefix = trimmed.trim_matches('/');
             if !prefix.is_empty() && (norm == prefix || norm.starts_with(&format!("{prefix}/"))) {
@@ -1529,7 +1577,7 @@ pub fn collect_task_file_diffs(
         if deadline.remaining().is_zero() {
             break;
         }
-        let rel = raw_path.trim().trim_start_matches("./").replace('\\', "/");
+        let rel = normalize_repo_rel_path(raw_path.trim());
         if rel.is_empty()
             || rel.contains('\0')
             || rel.starts_with('/')
@@ -1847,7 +1895,7 @@ mod tests {
     }
 
     fn hang(cwd: &Path, mode: &str) -> TestGit {
-        TestGit::Command(helper(cwd, mode), Duration::from_millis(1500))
+        TestGit::Command(helper(cwd, mode), Duration::from_millis(2500))
     }
 
     #[test]
@@ -2088,17 +2136,32 @@ mod tests {
 
     #[test]
     fn p4_post_merge_dirty_worktree_and_incomplete_baseline_protection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static STATUS_CALLS: AtomicUsize = AtomicUsize::new(0);
+        STATUS_CALLS.store(0, Ordering::SeqCst);
+
         let dir = Fixture::new();
         let mut wt = dir.worktree();
         wt.merged = true;
         fs::create_dir_all(&wt.worktree_dir).unwrap();
+        // P2-3: Provide valid symbolic-ref + matching OID so verify_worktree_head_matches_branch passes
+        // and the dirty-tree detection actually reaches `status --porcelain=v1 -z -uall`.
         FAKE_GIT.set(Some(|_, args| match args {
-            ["status", "--porcelain=v1", "-z", "-uall"] => reply(0, " M post-merge.txt\0"),
+            ["symbolic-ref", "-q", "HEAD"] => reply(0, "refs/heads/muselink/demo"),
+            ["rev-parse", "-q", "--verify", ..] => reply(0, "deadbeef"),
+            ["status", "--porcelain=v1", "-z", "-uall"] => {
+                STATUS_CALLS.fetch_add(1, Ordering::SeqCst);
+                reply(0, " M post-merge.txt\0")
+            }
             _ => reply(0, ""),
         }));
         assert!(
             worktree_has_unmerged_changes(&wt),
             "post-merge dirty worktree must still be treated as having unmerged changes"
+        );
+        assert!(
+            STATUS_CALLS.load(Ordering::SeqCst) >= 1,
+            "post-merge dirty check must actually execute git status"
         );
 
         // B2: control group with complete baseline produces git_available=true && collection_complete=true.
@@ -2191,6 +2254,36 @@ mod tests {
         ev_wt.collection_complete = true;
         check_managed_source_repo_drift(&mut ev_wt, &dir.0, &missing_source_base);
         assert!(!ev_wt.collection_complete);
+
+        // P2-1 (C2): Non-UTF-8 filename bytes in `-z` status must mark collection_complete=false
+        // so distinct invalid byte sequences can never silently collide via U+FFFD.
+        FAKE_GIT.set(Some(|cwd, args| match args {
+            ["rev-parse", "--show-toplevel"] => reply(0, cwd.to_str().unwrap()),
+            ["rev-parse", "--abbrev-ref", "HEAD"] => reply(0, "main"),
+            ["rev-parse", "--short=12", "HEAD"] => reply(0, "abc1234"),
+            ["symbolic-ref", "-q", "HEAD"] => reply(0, "refs/heads/main"),
+            ["show-ref", "--head", "-q"] => reply(0, ""),
+            ["status", "--porcelain=v1", "-z", "-uall"] => {
+                #[cfg(unix)]
+                use std::os::unix::process::ExitStatusExt;
+                #[cfg(windows)]
+                use std::os::windows::process::ExitStatusExt;
+                TestGit::Output(Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: b" M bad_\xFF.txt\0".to_vec(),
+                    stderr: Vec::new(),
+                })
+            }
+            ["log", ..] | ["diff", ..] => reply(0, ""),
+            _ => reply(0, ""),
+        }));
+        let ev_non_utf8 =
+            collect_git_evidence(&dir.0, WorkspaceMode::Inplace, &complete_base, &[], &[]);
+        assert!(ev_non_utf8.git_available);
+        assert!(
+            !ev_non_utf8.collection_complete,
+            "non-UTF-8 path bytes in porcelain -z must mark collection_complete=false"
+        );
     }
 
     #[test]

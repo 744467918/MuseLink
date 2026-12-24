@@ -1260,6 +1260,8 @@ pub struct AgentTasksSnapshot {
     pub archived_spaces_count: usize,
     pub archived_tasks_count: usize,
     pub archived_bytes: u64,
+    #[serde(default)]
+    pub change_seq: u64,
 }
 
 pub(crate) fn sanitize_single_line(raw: &str, max_chars: usize) -> String {

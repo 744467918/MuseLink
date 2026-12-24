@@ -78,7 +78,11 @@ export default function ArchivedCollabDialog({
     }
     setLoading(true);
     try {
-      const list = await invoke<TaskDetailView[]>("list_agent_tasks", { spaceId: null });
+      const list = await invoke<TaskDetailView[]>("list_agent_tasks", {
+        spaceId: null,
+        includeArchived: true,
+        includeDiskUsage: true,
+      });
       setAllTasks(list);
     } catch (err) {
       toast.error(diagnostic(err instanceof Error ? err.message : String(err)));
@@ -87,11 +91,15 @@ export default function ArchivedCollabDialog({
     }
   }, [diagnostic]);
 
+  const archiveSummaryKey = spaces
+    .map((sp) => `${sp.space_id}:${sp.archived ? 1 : 0}:${sp.archived_tasks}:${sp.total_tasks}`)
+    .join("|");
+
   useEffect(() => {
     if (open) {
       void loadTasks();
     }
-  }, [open, s?.revision, loadTasks]);
+  }, [open, archiveSummaryKey, loadTasks]);
 
   const rawGroups = useMemo<ArchiveGroup[]>(() => {
     const groups: ArchiveGroup[] = [];

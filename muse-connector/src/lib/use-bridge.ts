@@ -330,6 +330,7 @@ export interface AgentTasksSnapshot {
   archived_spaces_count?: number;
   archived_tasks_count?: number;
   archived_bytes?: number;
+  change_seq?: number;
 }
 export interface LocalMcpConfigView {
   enabled: boolean;

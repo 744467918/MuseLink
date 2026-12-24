@@ -1884,3 +1884,109 @@ test("hovering another model item while keyboard focus is on a model button keep
   await page.keyboard.press("Enter");
   assert.equal(await choose.getAttribute("aria-label"), "Choose tool and model · Codex · gpt-6.3");
 });
+
+test("Issue #73: revision heartbeats never livelock slow list_agent_tasks and approval immediately applies authoritative status", async t => {
+  const awaitingTask = {
+    ...modelTask,
+    status: "awaiting_approval",
+    last_change_seq: 30,
+  };
+  const {page, update, calls} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    revision: 1,
+    agent_tasks: {
+      ...modelState.agent_tasks,
+      change_seq: 30,
+      pending_approvals: [{ task_id: awaitingTask.task_id }],
+      spaces: [
+        {
+          space_id: "default",
+          name: "默认空间",
+          archived: false,
+          total_tasks: 1,
+          active_tasks: 1,
+          archived_tasks: 0,
+          awaiting_approval: 1,
+          needs_attention: 1,
+        },
+      ],
+    },
+    taskRows: [awaitingTask],
+  });
+
+  // Initial load completes and shows Confirm task button.
+  const confirmBtn = page.getByRole("button", {name:"Confirm task"});
+  await confirmBtn.waitFor();
+  const initialCalls = await page.evaluate(() => window.listTaskCalls ?? 0);
+
+  // Enable deferred list_agent_tasks and simulate 3 consecutive 1.5s fastPoll revision bumps
+  // with unchanged task summary: must NOT fire extra list_agent_tasks calls!
+  await page.evaluate(() => { window.deferListTasks = true; });
+  await update({ revision: 2 });
+  await update({ revision: 3 });
+  await update({ revision: 4 });
+  assert.equal(
+    await page.evaluate(() => window.listTaskCalls ?? 0),
+    initialCalls,
+    "unchanged snap.revision polls must not trigger extra list_agent_tasks calls",
+  );
+
+  // Trigger a real task-changed event while list_agent_tasks is deferred, then trigger another one:
+  // single-flight must keep only 1 in-flight call and coalesce trailing dirty without dropping the first response!
+  await page.evaluate(() => {
+    window.emitTasksChanged(31);
+    window.emitTasksChanged(32);
+  });
+  await page.waitForFunction((n) => (window.listTaskCalls ?? 0) === n, initialCalls + 1);
+
+  // Click Confirm task while list_agent_tasks is STILL stuck deferred!
+  await confirmBtn.click();
+  // Authoritative return from decide_agent_task_approval must IMMEDIATELY transition UI out of awaiting_approval
+  // and remove the Confirm task button BEFORE list_agent_tasks resolves (preventing double-click errors!).
+  await page.waitForFunction(() => !document.body.innerText.includes("Confirm task"));
+  assert.equal((await calls()).some((c) => c.command === "decide_agent_task_approval"), true);
+
+  // Release the first deferred list_agent_tasks (updating taskRows to queued) and verify trailing coalesced refresh runs once.
+  await update({ taskRows: [{ ...awaitingTask, status: "queued", last_change_seq: 99 }] });
+  await page.evaluate(() => {
+    const fn = window.pendingListTasks?.shift();
+    if (fn) fn();
+  });
+  await page.waitForFunction((n) => (window.listTaskCalls ?? 0) === n, initialCalls + 2);
+  await page.evaluate(() => {
+    window.deferListTasks = false;
+    while (window.pendingListTasks?.length) window.pendingListTasks.shift()();
+  });
+});
+
+test("Issue #73: opening trash dialog hydrates live disk_usage via single-task get_agent_task", async t => {
+  const staleDiskTask = {
+    ...modelTask,
+    status: "completed",
+    worktree_branch: "muselink/qa-hydrate",
+    worktree_merged: true,
+    worktree_cleaned: false,
+    worktree_has_unmerged: false,
+    disk_usage: { record_bytes: 0, handoff_bytes: 0, worktree_bytes: 0, total_bytes: 0 },
+  };
+  const freshDiskTask = {
+    ...staleDiskTask,
+    worktree_has_unmerged: true,
+    disk_usage: { record_bytes: 2048, handoff_bytes: 1024, worktree_bytes: 1048576, total_bytes: 1051648 },
+  };
+  const {page} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    taskRows: [staleDiskTask],
+    taskDetails: { [staleDiskTask.task_id]: freshDiskTask },
+  });
+
+  await page.getByRole("button", {name:"More task actions"}).click();
+  await page.getByRole("button", {name:/Move to (Trash|Recycle Bin)/i}).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.waitFor();
+  // Live hydrated worktree size (1.00 MiB) and unmerged warning appear from get_agent_task!
+  await dialog.getByText(/1\.00 MiB/).waitFor();
+  assert.ok((await page.evaluate(() => window.getTaskCalls ?? 0)) >= 1);
+});

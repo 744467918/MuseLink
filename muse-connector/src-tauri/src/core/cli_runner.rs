@@ -166,11 +166,11 @@ fn is_version_token(s: &str) -> bool {
     match suffix {
         None => true,
         Some(ext) => {
-            ext.len() >= 2
-                && ext
-                    .bytes()
-                    .skip(1)
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+            let tail = &ext[1..];
+            !tail.is_empty()
+                && tail
+                    .split(['.', '-', '+'])
+                    .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric()))
         }
     }
 }
@@ -4802,13 +4802,20 @@ mod tests {
             infer_mcp_client_target_worker("opencode v1.2.0"),
             Some(TargetWorker::Opencode)
         );
+        assert_eq!(
+            infer_mcp_client_target_worker("cursor-1.2.0-beta.1"),
+            Some(TargetWorker::Cursor)
+        );
         for rejected in [
             "cursor-other",
             "cursor-1helper",
+            "cursor-1+.",
+            "cursor/1.0-.",
             "codex-helper",
             "omp-",
             "omp/2..",
             "omp-1-",
+            "omp-1--",
             "cline/anything",
             "my-cursor",
             "cursor-vscode-evil",

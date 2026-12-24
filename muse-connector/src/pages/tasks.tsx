@@ -158,6 +158,9 @@ export default function TasksPage({
   const [trashTarget, setTrashTarget] = useState<TaskDetailView | null>(null);
   const [trashIncludeWorktree, setTrashIncludeWorktree] = useState(true);
   const [trashError, setTrashError] = useState<string | null>(null);
+  const [trashLoading, setTrashLoading] = useState(false);
+  const [decidingTaskIds, setDecidingTaskIds] = useState<string[]>([]);
+  const trashFetchSeqRef = useRef(0);
   const [requeueDialog, setRequeueDialog] = useState<{
     task: TaskDetailView;
     note: string;
@@ -167,8 +170,18 @@ export default function TasksPage({
     error: string;
     kind: "dirty_main" | "sensitive_worktree" | "conflict";
   } | null>(null);
-  const loadSeqRef = useRef(0);
+  const inFlightLoadRef = useRef<Promise<void> | null>(null);
+  const pendingReloadRef = useRef(false);
+  const hasLoadedOnceRef = useRef(false);
+  const mountedRef = useRef(true);
   const hasInitializedSelectionRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     setReplyText("");
@@ -201,32 +214,60 @@ export default function TasksPage({
     }
   }, [visibleSpaces, selectedSpaceId]);
 
-  const loadTasks = useCallback(async () => {
-    const seq = ++loadSeqRef.current;
+  // 单飞合并（single-flight + trailing dirty）：在途请求绝不因高频轮询而被丢弃，
+  // 返回即立刻渲染最新状态；若在途期间收到新事件，完成后自动补拉 1 次。
+  const loadTasks = useCallback(() => {
     if (!isTauri()) {
       setAllTasks([]);
       setLoading(false);
-      return;
+      hasLoadedOnceRef.current = true;
+      return Promise.resolve();
     }
-    setLoading(true);
-    try {
-      const list = await invoke<TaskDetailView[]>("list_agent_tasks", {
-        spaceId: null,
-      });
-      if (seq !== loadSeqRef.current) return;
-      setAllTasks(list);
-    } catch (err) {
-      if (seq !== loadSeqRef.current) return;
-      toast.error(diagnostic(err instanceof Error ? err.message : String(err)));
-    } finally {
-      if (seq === loadSeqRef.current) setLoading(false);
+    if (inFlightLoadRef.current) {
+      pendingReloadRef.current = true;
+      return inFlightLoadRef.current;
     }
+    const runLoop = (async () => {
+      if (!hasLoadedOnceRef.current) setLoading(true);
+      try {
+        do {
+          pendingReloadRef.current = false;
+          const list = await invoke<TaskDetailView[]>("list_agent_tasks", {
+            spaceId: null,
+          });
+          if (!mountedRef.current) return;
+          setAllTasks(list);
+          hasLoadedOnceRef.current = true;
+          setLoading(false);
+        } while (pendingReloadRef.current && mountedRef.current);
+      } catch (err) {
+        if (mountedRef.current) {
+          toast.error(diagnostic(err instanceof Error ? err.message : String(err)));
+        }
+      } finally {
+        inFlightLoadRef.current = null;
+        if (mountedRef.current) setLoading(false);
+      }
+    })();
+    inFlightLoadRef.current = runLoop;
+    return runLoop;
   }, [diagnostic]);
 
-  const runRevision = snap?.cli_runner?.runs.map(run => [run.task_id,run.state,run.finished_at].join("/")).join("|");
+  const runRevision = snap?.cli_runner?.runs
+    .map((run) => [run.task_id, run.state, run.finished_at].join("/"))
+    .join("|");
+  const taskChangeSeq = snap?.agent_tasks?.change_seq;
+  const taskSummaryKey =
+    taskChangeSeq !== undefined
+      ? [
+          snap?.agent_tasks?.enabled ? 1 : 0,
+          taskChangeSeq,
+          runRevision ?? "",
+        ].join("#")
+      : [snap?.revision ?? 0, runRevision ?? ""].join("#");
   useEffect(() => {
     void loadTasks();
-  }, [loadTasks, snap?.revision, runRevision]);
+  }, [loadTasks, taskSummaryKey]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -532,10 +573,50 @@ export default function TasksPage({
     });
   };
 
+  const applyApprovalStatusView = useCallback(
+    (
+      taskId: string,
+      view?: {
+        status?: TaskDetailView["status"];
+        last_change_seq?: number;
+        terminal_reason?: string | null;
+        updated_at?: string;
+      },
+    ) => {
+      if (!view?.status) return;
+      setAllTasks((prev) =>
+        prev.map((item) =>
+          item.task_id === taskId
+            ? {
+                ...item,
+                status: view.status!,
+                last_change_seq: view.last_change_seq ?? item.last_change_seq,
+                terminal_reason:
+                  view.terminal_reason !== undefined
+                    ? view.terminal_reason
+                    : item.terminal_reason,
+                updated_at: view.updated_at ?? item.updated_at,
+              }
+            : item,
+        ),
+      );
+    },
+    [],
+  );
+
   const handleApproval = (task: TaskDetailView, approve: boolean) => {
+    if (decidingTaskIds.includes(task.task_id)) return;
     const reverse = isReverseHandoff(task);
+    setDecidingTaskIds((prev) =>
+      prev.includes(task.task_id) ? prev : [...prev, task.task_id],
+    );
     void bridge
-      .run(
+      .run<{
+        status?: TaskDetailView["status"];
+        last_change_seq?: number;
+        terminal_reason?: string | null;
+        updated_at?: string;
+      }>(
         approve
           ? reverse
             ? t("正在同意发送给 Muse")
@@ -549,7 +630,15 @@ export default function TasksPage({
             : t("已同意接收，等待本机 Agent 接取")
           : t("已拒绝该任务"),
       )
-      .then(() => void loadTasks());
+      .then((res) => {
+        if (res.ok) {
+          applyApprovalStatusView(task.task_id, res.data);
+        }
+      })
+      .finally(() => {
+        setDecidingTaskIds((prev) => prev.filter((id) => id !== task.task_id));
+        void loadTasks();
+      });
   };
 
   const handlePostMessage = (taskId: string, message: string) => {
@@ -711,14 +800,37 @@ export default function TasksPage({
   };
 
   const openTrashDialog = (task: TaskDetailView) => {
+    const seq = ++trashFetchSeqRef.current;
     setTrashTarget(task);
     setTrashIncludeWorktree(Boolean(task.worktree_branch && !task.worktree_cleaned));
     setTrashError(null);
+    if (!isTauri()) {
+      setTrashLoading(false);
+      return;
+    }
+    setTrashLoading(true);
+    void invoke<TaskDetailView | null>("get_agent_task", { taskId: task.task_id })
+      .then((fresh) => {
+        if (!mountedRef.current || seq !== trashFetchSeqRef.current || !fresh) return;
+        setTrashTarget(fresh);
+        setTrashIncludeWorktree(Boolean(fresh.worktree_branch && !fresh.worktree_cleaned));
+        setAllTasks((prev) =>
+          prev.map((item) => (item.task_id === fresh.task_id ? fresh : item)),
+        );
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (mountedRef.current && seq === trashFetchSeqRef.current) {
+          setTrashLoading(false);
+        }
+      });
   };
 
   const closeTrashDialog = () => {
+    trashFetchSeqRef.current += 1;
     setTrashTarget(null);
     setTrashError(null);
+    setTrashLoading(false);
   };
 
   const confirmMoveToTrash = async () => {
@@ -872,13 +984,21 @@ export default function TasksPage({
       execute: async () => {
         let okCount = 0;
         for (const item of targets) {
-          const res = await bridge.run(
+          const res = await bridge.run<{
+            status?: TaskDetailView["status"];
+            last_change_seq?: number;
+            terminal_reason?: string | null;
+            updated_at?: string;
+          }>(
             t("正在批量确认任务（{0}/{1}）", okCount + 1, targets.length),
             "decide_agent_task_approval",
             { taskId: item.task_id, approve: true, reason: null },
             undefined,
           );
-          if (res.ok) okCount += 1;
+          if (res.ok) {
+            okCount += 1;
+            applyApprovalStatusView(item.task_id, res.data);
+          }
         }
         await loadTasks();
         if (okCount > 0) {
@@ -991,6 +1111,9 @@ export default function TasksPage({
     />
   );
 
+  const detailBusy = Boolean(
+    busy || (selectedTask && decidingTaskIds.includes(selectedTask.task_id)),
+  );
   const canvasInspectorNode = (
     <TaskDetail
       task={selectedTask}
@@ -998,7 +1121,7 @@ export default function TasksPage({
       mode="canvas"
       spaceLabel={currentSpaceLabel}
       platform={snap.platform}
-      busy={busy}
+      busy={detailBusy}
       replyText={replyText}
       onReplyTextChange={setReplyText}
       messageText={messageText}
@@ -1215,7 +1338,7 @@ export default function TasksPage({
             spaceLabel={currentSpaceLabel}
             spaceDescription={currentSpace?.description}
             platform={snap.platform}
-            busy={busy}
+            busy={detailBusy}
             refreshing={loading}
             replyText={replyText}
             onReplyTextChange={setReplyText}
@@ -1576,7 +1699,7 @@ export default function TasksPage({
             <Button variant="outline" onClick={closeTrashDialog}>
               {t("取消")}
             </Button>
-            <Button variant="danger" disabled={busy} onClick={() => void confirmMoveToTrash()}>
+            <Button variant="danger" disabled={busy || trashLoading} onClick={() => void confirmMoveToTrash()}>
               <Trash2 data-icon="inline-start" />
               {trash.moveSystem}
             </Button>
