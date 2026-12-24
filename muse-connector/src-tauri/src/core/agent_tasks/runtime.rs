@@ -36,6 +36,7 @@ use super::super::access::{ERR_NOT_AUTHORIZED, ERR_PROTECTED, Operation};
 use super::super::access_runtime::AccessRuntime;
 use super::super::agent_tokens::{AgentPrincipal, AgentTaskInboxMode};
 use super::super::audit::{AuditEntry, now_iso};
+use super::super::cli_runner::{AutoStartError, LocalCliTool, parse_worker_kind_tool};
 use super::super::token;
 use super::git_ops;
 use super::model::{
@@ -135,6 +136,9 @@ pub struct ResultSubmitInput {
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct McpTaskSummary {
+    pub target_worker: Option<LocalCliTool>,
+    pub effective_target_worker: Option<LocalCliTool>,
+    pub routing_generation: u64,
     pub task_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_code: Option<String>,
@@ -348,6 +352,8 @@ pub struct AgentTaskRuntime {
     handoff_writer: Mutex<()>,
     metadata_idle: Condvar,
     #[cfg(test)]
+    pub(crate) before_cli_prepare: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
     before_execution_save: OnceLock<Box<dyn Fn() + Send + Sync>>,
     changed: Condvar,
     events_tx: watch::Sender<u64>,
@@ -390,6 +396,8 @@ impl Drop for MetadataIoGuard<'_> {
 
 #[derive(Debug, Clone)]
 pub struct QueuedAutoDispatchCandidate {
+    pub target_worker: Option<LocalCliTool>,
+    pub routing_generation: u64,
     pub task_id: String,
     pub last_change_seq: u64,
     pub title: String,
@@ -495,6 +503,8 @@ impl AgentTaskRuntime {
                 committed_short_code_seq,
             }),
             metadata_idle: Condvar::new(),
+            #[cfg(test)]
+            before_cli_prepare: OnceLock::new(),
             #[cfg(test)]
             before_execution_save: OnceLock::new(),
             changed: Condvar::new(),
@@ -1105,6 +1115,11 @@ impl AgentTaskRuntime {
         keyed.into_iter().map(|(_, _, view)| view).collect()
     }
 
+    pub(crate) fn cli_dispatch_enabled(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.enabled && st.mcp_running
+    }
+
     /// 轻量只读筛选等待自动派发本机 CLI 的排队任务：不执行任何 Git 子进程或磁盘体积统计。
     pub fn list_queued_auto_dispatch_candidates(&self) -> Vec<QueuedAutoDispatchCandidate> {
         let st = self.current_state();
@@ -1126,6 +1141,8 @@ impl AgentTaskRuntime {
                 (
                     t.updated_at.clone(),
                     QueuedAutoDispatchCandidate {
+                        target_worker: t.effective_target_worker(),
+                        routing_generation: t.routing_generation,
                         task_id: t.task_id.clone(),
                         last_change_seq: t.last_change_seq,
                         title: t.spec.title.clone(),
@@ -1183,6 +1200,92 @@ impl AgentTaskRuntime {
             }
         }
         checked_still_unmerged
+    }
+
+    pub fn override_task_worker(
+        &self,
+        task_id: &str,
+        new_tool: Option<LocalCliTool>,
+        expected_change_seq: u64,
+        actor: &str,
+    ) -> Result<TaskDetailView, TaskError> {
+        self.override_task_worker_if_idle(task_id, new_tool, expected_change_seq, actor, || true)
+    }
+
+    pub(crate) fn override_task_worker_if_idle(
+        &self,
+        task_id: &str,
+        new_tool: Option<LocalCliTool>,
+        expected_change_seq: u64,
+        actor: &str,
+        idle: impl FnOnce() -> bool,
+    ) -> Result<TaskDetailView, TaskError> {
+        let mut st = self.write_state();
+        let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
+        if st.is_effectively_archived(record) || record.direction == TaskDirection::AgentToMuse {
+            return Err(TaskError::Conflict(
+                "cannot override an archived task or reverse handoff".into(),
+            ));
+        }
+        if record.last_change_seq != expected_change_seq {
+            return Err(TaskError::Conflict(
+                "task changed; refresh and retry".into(),
+            ));
+        }
+        if !matches!(
+            record.status,
+            AgentTaskStatus::AwaitingApproval | AgentTaskStatus::Queued
+        ) || !idle()
+        {
+            return Err(TaskError::Conflict(
+                "stop or requeue active task before overriding worker".into(),
+            ));
+        }
+        let record = st.tasks.get_mut(task_id).unwrap();
+        record.routing_override = new_tool;
+        record.routing_override_by = Some(actor.to_owned());
+        record.routing_generation = record.routing_generation.saturating_add(1);
+        record.updated_at = now_iso();
+        self.push_event(
+            record,
+            "worker_overridden",
+            actor,
+            Some(record.status),
+            Some(new_tool.map_or("original", LocalCliTool::id).to_owned()),
+        );
+        self.finish(st)?;
+        self.get_task_detail(task_id).ok_or(TaskError::NotFound)
+    }
+
+    // Keep the task stable only through reservation promotion. Callers hold
+    // the access read guard so revocation cannot slip between check and commit.
+    pub(crate) fn cli_route_guard<'a>(
+        &'a self,
+        id: &str,
+        generation: u64,
+        target: Option<LocalCliTool>,
+        seq: u64,
+    ) -> Result<impl Drop + use<'a>, AutoStartError> {
+        let st = self.write_state();
+        let record = st.tasks.get(id).ok_or(AutoStartError::RouteChanged)?;
+        if !st.enabled
+            || !st.mcp_running
+            || st.is_effectively_archived(record)
+            || record.status != AgentTaskStatus::Queued
+            || record.routing_generation != generation
+            || record.effective_target_worker() != target
+            || record.last_change_seq != seq
+        {
+            return Err(AutoStartError::RouteChanged);
+        }
+        if self
+            .access
+            .token_task_revocation_reason_for_task(&record.token_id, record.token_rotation_epoch)
+            .is_some()
+        {
+            return Err(AutoStartError::Failed("task authorization revoked".into()));
+        }
+        Ok(st)
     }
 
     pub fn get_task_detail(&self, task_id: &str) -> Option<TaskDetailView> {
@@ -1451,6 +1554,11 @@ impl AgentTaskRuntime {
             && record.token_id == principal.token_id
             && record.direction == TaskDirection::MuseToAgent
         {
+            if record.spec.target_worker != spec.target_worker {
+                return Err(TaskError::Conflict(
+                    "idempotency_key already exists with a different target_worker".into(),
+                ));
+            }
             let view = status_view_of(record, &st.tasks, chrono::Utc::now().timestamp_millis());
             return Ok((202, view));
         }
@@ -1490,6 +1598,9 @@ impl AgentTaskRuntime {
         let short_code = st.allocate_short_code();
         let token_rotation_epoch = self.access.token_rotation_epoch(&principal.token_id);
         let mut record = TaskRecord {
+            routing_override: None,
+            routing_override_by: None,
+            routing_generation: 0,
             cli_executions: Vec::new(),
             mcp_reported_model: None,
             previous_attempt: None,
@@ -2865,11 +2976,26 @@ impl AgentTaskRuntime {
         space_id: Option<&str>,
         status_filter: Option<AgentTaskStatus>,
     ) -> Vec<McpTaskSummary> {
+        self.list_tasks_for_worker(space_id, status_filter, None)
+    }
+
+    pub(crate) fn list_tasks_for_worker(
+        &self,
+        space_id: Option<&str>,
+        status_filter: Option<AgentTaskStatus>,
+        worker_kind: Option<&str>,
+    ) -> Vec<McpTaskSummary> {
+        let tool = worker_kind.and_then(parse_worker_kind_tool);
         let st = self.current_state();
         let mut list: Vec<McpTaskSummary> = st
             .tasks
             .values()
             .filter(|t| st.mcp_visible(t))
+            .filter(|t| {
+                worker_kind.is_none()
+                    || t.effective_target_worker()
+                        .is_none_or(|expected| Some(expected) == tool)
+            })
             .filter(|t| space_id.is_none_or(|s| t.space_id == s))
             .filter(|t| match status_filter {
                 Some(s) => t.status == s,
@@ -2883,6 +3009,9 @@ impl AgentTaskRuntime {
                     t.spec.goal.clone()
                 };
                 McpTaskSummary {
+                    target_worker: t.spec.target_worker,
+                    effective_target_worker: t.effective_target_worker(),
+                    routing_generation: t.routing_generation,
                     task_id: t.task_id.clone(),
                     short_code: t.short_code.clone(),
                     space_id: t.space_id.clone(),
@@ -2991,6 +3120,10 @@ impl AgentTaskRuntime {
             (source_cwd, deps.len(), upstreams)
         };
 
+        #[cfg(test)]
+        if let Some(hook) = self.before_cli_prepare.get() {
+            hook();
+        }
         // Phase 2: Create managed worktree & capture both worktree and primary-repo baselines outside lock.
         let _ = self.store.ensure_handoff_dir(task_id);
         let WorktreeSetup {
@@ -3267,6 +3400,7 @@ impl AgentTaskRuntime {
         external_worktree_path: Option<&str>,
         cli_run_id: Option<&str>,
     ) -> Result<McpClaimPayload, TaskError> {
+        let worker_tool = parse_worker_kind_tool(&worker.worker_kind);
         worker.validate().map_err(TaskError::Invalid)?;
 
         // Phase 1: CAS check under lock to avoid holding mutex during git worktree creation.
@@ -3315,6 +3449,27 @@ impl AgentTaskRuntime {
                     "task cannot be claimed in status {:?}",
                     record.status
                 )));
+            }
+            if let Some(expected) = record.effective_target_worker() {
+                if worker_tool != Some(expected) {
+                    return Err(TaskError::Conflict(format!(
+                        "task is targeted to '{}'; current worker_kind '{}' is not eligible",
+                        expected.id(),
+                        worker.worker_kind
+                    )));
+                }
+                if let Some(id) = cli_run_id
+                    && !record.cli_executions.last().is_some_and(|run| {
+                        run.run_id == id
+                            && run.tool == expected
+                            && run.handoff == record.handoff_count
+                            && run.finished_at.is_none()
+                    })
+                {
+                    return Err(TaskError::Conflict(
+                        "cli_run_id does not match the current assignment".into(),
+                    ));
+                }
             }
             let deps = record.spec.depends_on.clone();
             let owner = record.token_id.clone();
@@ -3522,7 +3677,9 @@ impl AgentTaskRuntime {
             AgentTaskStatus::Running
         };
         record.status = next_status;
+        let expected = record.effective_target_worker();
         if let Some(run) = record.cli_executions.last_mut()
+            && expected.or(worker_tool).is_none_or(|tool| run.tool == tool)
             && Some(run.run_id.as_str()) == cli_run_id
             && run.finished_at.is_none()
             && run.handoff == record.handoff_count
@@ -5126,6 +5283,10 @@ impl AgentTaskRuntime {
             .map(|w| w.worktree_dir.as_path());
         let disk_usage = self.store.compute_task_disk_usage(&record.task_id, wt_dir);
         TaskDetailView {
+            target_worker: record.spec.target_worker,
+            effective_target_worker: record.effective_target_worker(),
+            routing_generation: record.routing_generation,
+            routing_override: record.routing_override,
             task_id: record.task_id.clone(),
             previous_attempt: record.previous_attempt.clone(),
             short_code: record.short_code.clone(),
@@ -5233,6 +5394,9 @@ fn approval_view_of(record: &TaskRecord, now_ms: i64) -> TaskApprovalView {
         .map(|exp| ((exp - now_ms).max(0) / 1000) as u64)
         .unwrap_or(0);
     TaskApprovalView {
+        target_worker: record.spec.target_worker,
+        effective_target_worker: record.effective_target_worker(),
+        routing_generation: record.routing_generation,
         direction: record.direction,
         from: record.effective_from(),
         to: record.effective_to(),
@@ -5299,6 +5463,9 @@ fn status_view_of(
         .as_ref()
         .filter(|_| record.direction == TaskDirection::AgentToMuse);
     AgentTaskStatusView {
+        target_worker: record.spec.target_worker,
+        effective_target_worker: record.effective_target_worker(),
+        routing_generation: record.routing_generation,
         task_id: record.task_id.clone(),
         previous_attempt: record.previous_attempt.clone(),
         short_code: record.short_code.clone(),
@@ -5514,6 +5681,7 @@ mod tests {
 
     fn sample_req(idem: &str, mode: Option<WorkspaceMode>) -> AgentTaskSubmitRequest {
         AgentTaskSubmitRequest {
+            target_worker: None,
             title: "Add helper function".to_owned(),
             goal: "Implement greeting helper in src/app.rs".to_owned(),
             root: "work".to_owned(),
@@ -5532,6 +5700,53 @@ mod tests {
             max_revisions: Some(2),
             idempotency_key: idem.to_owned(),
         }
+    }
+
+    #[test]
+    fn p2_override_preserves_approval_and_rejects_stale_or_active_changes() {
+        use LocalCliTool::{Claude, Codex};
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let mut request = sample_req("override", Some(WorkspaceMode::ManagedWorktree));
+        request.target_worker = Some("claude".into());
+        request.require_plan_review = false;
+        let id = rt.submit_task(&p, request, "127.0.0.1").unwrap().1.task_id;
+        let original = rt.get_task_detail(&id).unwrap();
+        let mut identity = worker();
+        identity.worker_kind = "codex".into();
+        assert!(
+            matches!(rt.claim_task(&id,identity.clone(),None),Err(TaskError::Conflict(reason)) if reason.contains("targeted to 'claude'"))
+        );
+        assert!(!rt.store.worktree_path_for(&id).exists());
+        assert_eq!(
+            rt.get_task_detail(&id).unwrap().event_seq,
+            original.event_seq
+        );
+        let changed = rt
+            .override_task_worker(&id, Some(Codex), original.last_change_seq, "desktop:local")
+            .unwrap();
+        assert_eq!(changed.spec, original.spec);
+        assert_eq!(changed.spec_hash, original.spec_hash);
+        assert_eq!(changed.target_worker, Some(Claude));
+        assert_eq!(changed.effective_target_worker, Some(Codex));
+        assert_eq!(changed.routing_generation, 1);
+        assert_eq!(changed.events.last().unwrap().kind, "worker_overridden");
+        assert_eq!(
+            rt.current_state().tasks[&id].routing_override_by.as_deref(),
+            Some("desktop:local")
+        );
+        assert!(
+            matches!(rt.override_task_worker(&id,None,original.last_change_seq,"desktop:local"),
+            Err(TaskError::Conflict(reason)) if reason=="task changed; refresh and retry")
+        );
+        rt.claim_task(&id, identity, None).unwrap();
+        let running = rt.get_task_detail(&id).unwrap();
+        assert_eq!(running.status, AgentTaskStatus::Running);
+        assert!(
+            matches!(rt.override_task_worker(&id,None,running.last_change_seq,"desktop:local"),
+            Err(TaskError::Conflict(reason)) if reason.contains("stop or requeue"))
+        );
+        assert_eq!(rt.get_task_detail(&id).unwrap().routing_generation, 1);
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]
@@ -7070,6 +7285,7 @@ mod tests {
      {
         let (base, _project, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
         let req = AgentTaskSubmitRequest {
+            target_worker: None,
             title: "Plan and revision handoff".into(),
             goal: "Verify handoff preserves approved plan, clears stale questions, and grants revision on escalation recovery".into(),
             root: "work".into(),
@@ -9345,6 +9561,9 @@ mod tests {
                             archived: bool| {
             let created_iso = created_at.to_rfc3339();
             TaskRecord {
+                routing_override: None,
+                routing_override_by: None,
+                routing_generation: 0,
                 cli_executions: Vec::new(),
                 mcp_reported_model: None,
                 previous_attempt: None,
@@ -9385,6 +9604,7 @@ mod tests {
                 token_label: token_label.to_owned(),
                 token_rotation_epoch: 0,
                 spec: super::super::model::TaskSpec {
+                    target_worker: None,
                     title: format!("Title {id}"),
                     goal: "Reverse handoff body".into(),
                     root: String::new(),
@@ -10086,6 +10306,7 @@ mod tests {
             .submit_task(
                 &principal,
                 AgentTaskSubmitRequest {
+                    target_worker: None,
                     title: "Pre-prepare worktree test".into(),
                     goal: "Ensure managed CLI starts inside worktree and catches main-repo writes"
                         .into(),
@@ -10190,6 +10411,7 @@ mod tests {
             .submit_task(
                 &principal,
                 AgentTaskSubmitRequest {
+                    target_worker: None,
                     title: "Cancel pre-prepared worktree test".into(),
                     goal: "Ensure cancelling an unclaimed pre-prepared task cleans empty worktree"
                         .into(),
@@ -10237,6 +10459,7 @@ mod tests {
             .submit_task(
                 &principal,
                 AgentTaskSubmitRequest {
+                    target_worker: None,
                     title: "Fail-closed worktree collision test".into(),
                     goal: "Ensure managed_worktree never falls back to inplace on git repo error"
                         .into(),
@@ -10314,6 +10537,7 @@ mod tests {
             .submit_task(
                 &principal,
                 AgentTaskSubmitRequest {
+                    target_worker: None,
                     title: "Legacy usage read sanitization".into(),
                     goal: "Ensure get_result_for strips model/effort from legacy stored usage"
                         .into(),
@@ -10412,6 +10636,7 @@ mod tests {
             .submit_task(
                 &principal,
                 AgentTaskSubmitRequest {
+                    target_worker: None,
                     title: "Preserve MCP reported effort on CLI finish".into(),
                     goal: "Ensure process finish snapshot without effort preserves MCP reported effort"
                         .into(),
@@ -10527,6 +10752,7 @@ mod tests {
             .submit_task(
                 &principal,
                 AgentTaskSubmitRequest {
+                    target_worker: None,
                     title: "Corrupt HEAD fail-closed".into(),
                     goal: "Ensure corrupt detached HEAD never falls back to inplace".into(),
                     root: "work".into(),
@@ -10591,6 +10817,7 @@ mod tests {
             .submit_task(
                 &principal,
                 AgentTaskSubmitRequest {
+                    target_worker: None,
                     title: "Empty unborn git repo inplace fallback".into(),
                     goal: "Ensure genuinely empty git repo still falls back to inplace".into(),
                     root: "work".into(),
@@ -10624,6 +10851,7 @@ mod tests {
             .submit_task(
                 &principal,
                 AgentTaskSubmitRequest {
+                    target_worker: None,
                     title: "Plain directory inplace fallback".into(),
                     goal: "Ensure non-git directory falls back to inplace".into(),
                     root: "work".into(),

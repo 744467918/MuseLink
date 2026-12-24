@@ -213,6 +213,35 @@ pub(crate) fn build_tool_args(
     build_tool_args_with_agy_settings(tool, permission_mode, run_timeout, agy_settings.as_deref())
 }
 
+pub(crate) fn codex_desktop_candidates() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        [
+            std::env::var_os("LOCALAPPDATA").map(|root| PathBuf::from(root).join("Programs")),
+            std::env::var_os("ProgramFiles").map(PathBuf::from),
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(|base| {
+            let dir = base.join("Codex");
+            [
+                dir.join("resources/codex.exe"),
+                dir.join("app/resources/codex.exe"),
+            ]
+        })
+        .collect()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::iter::once(PathBuf::from("/Applications"))
+            .chain(user_home_dir().map(|home| home.join("Applications")))
+            .map(|dir| dir.join("Codex.app/Contents/Resources/codex"))
+            .collect()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    Vec::new()
+}
+
 pub(crate) fn build_probe_args(tool: LocalCliTool) -> Vec<String> {
     match tool {
         LocalCliTool::Claude => vec!["--version".into()],

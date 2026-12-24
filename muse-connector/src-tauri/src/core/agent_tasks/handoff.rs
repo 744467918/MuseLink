@@ -218,6 +218,7 @@ impl AgentTaskRuntime {
         .ok_or_else(|| TaskError::Invalid("specify an eligible target_token_id".into()))?;
         let id = format!("tsk_{}", short_id());
         let spec = TaskSpec {
+            target_worker: None,
             title,
             goal: sanitize_multiline(&summary, model::MAX_GOAL_CHARS),
             root: String::new(),
@@ -330,6 +331,9 @@ impl AgentTaskRuntime {
         let actor = format!("worker:{}", worker.worker_id);
         let short_code = st.allocate_short_code();
         let mut task = TaskRecord {
+            routing_override: None,
+            routing_override_by: None,
+            routing_generation: 0,
             cli_executions: Vec::new(),
             mcp_reported_model: None,
             previous_attempt: None,

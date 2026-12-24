@@ -13,8 +13,8 @@ use crate::core::{
     api::{self, ApiOptions, ApiState, BridgePaths},
     audit::{Audit, AuditEntry, RuntimeLogCategory, now_iso},
     cli_runner::{
-        AutoStartError, CliPermissionMode, CliRunView, CliRunner, CliRunnerSnapshot,
-        DetectedCliTool, LocalCliTool, MAX_CONCURRENT_AUTO_RUNS,
+        AutoDispatchReservation, AutoStartError, CliPermissionMode, CliRunView, CliRunner,
+        CliRunnerSnapshot, DetectedCliTool, LocalCliTool, MAX_CONCURRENT_AUTO_RUNS,
         diagnose_claimed_stalled_zero_exit, diagnose_unclaimed_zero_exit,
         probe_custom_cli_executable, protected_cli_write_paths,
         protected_cli_write_paths_with_detected, validate_custom_cli_path,
@@ -211,7 +211,8 @@ pub struct ServiceController {
     desktop_save_lock: std::sync::Mutex<()>,
     #[cfg(test)]
     before_desktop_save: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
-    auto_dispatch_lock: std::sync::Mutex<()>,
+    dispatch_owner: std::sync::OnceLock<std::sync::Weak<Self>>,
+    cooldown_wake: std::sync::Mutex<Option<(Instant, tokio::sync::oneshot::Sender<()>)>>,
     desktop: RwLock<DesktopState>,
     runtime: Mutex<Runtime>,
     status: watch::Sender<TunnelStatus>,
@@ -508,7 +509,8 @@ impl ServiceController {
             desktop_save_lock: std::sync::Mutex::new(()),
             #[cfg(test)]
             before_desktop_save: std::sync::OnceLock::new(),
-            auto_dispatch_lock: std::sync::Mutex::new(()),
+            dispatch_owner: std::sync::OnceLock::new(),
+            cooldown_wake: std::sync::Mutex::new(None),
             desktop: RwLock::new(desktop),
             runtime: Mutex::new(Runtime {
                 api_task: None,
@@ -538,6 +540,13 @@ impl ServiceController {
             .api
             .attach_device_names(Arc::downgrade(&controller));
         {
+            let weak = Arc::downgrade(&controller);
+            let _ = controller.dispatch_owner.set(weak.clone());
+            controller.api.attach_task_capabilities(Arc::new(move || {
+                weak.upgrade()
+                    .map(|ctrl| ctrl.cli_runner.capabilities(&ctrl.desktop_state()))
+                    .unwrap_or_default()
+            }));
             let weak_tasks = Arc::downgrade(&controller);
             controller.agent_tasks.set_on_change(Arc::new(move || {
                 if let Some(ctrl) = weak_tasks.upgrade() {
@@ -602,7 +611,7 @@ impl ServiceController {
                 }));
         }
         // Pre-warm local CLI detection off the startup critical path and fold any detected
-        // editor plugin binaries into AccessRuntime dynamic write protection once ready.
+        // editor plugin and desktop binaries into AccessRuntime write protection once ready.
         {
             let weak_warm = Arc::downgrade(&controller);
             tauri::async_runtime::spawn(async move {
@@ -803,11 +812,14 @@ impl ServiceController {
             timed_grants: views.timed_grants,
             recent_execs: views.recent_execs,
             agent_tasks: self.agent_tasks.snapshot(),
-            cli_runner: self.cli_runner.snapshot(
-                desktop.agent_task_auto_run_enabled,
-                desktop.agent_task_auto_run_tool,
-                desktop.agent_task_cli_permission_mode,
-            ),
+            cli_runner: CliRunnerSnapshot {
+                allowed_auto_tools: desktop.effective_allowed_auto_tools().into_iter().collect(),
+                ..self.cli_runner.snapshot(
+                    desktop.agent_task_auto_run_enabled,
+                    desktop.agent_task_auto_run_tool,
+                    desktop.agent_task_cli_permission_mode,
+                )
+            },
             remote_approval,
             setup_error,
             file_access_warnings,
@@ -3146,6 +3158,21 @@ impl ServiceController {
         Ok(())
     }
 
+    pub fn set_agent_task_allowed_auto_tools(
+        &self,
+        tools: Vec<LocalCliTool>,
+    ) -> Result<(), String> {
+        self.update_desktop(|next| {
+            next.agent_task_allowed_auto_tools = Some(tools.into_iter().collect());
+            Ok(true)
+        })?;
+        self.status.send_modify(|_| {});
+        if self.desktop_state().agent_task_auto_run_enabled {
+            self.schedule_auto_cli_dispatch();
+        }
+        Ok(())
+    }
+
     pub async fn set_agent_task_cli_settings(
         &self,
         auto_run_enabled: bool,
@@ -3153,34 +3180,43 @@ impl ServiceController {
         permission_mode: CliPermissionMode,
     ) -> Result<(), String> {
         let detected = self.cli_runner.detected_tools();
-        let resolved_tool =
-            auto_run_tool.or_else(|| detected.iter().find(|t| t.available).map(|t| t.tool));
-        if auto_run_enabled {
-            let Some(chosen) = resolved_tool else {
-                return Err(msg(
-                    "未检测到已安装的 Claude Code、Codex 或 Antigravity 命令行工具",
-                    "No supported local CLI tool (Claude Code, Codex, or Antigravity) was detected on this computer",
-                    "Claude Code・Codex・Antigravity のいずれの CLI も見つかりませんでした",
-                    "이 컴퓨터에서 Claude Code, Codex 또는 Antigravity CLI를 찾지 못했습니다",
-                ));
-            };
-            if let Some(item) = detected.iter().find(|t| t.tool == chosen)
-                && !item.available
-            {
-                if let Some(ref err) = item.custom_path_error {
-                    return Err(err.clone());
-                }
-                return Err(msg(
-                    "选定的命令行工具当前不可用，请检查安装或自定义路径",
-                    "The selected CLI tool is currently unavailable; check its installation or custom path",
-                    "選択された CLI ツールは現在利用できません。インストール状態またはカスタムパスを確認してください",
-                    "선택한 CLI 도구를 현재 사용할 수 없습니다. 설치 상태나 사용자 지정 경로를 확인하세요",
-                ));
-            }
-        }
         self.update_desktop(|next| {
+            // Preserve a legacy default only for legacy settings. Never infer
+            // authorization from PATH order or from newly discovered tools.
+            let resolved_tool = if next.agent_task_allowed_auto_tools.is_none() {
+                auto_run_tool.or(next.agent_task_auto_run_tool)
+            } else {
+                auto_run_tool
+            };
+            if auto_run_enabled
+                && let Some(chosen) = auto_run_tool
+                && next.agent_task_auto_run_tool != Some(chosen)
+                && let Some(allowed) = next.agent_task_allowed_auto_tools.as_mut()
+            {
+                allowed.insert(chosen);
+            }
             next.agent_task_auto_run_enabled = auto_run_enabled;
             next.agent_task_auto_run_tool = resolved_tool;
+            let allowed = next.effective_allowed_auto_tools();
+            if auto_run_enabled
+                && !detected
+                    .iter()
+                    .any(|item| item.available && allowed.contains(&item.tool))
+            {
+                if let Some(error) = detected
+                    .iter()
+                    .find(|d| Some(d.tool) == resolved_tool && allowed.contains(&d.tool))
+                    .and_then(|d| d.custom_path_error.as_ref())
+                {
+                    return Err(error.clone());
+                }
+                return Err(msg(
+                    "请至少允许一个当前可用的命令行工具自动执行",
+                    "Allow at least one available CLI tool to run automatically",
+                    "使用可能な CLI ツールを少なくとも 1 つ自動実行できるようにしてください",
+                    "사용 가능한 CLI 도구를 하나 이상 자동 실행하도록 허용하세요",
+                ));
+            }
             next.agent_task_cli_permission_mode = permission_mode;
             Ok(true)
         })?;
@@ -3296,17 +3332,13 @@ impl ServiceController {
                     );
                     return Err(err);
                 }
-                let should_dispatch =
-                    next.agent_task_auto_run_enabled && next.agent_task_auto_run_tool == Some(tool);
+                let should_dispatch = next.agent_task_auto_run_enabled
+                    && next.effective_allowed_auto_tools().contains(&tool);
                 *self.desktop.write().unwrap() = next;
                 (saved_paths, should_dispatch)
             };
-        let tools = self.cli_runner.set_custom_paths(saved_paths.clone());
-        self.access
-            .apply_cli_write_protection(protected_cli_write_paths_with_detected(
-                &saved_paths,
-                &tools,
-            ));
+        let tools = self.cli_runner.set_custom_paths(saved_paths);
+        self.apply_current_cli_protection();
         drop(_save_guard);
         if let Some(custom) = trimmed {
             let detail = match probe_summary {
@@ -3336,16 +3368,23 @@ impl ServiceController {
         Ok(tools)
     }
 
+    fn apply_current_cli_protection(&self) {
+        let _writer = self.desktop_save_lock.lock().unwrap();
+        let saved = self.desktop_state().agent_task_cli_paths;
+        // Do not replace a newer snapshot or narrow the transition union
+        // while another path save is still detecting its new binaries.
+        if let Some(tools) = self.cli_runner.cached_tools_for_paths(&saved) {
+            self.access
+                .apply_cli_write_protection(protected_cli_write_paths_with_detected(
+                    &saved, &tools,
+                ));
+        }
+    }
+
     pub fn refresh_local_cli_tools(&self) -> Vec<DetectedCliTool> {
         let tools = self.cli_runner.refresh_detected_tools();
-        // A concurrent refresh must not narrow the transition union during a path save.
-        let _writer = self.desktop_save_lock.lock().unwrap();
-        let saved_paths = self.desktop_state().agent_task_cli_paths;
-        self.access
-            .apply_cli_write_protection(protected_cli_write_paths_with_detected(
-                &saved_paths,
-                &tools,
-            ));
+        self.apply_current_cli_protection();
+        self.schedule_auto_cli_dispatch();
         tools
     }
 
@@ -3394,6 +3433,7 @@ impl ServiceController {
         task: &TaskDetailView,
         tool: LocalCliTool,
         permission_mode: CliPermissionMode,
+        reservation: AutoDispatchReservation,
     ) -> Result<CliRunView, String> {
         if task.direction == crate::core::agent_tasks::model::TaskDirection::AgentToMuse {
             return Err("reverse handoff tasks cannot be executed by a local CLI".into());
@@ -3422,8 +3462,23 @@ impl ServiceController {
         let view = self.cli_runner.start_selected(
             selection,
             Arc::downgrade(&self.agent_tasks),
-            task.task_id.clone(),
-            tool,
+            reservation,
+            || {
+                if task
+                    .effective_target_worker
+                    .is_some_and(|target| target != tool)
+                {
+                    return Err(AutoStartError::RouteChanged);
+                }
+                let access = self.access.legacy_requests.read().unwrap();
+                let route = self.agent_tasks.cli_route_guard(
+                    &task.task_id,
+                    task.routing_generation,
+                    task.effective_target_worker,
+                    prepared.last_change_seq,
+                )?;
+                Ok((route, access))
+            },
             cwd,
             prompt,
             permission_mode,
@@ -3441,6 +3496,36 @@ impl ServiceController {
         Ok(view)
     }
 
+    pub fn override_agent_task_worker(
+        &self,
+        task_id: &str,
+        new_tool: Option<LocalCliTool>,
+        expected_change_seq: u64,
+    ) -> Result<TaskDetailView, String> {
+        let task = self
+            .agent_tasks
+            .override_task_worker_if_idle(
+                task_id,
+                new_tool,
+                expected_change_seq,
+                "desktop:local",
+                || {
+                    !self
+                        .cli_runner
+                        .active_task_ids()
+                        .iter()
+                        .any(|id| id == task_id)
+                },
+            )
+            .map_err(|err| err.message().to_owned())?;
+        self.status.send_modify(|_| {});
+        // finish() also notifies the background scheduler.
+        if task.status == crate::core::agent_tasks::AgentTaskStatus::Queued {
+            self.schedule_auto_cli_dispatch();
+        }
+        Ok(task)
+    }
+
     pub fn run_agent_task_with_cli(
         &self,
         model: Option<&str>,
@@ -3454,6 +3539,7 @@ impl ServiceController {
             .ok_or_else(|| "task not found".to_owned())?;
         let desktop = self.desktop_state();
         let chosen = tool
+            .or(task.effective_target_worker)
             .or(desktop.agent_task_auto_run_tool)
             .or_else(|| {
                 self.cli_runner
@@ -3485,11 +3571,33 @@ impl ServiceController {
         } else {
             selection.effort_source = "cli";
         }
+        if task.status != crate::core::agent_tasks::AgentTaskStatus::Queued {
+            return Err("task is not waiting to be claimed".into());
+        }
+        let override_needed = task
+            .effective_target_worker
+            .is_some_and(|target| target != chosen);
+        let generation = task
+            .routing_generation
+            .saturating_add(u64::from(override_needed));
+        // Reserve before recording an override: its change notification can
+        // otherwise start an automatic run ahead of the user's one-shot run.
+        let reservation = self
+            .cli_runner
+            .reserve_manual(task_id, chosen, generation)?;
+        let task = if override_needed {
+            self.agent_tasks
+                .override_task_worker(task_id, Some(chosen), task.last_change_seq, "desktop:local")
+                .map_err(|err| err.message().to_owned())?
+        } else {
+            task
+        };
         self.launch_cli_for_task(
             selection,
             &task,
             chosen,
             desktop.agent_task_cli_permission_mode,
+            reservation,
         )
     }
 
@@ -3513,20 +3621,8 @@ impl ServiceController {
         &self,
         candidate: &QueuedAutoDispatchCandidate,
         tool: LocalCliTool,
-        permission_mode: CliPermissionMode,
+        reservation: AutoDispatchReservation,
     ) -> Result<CliRunView, AutoStartError> {
-        let snap = self.agent_tasks.snapshot();
-        if !snap.enabled || !snap.mcp_running {
-            return Err(AutoStartError::Failed(
-                "local Agent collaboration service is not running".into(),
-            ));
-        }
-        self.cli_runner.check_auto_dispatch_eligible(
-            &candidate.task_id,
-            candidate.last_change_seq,
-            MAX_CONCURRENT_AUTO_RUNS,
-            tool,
-        )?;
         let prepared = self
             .agent_tasks
             .prepare_managed_worktree_for_cli(&candidate.task_id)
@@ -3561,13 +3657,41 @@ impl ServiceController {
         let view = self.cli_runner.start_auto_selected(
             selection,
             Arc::downgrade(&self.agent_tasks),
-            candidate.task_id.clone(),
+            reservation,
             prepared.last_change_seq,
-            MAX_CONCURRENT_AUTO_RUNS,
-            tool,
+            || {
+                // Lock order for the short promotion: access, task, desktop, runner.
+                let access = self.access.legacy_requests.read().unwrap();
+                let route = self.agent_tasks.cli_route_guard(
+                    &candidate.task_id,
+                    candidate.routing_generation,
+                    candidate.target_worker,
+                    prepared.last_change_seq,
+                )?;
+                let latest = self.desktop.read().unwrap();
+                if self.exiting.load(Ordering::Acquire)
+                    || self.maintenance.load(Ordering::Acquire)
+                    || !latest.agent_tasks_enabled
+                    || !latest.agent_task_auto_run_enabled
+                    || candidate.target_worker.or(latest.agent_task_auto_run_tool) != Some(tool)
+                    || !latest.effective_allowed_auto_tools().contains(&tool)
+                    || latest.agent_task_cli_permission_mode
+                        != desktop_snap.agent_task_cli_permission_mode
+                    || latest.agent_task_cli_paths.get(&tool)
+                        != desktop_snap.agent_task_cli_paths.get(&tool)
+                    || !self
+                        .cli_runner
+                        .cached_detected_tools()
+                        .iter()
+                        .any(|d| d.tool == tool && d.available)
+                {
+                    return Err(AutoStartError::RouteChanged);
+                }
+                Ok((latest, route, access))
+            },
             cwd,
             prompt,
-            permission_mode,
+            desktop_snap.agent_task_cli_permission_mode,
             run_timeout,
         )?;
         self.logs.runtime_event(
@@ -3583,52 +3707,101 @@ impl ServiceController {
     }
 
     fn schedule_auto_cli_dispatch(&self) {
-        let _dispatch_guard = self.auto_dispatch_lock.lock().unwrap();
-        if self.exiting.load(Ordering::Relaxed) || self.maintenance.load(Ordering::Relaxed) {
+        if self.exiting.load(Ordering::Acquire) || self.maintenance.load(Ordering::Acquire) {
             return;
         }
         let desktop = self.desktop_state();
-        if !desktop.agent_tasks_enabled || !desktop.agent_task_auto_run_enabled {
+        let allowed = desktop.effective_allowed_auto_tools();
+        if !desktop.agent_tasks_enabled
+            || !desktop.agent_task_auto_run_enabled
+            || allowed.is_empty()
+            || !self.agent_tasks.cli_dispatch_enabled()
+            || self.cli_runner.active_and_reserved_count() >= MAX_CONCURRENT_AUTO_RUNS
+        {
             return;
         }
-        let Some(tool) = desktop.agent_task_auto_run_tool else {
-            return;
-        };
-        let snap = self.agent_tasks.snapshot();
-        if !snap.enabled || !snap.mcp_running {
-            return;
-        }
-        if self.cli_runner.active_count() >= MAX_CONCURRENT_AUTO_RUNS {
-            return;
-        }
-        let candidates = self.agent_tasks.list_queued_auto_dispatch_candidates();
-        for candidate in candidates {
-            match self.launch_auto_cli_for_candidate(
-                &candidate,
-                tool,
-                desktop.agent_task_cli_permission_mode,
-            ) {
+        let detected = self.cli_runner.cached_detected_tools();
+        let mut earliest: Option<Instant> = None;
+        let mut retry_route = false;
+        for candidate in self.agent_tasks.list_queued_auto_dispatch_candidates() {
+            let Some(tool) = candidate.target_worker.or(desktop.agent_task_auto_run_tool) else {
+                continue;
+            };
+            if !allowed.contains(&tool) || !detected.iter().any(|d| d.tool == tool && d.available) {
+                continue;
+            }
+            // The reservation is the only cross-call exclusion during worktree I/O.
+            let result = self
+                .cli_runner
+                .reserve_auto_dispatch(
+                    &candidate.task_id,
+                    tool,
+                    candidate.routing_generation,
+                    candidate.last_change_seq,
+                    MAX_CONCURRENT_AUTO_RUNS,
+                )
+                .and_then(|slot| self.launch_auto_cli_for_candidate(&candidate, tool, slot));
+            match result {
                 Ok(_) => {}
                 Err(AutoStartError::AtCapacity) => break,
+                Err(AutoStartError::ToolCooldown(until)) => {
+                    earliest = Some(earliest.map_or(until, |old| old.min(until)));
+                }
+                Err(AutoStartError::RouteChanged) => retry_route = true,
                 Err(
                     AutoStartError::AlreadyActive
                     | AutoStartError::AlreadyDispatched
                     | AutoStartError::RetryExhausted,
                 ) => continue,
-                Err(AutoStartError::Failed(err)) => {
+                Err(AutoStartError::Failed(_)) => {
                     self.logs.runtime_event(
-                        RuntimeLogCategory::Service,
+                        RuntimeLogCategory::Internal,
                         "warn",
                         &format!(
-                            "Auto-dispatch {} CLI for task {} failed: {}",
-                            tool.label(),
-                            candidate.task_id,
-                            err
+                            "Auto-dispatch preflight failed for task {}",
+                            candidate.task_id
                         ),
                     );
                 }
             }
         }
+        if retry_route {
+            // A change notification may have arrived while its old slot was held.
+            self.wake_dispatch_at(Instant::now());
+        } else if let Some(until) = earliest {
+            self.wake_dispatch_at(until);
+        }
+    }
+
+    fn wake_dispatch_at(&self, until: Instant) {
+        let Some(owner) = self.dispatch_owner.get().cloned() else {
+            return;
+        };
+        let (tx, cancelled) = tokio::sync::oneshot::channel();
+        {
+            let mut wake = self.cooldown_wake.lock().unwrap();
+            if wake.as_ref().is_some_and(|(old, _)| *old <= until) {
+                return;
+            }
+            // Dropping the previous sender cancels its later timer.
+            *wake = Some((until, tx));
+        }
+        tauri::async_runtime::spawn(async move {
+            tokio::select! {
+                _ = cancelled => return,
+                _ = tokio::time::sleep_until(until.into()) => {}
+            }
+            let Some(ctrl) = owner.upgrade() else { return };
+            {
+                let mut wake = ctrl.cooldown_wake.lock().unwrap();
+                if !wake.as_ref().is_some_and(|(at, _)| *at == until) {
+                    return;
+                }
+                *wake = None;
+            }
+            let _ = tauri::async_runtime::spawn_blocking(move || ctrl.schedule_auto_cli_dispatch())
+                .await;
+        });
     }
 
     pub async fn get_local_mcp_config(&self) -> LocalMcpConfigView {
@@ -10860,6 +11033,7 @@ mod tests {
             .unwrap();
 
         let make_req = |key: &str| AgentTaskSubmitRequest {
+            target_worker: None,
             title: format!("Task {key}"),
             goal: "Verify selective scope revocation".into(),
             root: "work".into(),
@@ -12205,6 +12379,7 @@ mod tests {
             .submit_task(
                 &principal,
                 AgentTaskSubmitRequest {
+                    target_worker: None,
                     title: "Emergency kill test".into(),
                     goal: "Verify token disable kills active CLI".into(),
                     root: "work".into(),
@@ -12322,6 +12497,7 @@ mod tests {
             .submit_task(
                 &principal2,
                 AgentTaskSubmitRequest {
+                    target_worker: None,
                     title: "Soft deny detection test".into(),
                     goal: "Verify claimed soft-deny exit 0 is marked failed".into(),
                     root: "work".into(),
@@ -12403,6 +12579,302 @@ mod tests {
         ctrl.shutdown().await;
         drop(ctrl);
         let _ = std::fs::remove_dir_all(&profile.home);
+    }
+
+    async fn p2_controller() -> (
+        Arc<ServiceController>,
+        crate::core::agent_tokens::AgentPrincipal,
+    ) {
+        use crate::core::agent_tokens::{AgentTaskInboxMode, AgentTokenDraft, AgentTokenScopes};
+        use LocalCliTool::*;
+        let mut profile = profile();
+        profile.onboarding_qa = true;
+        let root = profile.home.join("files/work");
+        std::fs::create_dir_all(&root).unwrap();
+        let ctrl = ServiceController::open_inner(profile.clone(), Some(0));
+        ctrl.save_file_access(AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [("work".into(), root)].into(),
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        ctrl.agent_tasks.set_enabled(true);
+        ctrl.agent_tasks
+            .set_inbox_mode(AgentTaskInboxMode::NotifyDirect);
+        ctrl.agent_tasks.set_mcp_status(true, Some(18796), None);
+        let token = ctrl
+            .create_agent_token(AgentTokenDraft {
+                note: "Dispatch test".into(),
+                scopes: AgentTokenScopes {
+                    search: true,
+                    read: true,
+                    write: true,
+                    exec: false,
+                    agent_tasks: true,
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let principal = ctrl
+            .access
+            .authenticate_agent(Some(&format!("Bearer {}", token.secret)))
+            .unwrap();
+        let script = profile.home.join(if cfg!(windows) {
+            "runner.cmd"
+        } else {
+            "runner.sh"
+        });
+        #[cfg(windows)]
+        std::fs::write(&script, "@echo off\r\nping -n 25 127.0.0.1 >nul\r\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&script, "#!/bin/sh\nsleep 25\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let paths = [Claude, Codex, Antigravity]
+            .map(|tool| (tool, script.display().to_string()))
+            .into();
+        ctrl.cli_runner.set_custom_paths(paths);
+        ctrl.update_desktop(|next| {
+            next.agent_tasks_enabled = true;
+            next.agent_task_auto_run_tool = None;
+            next.agent_task_auto_run_enabled = false;
+            Ok(true)
+        })
+        .unwrap();
+        (ctrl, principal)
+    }
+
+    fn p2_queue(
+        ctrl: &ServiceController,
+        p: &crate::core::agent_tokens::AgentPrincipal,
+        target: Option<LocalCliTool>,
+        managed: bool,
+    ) -> String {
+        let request = serde_json::from_value(serde_json::json!({
+            "title":"Queue test","goal":"Inspect files","root":"work",
+            "target_worker":target,"acceptance_criteria":["ok"],"out_of_scope":["no network"],
+            "workspace_mode":if managed {"managed_worktree"} else {"inplace"},
+            "require_plan_review":false,"idempotency_key":token::generate()
+        }))
+        .unwrap();
+        ctrl.agent_tasks
+            .submit_task(p, request, "127.0.0.1")
+            .unwrap()
+            .1
+            .task_id
+    }
+
+    async fn p2_wait(ctrl: &ServiceController, ready: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            assert!(ctrl.cli_runner.active_and_reserved_count() <= MAX_CONCURRENT_AUTO_RUNS);
+            if ready() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "dispatch timeout: {:?}",
+                ctrl.cli_runner.active_task_ids()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn p2_finish(ctrl: &ServiceController) {
+        ctrl.exiting.store(true, Ordering::Release);
+        ctrl.cli_runner.stop_all();
+        p2_wait(ctrl, || ctrl.cli_runner.active_and_reserved_count() == 0).await;
+        let _ = std::fs::remove_dir_all(&ctrl.profile.home);
+    }
+
+    #[tokio::test]
+    async fn p2_cooldown_skips_head_and_wakes_without_new_events() {
+        use LocalCliTool::*;
+        let (ctrl, p) = p2_controller().await;
+        let claude = p2_queue(&ctrl, &p, Some(Claude), false);
+        let codex = p2_queue(&ctrl, &p, Some(Codex), false);
+        // updated_at has second precision; make the cooled task strictly newest.
+        tokio::time::sleep(Duration::from_millis(1050)).await;
+        let agy = p2_queue(&ctrl, &p, Some(Antigravity), false);
+        assert_eq!(
+            ctrl.agent_tasks.list_queued_auto_dispatch_candidates()[0].task_id,
+            agy
+        );
+        ctrl.set_agent_task_allowed_auto_tools(vec![Claude, Codex, Antigravity])
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        ctrl.cli_runner.set_test_cooldown(Antigravity, until);
+        ctrl.set_agent_task_cli_settings(true, None, CliPermissionMode::WorkspaceAuto)
+            .await
+            .unwrap();
+        p2_wait(&ctrl, || ctrl.cli_runner.active_count() == 2).await;
+        let active = ctrl.cli_runner.active_task_ids();
+        assert!(active.contains(&claude) && active.contains(&codex));
+        assert!(ctrl.agent_tasks.executions(&agy).is_empty());
+        assert!(ctrl.stop_agent_task_cli_run(&claude));
+        assert!(ctrl.stop_agent_task_cli_run(&codex));
+        p2_wait(&ctrl, || ctrl.cli_runner.active_and_reserved_count() == 0).await;
+        assert!(Instant::now() < until);
+        assert_eq!(
+            ctrl.cooldown_wake.lock().unwrap().as_ref().unwrap().0,
+            until
+        );
+        p2_wait(&ctrl, || !ctrl.agent_tasks.executions(&agy).is_empty()).await;
+        assert!(Instant::now() >= until);
+        assert_eq!(ctrl.agent_tasks.executions(&agy)[0].tool, Antigravity);
+        assert_eq!(ctrl.cli_runner.active_task_ids(), [agy]);
+        p2_finish(&ctrl).await;
+    }
+
+    #[tokio::test]
+    async fn p2_target_only_dispatch_never_falls_back() {
+        use LocalCliTool::*;
+        let (ctrl, p) = p2_controller().await;
+        let generic = p2_queue(&ctrl, &p, None, false);
+        let claude = p2_queue(&ctrl, &p, Some(Claude), false);
+        let codex = p2_queue(&ctrl, &p, Some(Codex), false);
+        ctrl.set_agent_task_allowed_auto_tools(vec![Codex, Codex])
+            .unwrap();
+        ctrl.set_agent_task_cli_settings(true, None, CliPermissionMode::WorkspaceAuto)
+            .await
+            .unwrap();
+        assert_eq!(ctrl.desktop_state().agent_task_auto_run_tool, None);
+        p2_wait(&ctrl, || !ctrl.agent_tasks.executions(&codex).is_empty()).await;
+        assert_eq!(ctrl.agent_tasks.executions(&codex)[0].tool, Codex);
+        assert_eq!(ctrl.cli_runner.active_task_ids(), [codex]);
+        for id in [generic, claude] {
+            assert!(ctrl.agent_tasks.is_task_still_queued(&id));
+            assert!(ctrl.agent_tasks.executions(&id).is_empty());
+        }
+        p2_finish(&ctrl).await;
+    }
+
+    #[tokio::test]
+    async fn p2_inflight_prepare_rechecks_route_cancel_revoke_and_settings() {
+        use LocalCliTool::*;
+        for action in [
+            "override",
+            "cancel",
+            "revoke",
+            "disable",
+            "disallow",
+            "automation",
+        ] {
+            let (ctrl, p) = p2_controller().await;
+            let id = p2_queue(&ctrl, &p, Some(Codex), true);
+            ctrl.set_agent_task_allowed_auto_tools(vec![Codex]).unwrap();
+            let (entered, started) = std::sync::mpsc::channel();
+            let (resume, paused) = std::sync::mpsc::channel();
+            let paused = std::sync::Mutex::new(paused);
+            assert!(
+                ctrl.agent_tasks
+                    .before_cli_prepare
+                    .set(Box::new(move || {
+                        entered.send(()).unwrap();
+                        paused
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(10))
+                            .unwrap();
+                    }))
+                    .is_ok()
+            );
+            ctrl.update_desktop(|next| {
+                next.agent_task_auto_run_enabled = true;
+                Ok(true)
+            })
+            .unwrap();
+            let dispatch = ctrl.clone();
+            let thread = std::thread::spawn(move || dispatch.schedule_auto_cli_dispatch());
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(ctrl.cli_runner.active_and_reserved_count(), 1);
+            assert_eq!(ctrl.cli_runner.active_count(), 0);
+            ctrl.schedule_auto_cli_dispatch();
+            assert_eq!(ctrl.cli_runner.active_and_reserved_count(), 1);
+            match action {
+                "override" => {
+                    let seq = ctrl
+                        .agent_tasks
+                        .get_task_detail(&id)
+                        .unwrap()
+                        .last_change_seq;
+                    ctrl.override_agent_task_worker(&id, Some(Claude), seq)
+                        .unwrap();
+                }
+                "cancel" => {
+                    ctrl.agent_tasks
+                        .cancel_task(None, "desktop", &id, None)
+                        .unwrap();
+                }
+                "revoke" => {
+                    ctrl.revoke_agent_token(&p.token_id).await.unwrap();
+                }
+                "disable" => ctrl.agent_tasks.set_enabled(false),
+                "disallow" => ctrl.set_agent_task_allowed_auto_tools(vec![]).unwrap(),
+                _ => ctrl
+                    .set_agent_task_cli_settings(false, None, CliPermissionMode::WorkspaceAuto)
+                    .await
+                    .unwrap(),
+            }
+            resume.send(()).unwrap();
+            thread.join().unwrap();
+            p2_wait(&ctrl, || ctrl.cli_runner.active_and_reserved_count() == 0).await;
+            assert!(ctrl.agent_tasks.executions(&id).is_empty(), "{action}");
+            assert!(
+                ctrl.cli_runner
+                    .snapshot(false, None, CliPermissionMode::WorkspaceAuto)
+                    .runs
+                    .is_empty(),
+                "{action}"
+            );
+            p2_finish(&ctrl).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn p2_manual_override_and_target_precedence_do_not_grant_auto_access() {
+        use LocalCliTool::*;
+        let (ctrl, p) = p2_controller().await;
+        ctrl.set_agent_task_allowed_auto_tools(vec![Claude])
+            .unwrap();
+        ctrl.set_agent_task_cli_settings(false, Some(Claude), CliPermissionMode::WorkspaceAuto)
+            .await
+            .unwrap();
+        let first = p2_queue(&ctrl, &p, Some(Codex), false);
+        assert_eq!(
+            ctrl.run_agent_task_with_cli(None, None, &first, None)
+                .unwrap()
+                .tool,
+            Codex
+        );
+        let id = p2_queue(&ctrl, &p, Some(Claude), false);
+        let original = ctrl.agent_tasks.get_task_detail(&id).unwrap();
+        assert_eq!(
+            ctrl.run_agent_task_with_cli(None, None, &id, Some(Codex))
+                .unwrap()
+                .tool,
+            Codex
+        );
+        let task = ctrl.agent_tasks.get_task_detail(&id).unwrap();
+        assert_eq!(task.spec_hash, original.spec_hash);
+        assert_eq!(task.routing_override, Some(Codex));
+        assert_eq!(task.routing_generation, 1);
+        assert!(
+            ctrl.override_agent_task_worker(&id, None, task.last_change_seq)
+                .is_err()
+        );
+        assert_eq!(
+            ctrl.desktop_state().effective_allowed_auto_tools(),
+            [Claude].into()
+        );
+        p2_finish(&ctrl).await;
     }
 
     #[tokio::test]
@@ -12517,6 +12989,7 @@ mod tests {
             .submit_task(
                 &principal,
                 AgentTaskSubmitRequest {
+                    target_worker: None,
                     title: "Launch inside worktree test".into(),
                     goal: "Ensure managed CLI spawns with cwd = isolated worktree".into(),
                     root: "work".into(),

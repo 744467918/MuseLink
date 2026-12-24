@@ -1460,7 +1460,28 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             FAKE_GIT.set(None);
-            fs::remove_dir_all(&self.0).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match fs::remove_dir_all(&self.0) {
+                    Ok(()) => return,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+                    Err(err)
+                        if Instant::now() < deadline
+                            && matches!(err.raw_os_error(), Some(5 | 32)) =>
+                    {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(err) => {
+                        if !thread::panicking() {
+                            panic!(
+                                "failed to remove git test fixture {}: {err}",
+                                self.0.display()
+                            );
+                        }
+                        return;
+                    }
+                }
+            }
         }
     }
 

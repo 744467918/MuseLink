@@ -20,6 +20,9 @@ pub struct TaskQuery {
 
 #[derive(Serialize)]
 struct AgentTaskListItem<'a> {
+    target_worker: Option<LocalCliTool>,
+    effective_target_worker: Option<LocalCliTool>,
+    routing_generation: u64,
     task_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     short_code: Option<&'a str>,
@@ -81,6 +84,9 @@ impl TaskRecord {
             .filter(|_| self.direction == TaskDirection::AgentToMuse);
         let summary = handoff.map(|r| (truncate_utf8_bytes(&r.summary, MAX_LIST_SUMMARY_BYTES), r));
         AgentTaskListItem {
+            target_worker: self.spec.target_worker,
+            effective_target_worker: self.effective_target_worker(),
+            routing_generation: self.routing_generation,
             host_restarted_stale: self.host_restarted_stale,
             task_id: &self.task_id,
             short_code: self.short_code.as_deref(),

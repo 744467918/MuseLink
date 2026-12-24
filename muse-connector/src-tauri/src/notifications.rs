@@ -929,6 +929,10 @@ mod tests {
         };
 
         let make_task = |id: &str, status: AgentTaskStatus| TaskDetailView {
+            target_worker: None,
+            effective_target_worker: None,
+            routing_override: None,
+            routing_generation: 0,
             previous_attempt: None,
             short_code: Some("#7".into()),
             failed_attempts: vec![],
@@ -960,6 +964,7 @@ mod tests {
             token_id: "tok_1".into(),
             token_label: "Muse-Main".into(),
             spec: TaskSpec {
+                target_worker: None,
                 title: "Add notification icons".into(),
                 goal: "Ship avatar icons".into(),
                 root: "muselink".into(),

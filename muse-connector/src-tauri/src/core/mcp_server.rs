@@ -586,7 +586,14 @@ fn dispatch_tool(tasks: &AgentTaskRuntime, name: &str, args: Value) -> Result<Va
                 .get("status")
                 .and_then(Value::as_str)
                 .and_then(|s| serde_json::from_value::<AgentTaskStatus>(json!(s)).ok());
-            let items = tasks.list_tasks_for_mcp(space_id, status_filter);
+            let items = match args.get("worker_kind") {
+                Some(kind) => tasks.list_tasks_for_worker(
+                    space_id,
+                    status_filter,
+                    Some(kind.as_str().ok_or("worker_kind must be a string")?),
+                ),
+                None => tasks.list_tasks_for_mcp(space_id, status_filter),
+            };
             Ok(json!({ "tasks": items, "count": items.len() }))
         }
         "muselink_claim_task" => {
@@ -899,6 +906,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "worker_kind": { "type": "string", "description": "Include untargeted tasks and tasks assigned to this worker kind" },
                     "space_id": { "type": "string", "description": "Optional task space ID filter" },
                     "status": { "type": "string", "description": "Optional status filter (e.g. queued, running, planning)" }
                 }
@@ -1247,6 +1255,7 @@ mod tests {
             .submit_task(
                 &principal,
                 AgentTaskSubmitRequest {
+                    target_worker: None,
                     title: "MCP smoke task".to_owned(),
                     goal: "Verify local MCP tool flow".to_owned(),
                     root: "work".to_owned(),
@@ -1584,6 +1593,7 @@ mod tests {
             .submit_task(
                 &principal,
                 AgentTaskSubmitRequest {
+                    target_worker: None,
                     title: "MCP ledger roundtrip".into(),
                     goal: "Verify release and submit ledger fields".into(),
                     root: "work".into(),
@@ -1763,6 +1773,7 @@ mod tests {
         // #03 + #22: Oversized arrays (>12 side_effects) and >200-char targets must be rejected
         // explicitly without mutating task state, and null arrays must be accepted consistently.
         let req2 = AgentTaskSubmitRequest {
+            target_worker: None,
             title: "MCP validation guard".into(),
             goal: "Verify oversized arrays are rejected".into(),
             root: "work".into(),

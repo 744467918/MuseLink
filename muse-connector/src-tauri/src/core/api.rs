@@ -210,7 +210,16 @@ fn edit_version(bytes: &[u8]) -> String {
     format!("sha256-{:x}", Sha256::digest(bytes))
 }
 
+#[derive(Default)]
+pub(crate) struct AgentTaskCapabilities {
+    pub enabled: bool,
+    pub default_worker: Option<super::cli_runner::LocalCliTool>,
+    pub available_workers: Vec<super::cli_runner::LocalCliTool>,
+}
+type CapabilityReader = Arc<dyn Fn() -> AgentTaskCapabilities + Send + Sync>;
+
 struct Inner {
+    task_capabilities: std::sync::OnceLock<CapabilityReader>,
     paths: BridgePaths,
     token: RwLock<String>,
     config: RwLock<BridgeConfig>,
@@ -267,6 +276,7 @@ impl ApiState {
                     control_jobs: Arc::new(Semaphore::new(4)),
                     access: std::sync::OnceLock::new(),
                     exec: std::sync::OnceLock::new(),
+                    task_capabilities: std::sync::OnceLock::new(),
                     agent_tasks: std::sync::OnceLock::new(),
                     remote_approval: std::sync::OnceLock::new(),
                     remote_state_revision: Mutex::new(0),
@@ -307,6 +317,7 @@ impl ApiState {
                     control_jobs: Arc::new(Semaphore::new(4)),
                     access: std::sync::OnceLock::new(),
                     exec: std::sync::OnceLock::new(),
+                    task_capabilities: std::sync::OnceLock::new(),
                     agent_tasks: std::sync::OnceLock::new(),
                     remote_approval: std::sync::OnceLock::new(),
                     remote_state_revision: Mutex::new(0),
@@ -361,6 +372,10 @@ impl ApiState {
     pub(crate) fn attach_exec(&self, exec: Arc<ExecRuntime>) {
         let _ = self.inner.exec.set(exec);
     }
+    pub(crate) fn attach_task_capabilities(&self, reader: CapabilityReader) {
+        let _ = self.inner.task_capabilities.set(reader);
+    }
+
     pub(crate) fn attach_agent_tasks(&self, tasks: Arc<AgentTaskRuntime>) {
         let _ = self.inner.agent_tasks.set(tasks);
     }
@@ -884,6 +899,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/exec/{job_id}", get(agent_exec_status))
         .route("/exec/{job_id}/cancel", post(agent_exec_cancel))
         .route("/agent-tasks", post(agent_task_submit).get(agent_task_list))
+        .route("/agent-tasks/capabilities", get(agent_task_capabilities))
         .route("/agent-tasks/spaces", get(agent_task_spaces))
         .route("/agent-tasks/feed", get(agent_task_feed))
         .route("/agent-tasks/{task_id}/ack", post(agent_task_ack))
@@ -2428,6 +2444,49 @@ enum TaskInspection {
     List,
     Spaces,
     Feed,
+}
+
+async fn agent_task_capabilities(State(state): State<ApiState>, request: Request) -> Response {
+    let (parts, _) = request.into_parts();
+    blocking_response(state.inner.control_jobs.clone(), move || {
+        // The normal gate persists first/last use. Capability polling only
+        // authenticates against the current in-memory Agent token store.
+        let _guard = state.access_guard();
+        let Some(principal) = state.agent_principal(auth_header(&parts)) else {
+            state.hit(false);
+            return if allow_unauth(&state, &client_of(&parts)) {
+                exec_no_store_response(401, &json!({"error":"unauthorized"}))
+            } else {
+                exec_no_store_response(429, &json!({"error":"rate limit exceeded"}))
+            };
+        };
+        state.hit(true);
+        if !principal.allows_agent_tasks()
+            || !state.agent_tasks().is_some_and(|tasks| tasks.is_enabled())
+        {
+            return exec_no_store_response(
+                403,
+                &json!({"error":"agent_tasks_disabled","message":"agent tasks are disabled"}),
+            );
+        }
+        let caps = state
+            .inner
+            .task_capabilities
+            .get()
+            .map(|read| read())
+            .unwrap_or_default();
+        exec_no_store_response(
+            200,
+            &json!({
+                "protocol_version": 1,
+                "features": {"target_worker": true},
+                "auto_dispatch_enabled": caps.enabled,
+                "default_worker": caps.default_worker,
+                "available_workers": caps.available_workers,
+            }),
+        )
+    })
+    .await
 }
 
 async fn agent_task_list(State(state): State<ApiState>, request: Request) -> Response {
@@ -6611,6 +6670,7 @@ mod tests {
     }
 
     struct CollaborationEnv {
+        readonly: crate::core::agent_tokens::IssuedAgentToken,
         env: Env,
         mcp: Router,
         local: String,
@@ -6670,7 +6730,7 @@ mod tests {
             };
             let a = issue("Muse A", true);
             let b = issue("Muse B", true);
-            let _readonly = issue("Read only", false);
+            let readonly = issue("Read only", false);
             env.state.attach_access(access.clone());
             let tasks = AgentTaskRuntime::new(
                 &home,
@@ -6684,6 +6744,7 @@ mod tests {
             let local = mcp_state.token_secret();
             Self {
                 env,
+                readonly,
                 mcp: mcp_server::router(mcp_state),
                 local,
                 a,
@@ -6741,6 +6802,159 @@ mod tests {
                 "acceptance_criteria":["ok"],"out_of_scope":["no network"],"require_plan_review":false,
                 "workspace_mode":"inplace","space":"Private space","idempotency_key":key,"depends_on":deps})),202).await
         }
+    }
+
+    #[tokio::test]
+    async fn p2_capabilities_only_publish_permitted_cached_ids() {
+        use crate::core::cli_runner::{CliRunner, LocalCliTool::*};
+        let e = CollaborationEnv::new();
+        let mut runner = CliRunner::new(Default::default(), Arc::new(|| {}));
+        runner.install_test_cache(&[Claude, Codex]);
+        let runner = Arc::new(runner);
+        let reader = runner.clone();
+        let desktop = crate::profile::DesktopState {
+            agent_task_auto_run_enabled: true,
+            agent_task_auto_run_tool: Some(Claude),
+            agent_task_allowed_auto_tools: Some([Claude, Antigravity].into()),
+            ..Default::default()
+        };
+        e.env
+            .state
+            .attach_task_capabilities(Arc::new(move || reader.capabilities(&desktop)));
+        let tokens = e.env.state.access().unwrap().agent_tokens_path();
+        let before = std::fs::read(tokens).unwrap();
+        let path = "/capabilities";
+        let mut expected = json!({"protocol_version":1,"features":{"target_worker":true},
+            "auto_dispatch_enabled":true,"default_worker":"claude","available_workers":["claude"]});
+        assert_eq!(e.http(&e.a.secret, path, None, 200).await, expected);
+        runner.set_test_cooldown(
+            Claude,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        );
+        expected["default_worker"] = Value::Null;
+        expected["available_workers"] = json!([]);
+        assert_eq!(e.http(&e.a.secret, path, None, 200).await, expected);
+        e.http(&e.readonly.secret, path, None, 403).await;
+        e.http("invalid", path, None, 401).await;
+        e.env.state.agent_tasks().unwrap().set_enabled(false);
+        e.http(&e.a.secret, path, None, 403).await;
+        assert!(std::fs::read(tokens).unwrap() == before);
+    }
+
+    fn p2_target_request(key: &str, target: &str) -> Value {
+        json!({"title":"Targeted task","goal":"Inspect workspace","root":"work","cwd":"repo",
+            "acceptance_criteria":["ok"],"out_of_scope":["no network"],"require_plan_review":false,
+            "workspace_mode":"inplace","idempotency_key":key,"target_worker":target})
+    }
+
+    #[tokio::test]
+    async fn p2_target_validation_and_idempotency_conflict() {
+        let e = CollaborationEnv::new();
+        let a = &e.a.secret;
+        for invalid in [
+            "",
+            "   ",
+            "claude\n",
+            "c:\u{5c}codex.exe",
+            "other",
+            "codex\u{0}",
+            &"a".repeat(33),
+        ] {
+            e.http(a, "", Some(p2_target_request("bad", invalid)), 400)
+                .await;
+        }
+        let task = e
+            .http(
+                a,
+                "",
+                Some(p2_target_request("route", " CLAUDE-code ")),
+                202,
+            )
+            .await;
+        assert_eq!(task["target_worker"], "claude");
+        let retry = e
+            .http(a, "", Some(p2_target_request("route", "claude_code")), 202)
+            .await;
+        assert_eq!(task["task_id"], retry["task_id"]);
+        let conflict = e
+            .http(a, "", Some(p2_target_request("route", "codex")), 409)
+            .await;
+        assert_eq!(
+            conflict["error"],
+            "idempotency_key already exists with a different target_worker"
+        );
+        let agy = e
+            .http(a, "", Some(p2_target_request("agy", "AGY")), 202)
+            .await;
+        assert_eq!(agy["target_worker"], "antigravity");
+    }
+
+    #[tokio::test]
+    async fn p2_mcp_filters_and_enforces_assignment_before_claim() {
+        let e = CollaborationEnv::new();
+        let task = e
+            .http(
+                &e.a.secret,
+                "",
+                Some(p2_target_request("route", "claude")),
+                202,
+            )
+            .await;
+        let id = task["task_id"].as_str().unwrap();
+        let generic = e.submit("generic", json!([])).await;
+        let all = e.rpc("muselink_list_tasks", json!({}), true).await;
+        assert_eq!(all["count"], 2);
+        assert!(
+            all["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["task_id"] == id
+                    && t["target_worker"] == "claude"
+                    && t["effective_target_worker"] == "claude")
+        );
+        let tasks = e.env.state.agent_tasks().unwrap();
+        let before = tasks.get_task_detail(id).unwrap();
+        for kind in ["codex", "unknown"] {
+            let filtered = e
+                .rpc("muselink_list_tasks", json!({"worker_kind":kind}), true)
+                .await;
+            assert_eq!(filtered["count"], 1);
+            assert_eq!(filtered["tasks"][0]["task_id"], generic["task_id"]);
+            e.rpc(
+                "muselink_claim_task",
+                json!({"task_id":id,"worker_id":"wrong","worker_kind":kind}),
+                false,
+            )
+            .await;
+        }
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id":id,"worker_id":"wrong","worker_kind":"claude","cli_run_id":"foreign"}),
+            false,
+        )
+        .await;
+        let after = tasks.get_task_detail(id).unwrap();
+        assert_eq!(before.last_change_seq, after.last_change_seq);
+        assert_eq!(before.event_seq, after.event_seq);
+        assert_eq!(before.status, after.status);
+        assert!(after.worker.is_none() && after.worktree_branch.is_none());
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id":id,"worker_id":"right","worker_kind":"claude_code"}),
+            true,
+        )
+        .await;
+        assert_eq!(
+            tasks.get_task_detail(id).unwrap().worker.unwrap().worker_id,
+            "right"
+        );
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id":generic["task_id"],"worker_id":"external","worker_kind":"unknown"}),
+            true,
+        )
+        .await;
     }
 
     #[tokio::test]

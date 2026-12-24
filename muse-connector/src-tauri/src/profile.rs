@@ -477,6 +477,9 @@ pub struct DesktopState {
     pub agent_task_inbox_mode: crate::core::agent_tokens::AgentTaskInboxMode,
     #[serde(default)]
     pub agent_task_auto_run_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_task_allowed_auto_tools:
+        Option<std::collections::BTreeSet<crate::core::cli_runner::LocalCliTool>>,
     #[serde(default)]
     pub agent_task_auto_run_tool: Option<crate::core::cli_runner::LocalCliTool>,
     #[serde(default)]
@@ -496,6 +499,21 @@ pub struct DesktopState {
     #[serde(default)]
     pub search_backend: SearchBackendSettings,
 }
+impl DesktopState {
+    pub(crate) fn effective_allowed_auto_tools(
+        &self,
+    ) -> std::collections::BTreeSet<crate::core::cli_runner::LocalCliTool> {
+        self.agent_task_allowed_auto_tools
+            .clone()
+            .unwrap_or_else(|| {
+                self.agent_task_auto_run_tool
+                    .filter(|_| self.agent_task_auto_run_enabled)
+                    .into_iter()
+                    .collect()
+            })
+    }
+}
+
 impl Default for DesktopState {
     fn default() -> Self {
         Self {
@@ -515,6 +533,7 @@ impl Default for DesktopState {
             agent_task_workspace_mode: crate::core::agent_tasks::WorkspaceMode::default(),
             agent_task_inbox_mode: crate::core::agent_tokens::AgentTaskInboxMode::default(),
             agent_task_auto_run_enabled: false,
+            agent_task_allowed_auto_tools: None,
             agent_task_auto_run_tool: None,
             agent_task_cli_permission_mode: crate::core::cli_runner::CliPermissionMode::default(),
             agent_task_cli_models: BTreeMap::new(),
@@ -888,6 +907,26 @@ mod tests {
         }
         let reloaded: DesktopState = serde_json::from_value(saved.clone()).unwrap();
         assert_eq!(serde_json::to_value(reloaded).unwrap(), saved);
+    }
+
+    #[test]
+    fn p2_legacy_auto_tools_never_expand() {
+        use crate::core::cli_runner::LocalCliTool;
+        let mut state: DesktopState = serde_json::from_str(
+            r#"{"agent_task_auto_run_tool":"claude","agent_task_auto_run_enabled":false}"#,
+        )
+        .unwrap();
+        assert!(state.effective_allowed_auto_tools().is_empty());
+        state.agent_task_auto_run_enabled = true;
+        assert_eq!(
+            state.effective_allowed_auto_tools(),
+            [LocalCliTool::Claude].into()
+        );
+        state.agent_task_allowed_auto_tools = Some(Default::default());
+        assert!(state.effective_allowed_auto_tools().is_empty());
+        state.agent_task_allowed_auto_tools = None;
+        state.agent_task_auto_run_tool = None;
+        assert!(state.effective_allowed_auto_tools().is_empty());
     }
 
     #[test]

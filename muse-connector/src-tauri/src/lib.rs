@@ -448,6 +448,34 @@ async fn cancel_agent_task(
     .map_err(|_| "failed to cancel agent task".to_owned())?
 }
 #[tauri::command]
+async fn set_agent_task_allowed_auto_tools(
+    tools: Vec<core::cli_runner::LocalCliTool>,
+    state: tauri::State<'_, Services>,
+) -> Result<(), String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.set_agent_task_allowed_auto_tools(tools)
+    })
+    .await
+    .map_err(|_| "failed to save automatic CLI tools".to_owned())?
+}
+
+#[tauri::command]
+async fn override_agent_task_worker(
+    task_id: String,
+    new_tool: Option<core::cli_runner::LocalCliTool>,
+    expected_change_seq: u64,
+    state: tauri::State<'_, Services>,
+) -> Result<core::agent_tasks::TaskDetailView, String> {
+    let controller = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        controller.override_agent_task_worker(&task_id, new_tool, expected_change_seq)
+    })
+    .await
+    .map_err(|_| "failed to override task worker".to_owned())?
+}
+
+#[tauri::command]
 async fn set_agent_task_cli_settings(
     auto_run_enabled: bool,
     auto_run_tool: Option<core::cli_runner::LocalCliTool>,
@@ -3409,6 +3437,8 @@ pub fn run() {
             requeue_agent_task,
             unblock_agent_task,
             cancel_agent_task,
+            set_agent_task_allowed_auto_tools,
+            override_agent_task_worker,
             set_agent_task_cli_settings,
             set_agent_task_cli_path,
             refresh_local_cli_tools,

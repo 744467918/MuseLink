@@ -58,7 +58,35 @@ pub enum LocalCliTool {
     Antigravity,
 }
 
+pub(crate) fn parse_target_worker(raw: &str) -> Result<LocalCliTool, String> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Err("target_worker must not be empty".into());
+    }
+    if value.len() > 32 || raw.chars().any(char::is_control) {
+        return Err("invalid target_worker".into());
+    }
+    match value.to_ascii_lowercase().as_str() {
+        "claude" | "claude_code" | "claude-code" => Ok(LocalCliTool::Claude),
+        "codex" => Ok(LocalCliTool::Codex),
+        "antigravity" | "agy" => Ok(LocalCliTool::Antigravity),
+        _ => Err("unsupported target_worker".into()),
+    }
+}
+
+pub(crate) fn parse_worker_kind_tool(worker_kind: &str) -> Option<LocalCliTool> {
+    parse_target_worker(worker_kind).ok()
+}
+
 impl LocalCliTool {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         cli_adapters::tool_label(self)
     }
@@ -73,6 +101,7 @@ impl LocalCliTool {
 pub enum DetectedCliSource {
     Auto,
     EditorPlugin,
+    DesktopApp,
     Custom,
     None,
 }
@@ -113,6 +142,7 @@ pub struct CliRunView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CliRunnerSnapshot {
+    pub allowed_auto_tools: Vec<LocalCliTool>,
     pub detected_tools: Vec<DetectedCliTool>,
     pub auto_run_enabled: bool,
     pub auto_run_tool: Option<LocalCliTool>,
@@ -467,7 +497,7 @@ pub(crate) fn protected_cli_write_paths(
     protected
 }
 
-/// 收集自定义 CLI 路径及自动检出的编辑器插件二进制真实路径，统一纳入 `AccessRuntime` 动态写保护。
+/// 收集自定义 CLI 路径及自动检出的编辑器插件和桌面内置二进制真实路径，统一纳入 `AccessRuntime` 动态写保护。
 pub(crate) fn protected_cli_write_paths_with_detected(
     custom_paths: &BTreeMap<LocalCliTool, String>,
     detected: &[DetectedCliTool],
@@ -475,8 +505,10 @@ pub(crate) fn protected_cli_write_paths_with_detected(
     let mut protected = protected_cli_write_paths(custom_paths);
     let mut seen: HashSet<PathBuf> = protected.iter().cloned().collect();
     for item in detected {
-        if item.source == DetectedCliSource::EditorPlugin
-            && let Some(ref exe) = item.executable
+        if matches!(
+            item.source,
+            DetectedCliSource::EditorPlugin | DetectedCliSource::DesktopApp
+        ) && let Some(ref exe) = item.executable
         {
             push_protected_cli_path(exe, &mut protected, &mut seen);
         }
@@ -540,6 +572,16 @@ async fn run_probe(
     invocation: CliInvocation,
     timeout: Duration,
 ) -> Result<(std::process::ExitStatus, String, String), String> {
+    run_probe_inner(tool, invocation, timeout, false).await
+}
+
+async fn run_probe_inner(
+    tool: LocalCliTool,
+    invocation: CliInvocation,
+    timeout: Duration,
+    desktop: bool,
+) -> Result<(std::process::ExitStatus, String, String), String> {
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut cmd = tokio::process::Command::new(&invocation.program);
     apply_invocation_to_command(&mut cmd, &invocation);
     cmd.stdin(Stdio::null())
@@ -574,7 +616,14 @@ async fn run_probe(
     })?;
 
     #[cfg(windows)]
-    let child_job = super::job::ChildJob::attach_tokio(&child).ok();
+    let child_job = match super::job::ChildJob::attach_tokio(&child) {
+        Ok(job) => Some(job),
+        Err(err) if desktop => {
+            let _ = child.kill().await;
+            return Err(err.to_string());
+        }
+        Err(_) => None,
+    };
     #[cfg(unix)]
     let child_pgid = child.id().map(|pid| pid as libc::pid_t);
 
@@ -611,7 +660,7 @@ async fn run_probe(
         })
     });
 
-    let wait_res = tokio::time::timeout(timeout, child.wait()).await;
+    let wait_res = tokio::time::timeout_at(deadline, child.wait()).await;
     let status = match wait_res {
         Ok(Ok(status)) => status,
         Ok(Err(err)) => {
@@ -660,8 +709,21 @@ async fn run_probe(
     #[cfg(windows)]
     drop(child_job);
 
+    #[cfg(unix)]
+    if desktop && let Some(pgid) = child_pgid {
+        unsafe {
+            let _ = libc::killpg(pgid, libc::SIGKILL);
+        }
+    }
+    let drain_budget = || {
+        if desktop {
+            deadline.saturating_duration_since(tokio::time::Instant::now())
+        } else {
+            OUTPUT_DRAIN_TIMEOUT
+        }
+    };
     let stdout_bytes = match stdout_handle {
-        Some(h) => tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, h)
+        Some(h) => tokio::time::timeout(drain_budget(), h)
             .await
             .ok()
             .and_then(|res| res.ok())
@@ -669,13 +731,16 @@ async fn run_probe(
         None => Vec::new(),
     };
     let stderr_bytes = match stderr_handle {
-        Some(h) => tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, h)
+        Some(h) => tokio::time::timeout(drain_budget(), h)
             .await
             .ok()
             .and_then(|res| res.ok())
             .unwrap_or_default(),
         None => Vec::new(),
     };
+    if desktop && tokio::time::Instant::now() >= deadline {
+        return Err(cli_adapters::probe_timeout_error(tool));
+    }
     let stdout_text = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
     let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
     Ok((status, stdout_text, stderr_text))
@@ -702,7 +767,114 @@ fn find_executable(tool: LocalCliTool) -> Option<PathBuf> {
     None
 }
 
+#[derive(PartialEq, Eq, Clone)]
+struct DesktopFingerprint {
+    canonical: PathBuf,
+    len: u64,
+    modified: std::time::SystemTime,
+}
+
+fn desktop_fingerprint(path: &Path) -> Option<DesktopFingerprint> {
+    let expected = if cfg!(windows) { "codex.exe" } else { "codex" };
+    let is_resource = |p: &Path| {
+        p.file_name().and_then(|s| s.to_str()) == Some(expected)
+            && matches!(
+                p.parent()
+                    .and_then(Path::file_name)
+                    .and_then(|s| s.to_str()),
+                Some("resources" | "Resources")
+            )
+    };
+    if !path.is_absolute() || is_network_path(path) || !is_resource(path) || path.to_str().is_none()
+    {
+        return None;
+    }
+    super::access::reject_reparse_ancestors(path).ok()?;
+    let canonical = std::fs::canonicalize(path).ok()?;
+    if is_network_path(&canonical) || !is_resource(&canonical) {
+        return None;
+    }
+    let metadata = canonical.symlink_metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return None;
+        }
+    }
+    Some(DesktopFingerprint {
+        canonical,
+        len: metadata.len(),
+        modified: metadata.modified().ok()?,
+    })
+}
+
+fn desktop_probe(path: &Path) -> bool {
+    // Discovery is synchronous and may itself run inside a Tokio runtime.
+    let tool = LocalCliTool::Codex;
+    let invocation = build_probe_invocation(tool, path);
+    std::thread::Builder::new()
+        .spawn(move || {
+            // The deadline must advance even if the calling runtime's only
+            // worker is waiting for synchronous discovery to finish.
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return false;
+            };
+            runtime.block_on(async move {
+                let Ok((status, out, err)) =
+                    run_probe_inner(tool, invocation, PROBE_TIMEOUT, true).await
+                else {
+                    return false;
+                };
+                status.success()
+                    && cli_adapters::probe_output_looks_valid(tool, &format!("{out}\n{err}"))
+            })
+        })
+        .is_ok_and(|t| t.join().unwrap_or(false))
+}
+
+fn verified_desktop_cli(path: &Path, probe: &impl Fn(&Path) -> bool) -> bool {
+    type CachedCheck = (DesktopFingerprint, Arc<std::sync::OnceLock<bool>>);
+    static CACHE: std::sync::LazyLock<Mutex<HashMap<PathBuf, CachedCheck>>> =
+        std::sync::LazyLock::new(Mutex::default);
+    let Some(key) = desktop_fingerprint(path) else {
+        return false;
+    };
+    // Concurrent refreshes share one probe, but no cache mutex covers I/O.
+    let check = {
+        let mut cache = CACHE.lock().unwrap();
+        let entry = cache
+            .entry(key.canonical.clone())
+            .or_insert_with(|| (key.clone(), Default::default()));
+        if entry.0 != key {
+            *entry = (key.clone(), Default::default());
+        }
+        entry.1.clone()
+    };
+    *check.get_or_init(|| probe(&key.canonical)) && desktop_fingerprint(path).as_ref() == Some(&key)
+}
+
 fn probe_all_tools(custom_paths: &BTreeMap<LocalCliTool, String>) -> Vec<DetectedCliTool> {
+    probe_tools_with(
+        custom_paths,
+        find_executable,
+        cli_adapters::codex_desktop_candidates,
+        desktop_probe,
+    )
+}
+
+fn probe_tools_with(
+    custom_paths: &BTreeMap<LocalCliTool, String>,
+    find_auto: impl Fn(LocalCliTool) -> Option<PathBuf>,
+    candidates: impl Fn() -> Vec<PathBuf>,
+    probe: impl Fn(&Path) -> bool,
+) -> Vec<DetectedCliTool> {
     cli_adapters::ALL_CLI_TOOLS
         .iter()
         .copied()
@@ -737,7 +909,7 @@ fn probe_all_tools(custom_paths: &BTreeMap<LocalCliTool, String>) -> Vec<Detecte
                     },
                 };
             }
-            if let Some(found) = find_executable(tool) {
+            if let Some(found) = find_auto(tool) {
                 return DetectedCliTool {
                     tool,
                     label: tool.label(),
@@ -763,6 +935,23 @@ fn probe_all_tools(custom_paths: &BTreeMap<LocalCliTool, String>) -> Vec<Detecte
                     custom_path: None,
                     custom_path_error: None,
                     editor_settings_path: plugin.settings_path,
+                };
+            }
+            if tool == LocalCliTool::Codex
+                && let Some(path) = candidates()
+                    .into_iter()
+                    .find(|path| verified_desktop_cli(path, &probe))
+            {
+                return DetectedCliTool {
+                    tool,
+                    label: tool.label(),
+                    available: true,
+                    source: DetectedCliSource::DesktopApp,
+                    source_detail: Some("Codex Desktop".into()),
+                    executable: Some(path.to_string_lossy().into_owned()),
+                    custom_path: None,
+                    custom_path_error: None,
+                    editor_settings_path: None,
                 };
             }
             DetectedCliTool {
@@ -855,6 +1044,8 @@ fn tail_string(buf: &[u8]) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AutoStartError {
     AtCapacity,
+    ToolCooldown(Instant),
+    RouteChanged,
     AlreadyActive,
     AlreadyDispatched,
     RetryExhausted,
@@ -873,12 +1064,36 @@ struct ResolvedCliTarget {
 
 struct ActiveRun {
     cancel_tx: Option<oneshot::Sender<()>>,
-    cancelled_before_spawn: bool,
 }
 
 type LocalDiagnostic = Arc<dyn Fn(&str) + Send + Sync>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AutoReservation {
+    tool: LocalCliTool,
+    routing_generation: u64,
+    reservation_id: u64,
+}
+
+pub(crate) struct AutoDispatchReservation {
+    inner: Arc<Mutex<RunnerInner>>,
+    task_id: String,
+    entry: AutoReservation,
+}
+
+impl Drop for AutoDispatchReservation {
+    fn drop(&mut self) {
+        let mut guard = self.inner.lock().unwrap();
+        // A cancelled reservation may already have a newer owner for this task.
+        if guard.reservations.get(&self.task_id) == Some(&self.entry) {
+            guard.reservations.remove(&self.task_id);
+        }
+    }
+}
+
 struct RunnerInner {
+    reservations: HashMap<String, AutoReservation>,
+    next_reservation: u64,
     custom_paths_gen: u64,
     local_diagnostic: Option<LocalDiagnostic>,
     custom_paths: BTreeMap<LocalCliTool, String>,
@@ -918,6 +1133,8 @@ impl CliRunner {
             #[cfg(test)]
             before_probe: None,
             inner: Arc::new(Mutex::new(RunnerInner {
+                reservations: HashMap::new(),
+                next_reservation: 0,
                 custom_paths_gen: 0,
                 local_diagnostic: None,
                 custom_paths,
@@ -961,13 +1178,11 @@ impl CliRunner {
 
     #[cfg(test)]
     pub(crate) fn finish_for_test(&self, ledger: Ledger, id: &str, run: Execution) {
-        self.inner.lock().unwrap().active.insert(
-            id.into(),
-            ActiveRun {
-                cancel_tx: None,
-                cancelled_before_spawn: false,
-            },
-        );
+        self.inner
+            .lock()
+            .unwrap()
+            .active
+            .insert(id.into(), ActiveRun { cancel_tx: None });
         finish_run(
             &ledger,
             run,
@@ -987,6 +1202,7 @@ impl CliRunner {
         *self.pre_claim_timeout.lock().unwrap() = timeout;
     }
 
+    #[cfg(test)]
     pub(crate) fn active_count(&self) -> usize {
         self.inner.lock().unwrap().active.len()
     }
@@ -995,44 +1211,129 @@ impl CliRunner {
         self.inner.lock().unwrap().active.keys().cloned().collect()
     }
 
-    /// 预检自动派单资格（不占位、不做磁盘 I/O），用于在预创建隔离 Worktree 之前快速跳过已运行/已派发/冷却中任务。
-    pub(crate) fn check_auto_dispatch_eligible(
+    pub(crate) fn cooldown_until(&self, tool: LocalCliTool) -> Option<Instant> {
+        let mut cooldowns = self.auth_cooldown_until.lock().unwrap();
+        let until = *cooldowns.get(&tool)?;
+        if until > Instant::now() {
+            Some(until)
+        } else {
+            cooldowns.remove(&tool);
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_cooldown(&self, tool: LocalCliTool, until: Instant) {
+        self.auth_cooldown_until.lock().unwrap().insert(tool, until);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_test_cache(&mut self, available: &[LocalCliTool]) {
+        self.before_probe = Some(Arc::new(|| panic!("unexpected CLI probe")));
+        let mut items = self.cached_detected_tools();
+        for item in &mut items {
+            item.available = available.contains(&item.tool);
+            item.executable = Some("private-path".into());
+            item.source_detail = Some("private-version".into());
+        }
+        self.inner.lock().unwrap().detected_cache = Some(items);
+    }
+
+    pub(crate) fn active_and_reserved_count(&self) -> usize {
+        let guard = self.inner.lock().unwrap();
+        guard.active.len() + guard.reservations.len()
+    }
+
+    pub(crate) fn reserve_auto_dispatch(
         &self,
         task_id: &str,
-        change_seq: u64,
-        max_concurrent: usize,
         tool: LocalCliTool,
-    ) -> Result<(), AutoStartError> {
+        routing_generation: u64,
+        change_seq: u64,
+        limit: usize,
+    ) -> Result<AutoDispatchReservation, AutoStartError> {
+        self.reserve(task_id, tool, routing_generation, Some((change_seq, limit)))
+    }
+
+    pub(crate) fn reserve_manual(
+        &self,
+        task_id: &str,
+        tool: LocalCliTool,
+        generation: u64,
+    ) -> Result<AutoDispatchReservation, String> {
+        self.reserve(task_id, tool, generation, None)
+            .map_err(|_| "a local CLI run is already active for this task".to_owned())
+    }
+
+    fn reserve(
+        &self,
+        task_id: &str,
+        tool: LocalCliTool,
+        routing_generation: u64,
+        auto: Option<(u64, usize)>,
+    ) -> Result<AutoDispatchReservation, AutoStartError> {
+        if auto.is_some()
+            && let Some(until) = self.cooldown_until(tool)
         {
-            let mut cool = self.auth_cooldown_until.lock().unwrap();
-            if let Some(&until) = cool.get(&tool) {
-                if Instant::now() < until {
-                    return Err(AutoStartError::AtCapacity);
-                }
-                cool.remove(&tool);
-            }
+            return Err(AutoStartError::ToolCooldown(until));
         }
-        let guard = self.inner.lock().unwrap();
-        if guard.active.contains_key(task_id) {
+        let mut guard = self.inner.lock().unwrap();
+        if guard.active.contains_key(task_id) || guard.reservations.contains_key(task_id) {
             return Err(AutoStartError::AlreadyActive);
         }
-        let key = (task_id.to_owned(), change_seq);
-        if guard.auto_dispatched.contains(&key) {
-            return Err(AutoStartError::AlreadyDispatched);
+        if let Some((seq, limit)) = auto {
+            let key = (task_id.to_owned(), seq);
+            if guard.auto_dispatched.contains(&key) {
+                return Err(AutoStartError::AlreadyDispatched);
+            }
+            if guard
+                .auto_preflight_failures
+                .get(&key)
+                .copied()
+                .unwrap_or(0)
+                >= MAX_AUTO_PREFLIGHT_RETRIES
+            {
+                return Err(AutoStartError::RetryExhausted);
+            }
+            if guard.active.len() + guard.reservations.len() >= limit {
+                return Err(AutoStartError::AtCapacity);
+            }
         }
-        if guard
-            .auto_preflight_failures
-            .get(&key)
-            .copied()
-            .unwrap_or(0)
-            >= MAX_AUTO_PREFLIGHT_RETRIES
-        {
-            return Err(AutoStartError::RetryExhausted);
+        guard.next_reservation = guard.next_reservation.wrapping_add(1);
+        let entry = AutoReservation {
+            tool,
+            routing_generation,
+            reservation_id: guard.next_reservation,
+        };
+        guard.reservations.insert(task_id.to_owned(), entry);
+        Ok(AutoDispatchReservation {
+            inner: self.inner.clone(),
+            task_id: task_id.to_owned(),
+            entry,
+        })
+    }
+
+    pub(crate) fn capabilities(
+        &self,
+        desktop: &crate::profile::DesktopState,
+    ) -> super::api::AgentTaskCapabilities {
+        let detected = self.cached_detected_tools();
+        let enabled = desktop.agent_task_auto_run_enabled;
+        let available_workers: Vec<_> = desktop
+            .effective_allowed_auto_tools()
+            .into_iter()
+            .filter(|tool| {
+                detected.iter().any(|d| d.tool == *tool && d.available)
+                    && self.cooldown_until(*tool).is_none()
+            })
+            .collect();
+        super::api::AgentTaskCapabilities {
+            enabled,
+            default_worker: desktop
+                .agent_task_auto_run_tool
+                .filter(|t| enabled && available_workers.contains(t)),
+            available_workers,
         }
-        if guard.active.len() >= max_concurrent {
-            return Err(AutoStartError::AtCapacity);
-        }
-        Ok(())
     }
 
     /// 零磁盘 I/O 读取当前检测缓存；仅用于高频 `snapshot()` 热路径。
@@ -1101,6 +1402,17 @@ impl CliRunner {
         unreachable!()
     }
 
+    pub(crate) fn cached_tools_for_paths(
+        &self,
+        paths: &BTreeMap<LocalCliTool, String>,
+    ) -> Option<Vec<DetectedCliTool>> {
+        let guard = self.inner.lock().unwrap();
+        if guard.custom_paths != *paths {
+            return None;
+        }
+        guard.detected_cache.clone()
+    }
+
     pub(crate) fn detected_tools(&self) -> Vec<DetectedCliTool> {
         self.probe_tools_unlocked(false)
     }
@@ -1152,6 +1464,7 @@ impl CliRunner {
         let mut runs: Vec<CliRunView> = self.inner.lock().unwrap().runs.values().cloned().collect();
         runs.sort_by(|a, b| b.started_at.cmp(&a.started_at));
         CliRunnerSnapshot {
+            allowed_auto_tools: Vec::new(),
             detected_tools,
             auto_run_enabled,
             auto_run_tool,
@@ -1267,6 +1580,17 @@ impl CliRunner {
                     editor_settings_path: None,
                 })
             }
+            DetectedCliSource::DesktopApp => {
+                let executable = item
+                    .executable
+                    .map(PathBuf::from)
+                    .filter(|path| verified_desktop_cli(path, &desktop_probe))
+                    .ok_or_else(|| "Codex Desktop CLI verification failed".to_owned())?;
+                Ok(ResolvedCliTarget {
+                    executable,
+                    editor_settings_path: None,
+                })
+            }
             DetectedCliSource::EditorPlugin => {
                 let executable = item.executable.map(PathBuf::from).ok_or_else(|| {
                     format!("{} CLI is not installed or not found in PATH", tool.label())
@@ -1303,67 +1627,21 @@ impl CliRunner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn start_run_inner(
+    fn start_run_inner<G>(
         &self,
         selection: Selection,
         ledger: Ledger,
-        task_id: String,
-        tool: LocalCliTool,
+        reservation: AutoDispatchReservation,
+        route_guard: impl FnOnce() -> Result<G, AutoStartError>,
         cwd: PathBuf,
         prompt: String,
         permission_mode: CliPermissionMode,
         run_timeout: Duration,
-        auto_dispatch: Option<(u64, usize)>,
+        auto_dispatch: Option<u64>,
     ) -> Result<CliRunView, AutoStartError> {
-        // Step 0: Respect auth cooldown on background auto-dispatch so an unauthenticated CLI
-        // (e.g. agy) does not repeatedly pop OAuth browser tabs across queued tasks.
-        if auto_dispatch.is_some() {
-            let mut cool = self.auth_cooldown_until.lock().unwrap();
-            if let Some(&until) = cool.get(&tool) {
-                if Instant::now() < until {
-                    return Err(AutoStartError::AtCapacity);
-                }
-                cool.remove(&tool);
-            }
-        } else {
-            self.auth_cooldown_until.lock().unwrap().remove(&tool);
-        }
-
-        // Step 1: Atomically check capacity, active dedup, and dispatch history under a single lock,
-        // and reserve an active slot before running any filesystem preflight.
-        {
-            let mut guard = self.inner.lock().unwrap();
-            if guard.active.contains_key(&task_id) {
-                return Err(AutoStartError::AlreadyActive);
-            }
-            if let Some((change_seq, max_concurrent)) = auto_dispatch {
-                let key = (task_id.clone(), change_seq);
-                if guard.auto_dispatched.contains(&key) {
-                    return Err(AutoStartError::AlreadyDispatched);
-                }
-                if guard
-                    .auto_preflight_failures
-                    .get(&key)
-                    .copied()
-                    .unwrap_or(0)
-                    >= MAX_AUTO_PREFLIGHT_RETRIES
-                {
-                    return Err(AutoStartError::RetryExhausted);
-                }
-                if guard.active.len() >= max_concurrent {
-                    return Err(AutoStartError::AtCapacity);
-                }
-            }
-            guard.active.insert(
-                task_id.clone(),
-                ActiveRun {
-                    cancel_tx: None,
-                    cancelled_before_spawn: false,
-                },
-            );
-        }
-
-        // Step 2: Preflight executable and working directory outside the lock.
+        let task_id = reservation.task_id.clone();
+        let tool = reservation.entry.tool;
+        // File checks may block. Keep the RAII reservation until promotion.
         let preflight = self.resolve_executable_for_tool(tool).and_then(|exe| {
             if !cwd.is_dir() {
                 return Err("task working directory does not exist".to_owned());
@@ -1376,8 +1654,10 @@ impl CliRunner {
             Err(err) => {
                 {
                     let mut guard = self.inner.lock().unwrap();
-                    guard.active.remove(&task_id);
-                    if let Some((change_seq, _)) = auto_dispatch {
+                    if guard.reservations.get(&task_id) != Some(&reservation.entry) {
+                        return Err(AutoStartError::AlreadyActive);
+                    }
+                    if let Some(change_seq) = auto_dispatch {
                         if guard.auto_preflight_failures.len() > 512 {
                             guard.auto_preflight_failures.clear();
                         }
@@ -1422,20 +1702,36 @@ impl CliRunner {
             error: None,
         };
 
+        let route = route_guard()?;
+        if auto_dispatch.is_some() {
+            if let Some(until) = self.cooldown_until(tool) {
+                return Err(AutoStartError::ToolCooldown(until));
+            }
+        } else {
+            self.auth_cooldown_until.lock().unwrap().remove(&tool);
+        }
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
         {
             let mut guard = self.inner.lock().unwrap();
-            let cancelled = guard
-                .active
-                .get(&task_id)
-                .is_none_or(|run| run.cancelled_before_spawn);
-            if cancelled {
-                guard.active.remove(&task_id);
-                return Err(AutoStartError::Failed(
-                    "CLI run was cancelled before starting".to_owned(),
-                ));
+            if guard.reservations.get(&task_id) != Some(&reservation.entry) {
+                return Err(AutoStartError::AlreadyActive);
             }
-            if let Some((change_seq, _)) = auto_dispatch {
+            if let Some(change_seq) = auto_dispatch {
+                if !guard.detected_cache.as_ref().is_some_and(|tools| {
+                    tools.iter().any(|d| {
+                        d.tool == tool
+                            && d.available
+                            && d.executable.as_deref().map(Path::new) == Some(&target.executable)
+                    })
+                }) {
+                    return Err(AutoStartError::RouteChanged);
+                }
+                if guard
+                    .auto_dispatched
+                    .contains(&(task_id.clone(), change_seq))
+                {
+                    return Err(AutoStartError::AlreadyDispatched);
+                }
                 if guard.auto_dispatched.len() > 512 {
                     guard.auto_dispatched.clear();
                 }
@@ -1449,10 +1745,15 @@ impl CliRunner {
                     .retain(|(id, _), _| id != &task_id);
             }
             Self::insert_run_view(&mut guard, &task_id, view.clone());
-            if let Some(slot) = guard.active.get_mut(&task_id) {
-                slot.cancel_tx = Some(cancel_tx);
-            }
+            guard.reservations.remove(&task_id);
+            guard.active.insert(
+                task_id.clone(),
+                ActiveRun {
+                    cancel_tx: Some(cancel_tx),
+                },
+            );
         }
+        drop(route);
         (self.on_change)();
 
         let inner = self.inner.clone();
@@ -1565,8 +1866,8 @@ impl CliRunner {
         self.start_selected(
             Selection::default(),
             Ledger::new(),
-            task_id,
-            tool,
+            self.reserve_manual(&task_id, tool, 0)?,
+            || Ok(()),
             cwd,
             prompt,
             permission_mode,
@@ -1574,12 +1875,12 @@ impl CliRunner {
         )
     }
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn start_selected(
+    pub(crate) fn start_selected<G>(
         &self,
         selection: Selection,
         ledger: Ledger,
-        task_id: String,
-        tool: LocalCliTool,
+        reservation: AutoDispatchReservation,
+        route_guard: impl FnOnce() -> Result<G, AutoStartError>,
         cwd: PathBuf,
         prompt: String,
         permission_mode: CliPermissionMode,
@@ -1588,8 +1889,8 @@ impl CliRunner {
         self.start_run_inner(
             selection,
             ledger,
-            task_id,
-            tool,
+            reservation,
+            route_guard,
             cwd,
             prompt,
             permission_mode,
@@ -1602,6 +1903,8 @@ impl CliRunner {
             }
             AutoStartError::Failed(msg) => msg,
             AutoStartError::AtCapacity
+            | AutoStartError::ToolCooldown(_)
+            | AutoStartError::RouteChanged
             | AutoStartError::AlreadyDispatched
             | AutoStartError::RetryExhausted => "unable to start local CLI run".to_owned(),
         })
@@ -1646,10 +1949,9 @@ impl CliRunner {
         self.start_auto_selected(
             Selection::default(),
             Ledger::new(),
-            task_id,
+            self.reserve_auto_dispatch(&task_id, tool, 0, change_seq, max_concurrent)?,
             change_seq,
-            max_concurrent,
-            tool,
+            || Ok(()),
             cwd,
             prompt,
             permission_mode,
@@ -1657,14 +1959,13 @@ impl CliRunner {
         )
     }
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn start_auto_selected(
+    pub(crate) fn start_auto_selected<G>(
         &self,
         selection: Selection,
         ledger: Ledger,
-        task_id: String,
+        reservation: AutoDispatchReservation,
         change_seq: u64,
-        max_concurrent: usize,
-        tool: LocalCliTool,
+        route_guard: impl FnOnce() -> Result<G, AutoStartError>,
         cwd: PathBuf,
         prompt: String,
         permission_mode: CliPermissionMode,
@@ -1673,13 +1974,13 @@ impl CliRunner {
         self.start_run_inner(
             selection,
             ledger,
-            task_id,
-            tool,
+            reservation,
+            route_guard,
             cwd,
             prompt,
             permission_mode,
             run_timeout,
-            Some((change_seq, max_concurrent)),
+            Some(change_seq),
         )
     }
 
@@ -1687,10 +1988,9 @@ impl CliRunner {
         let (stopped, cancel_tx) = {
             let mut guard = self.inner.lock().unwrap();
             if let Some(run) = guard.active.get_mut(task_id) {
-                run.cancelled_before_spawn = true;
                 (true, run.cancel_tx.take())
             } else {
-                (false, None)
+                (guard.reservations.remove(task_id).is_some(), None)
             }
         };
         if let Some(tx) = cancel_tx {
@@ -1702,13 +2002,11 @@ impl CliRunner {
     pub(crate) fn stop_all(&self) {
         let senders: Vec<oneshot::Sender<()>> = {
             let mut guard = self.inner.lock().unwrap();
+            guard.reservations.clear();
             guard
                 .active
                 .values_mut()
-                .filter_map(|run| {
-                    run.cancelled_before_spawn = true;
-                    run.cancel_tx.take()
-                })
+                .filter_map(|run| run.cancel_tx.take())
                 .collect()
         };
         for tx in senders {
@@ -2157,6 +2455,180 @@ fn finish_run(
 mod tests {
     use super::*;
 
+    fn p2_desktop_binary(base: &Path, folder: &str) -> PathBuf {
+        let dir = base.join(folder).join("resources");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(if cfg!(windows) { "codex.exe" } else { "codex" });
+        std::fs::write(&path, b"fixture").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn p2_desktop_priority_rejection_and_fingerprint_refresh() {
+        use LocalCliTool::Codex;
+        let base =
+            std::env::temp_dir().join(format!("muse-desktop-{}", crate::core::token::generate()));
+        let first = p2_desktop_binary(&base, "v1");
+        let next = p2_desktop_binary(&base, "v2");
+        let calls = std::cell::Cell::new(0);
+        let detect = |custom: Option<&Path>, auto: bool, path: &Path, success: bool| {
+            let paths = custom
+                .map(|p| (Codex, p.display().to_string()))
+                .into_iter()
+                .collect();
+            probe_tools_with(
+                &paths,
+                |_| auto.then(|| base.join("standalone")),
+                || vec![path.to_owned()],
+                |actual| {
+                    assert_eq!(actual, std::fs::canonicalize(path).unwrap());
+                    calls.set(calls.get() + 1);
+                    cli_adapters::probe_output_looks_valid(
+                        Codex,
+                        if success {
+                            "Usage: codex exec"
+                        } else {
+                            "Desktop launcher"
+                        },
+                    )
+                },
+            )
+            .into_iter()
+            .find(|d| d.tool == Codex)
+            .unwrap()
+        };
+        let broken = detect(Some(&base.join("missing.exe")), true, &first, true);
+        assert!(!broken.available && broken.custom_path_error.is_some());
+        assert_eq!(broken.source, DetectedCliSource::Custom);
+        assert_eq!(
+            detect(None, true, &first, true).source,
+            DetectedCliSource::Auto
+        );
+        let launcher = base.join(first.file_name().unwrap());
+        std::fs::copy(&first, &launcher).unwrap();
+        assert!(!detect(None, false, &launcher, true).available);
+        assert_eq!(calls.get(), 0);
+        assert!(!detect(None, false, &first, false).available);
+        assert!(!detect(None, false, &first, true).available);
+        assert_eq!(calls.get(), 1);
+        std::fs::write(&first, b"new binary").unwrap();
+        let found = detect(None, false, &first, true);
+        assert!(found.available);
+        assert_eq!(found.source, DetectedCliSource::DesktopApp);
+        assert_eq!(found.source_detail.as_deref(), Some("Codex Desktop"));
+        assert_eq!(serde_json::to_value(found.source).unwrap(), "desktop_app");
+        assert!(detect(None, false, &first, false).available);
+        assert_eq!(calls.get(), 2);
+        assert!(detect(None, false, &next, true).available);
+        assert_eq!(calls.get(), 3);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn p2_desktop_probe_checks_arguments_output_and_timeout() {
+        let base =
+            std::env::temp_dir().join(format!("muse-probe-{}", crate::core::token::generate()));
+        std::fs::create_dir_all(&base).unwrap();
+        let valid = write_test_script(
+            &base,
+            "probe",
+            "@echo off\r\nif not \"%~1\"==\"exec\" exit /b 1\r\nif not \"%~2\"==\"--help\" exit /b 1\r\necho Usage: codex exec\r\n",
+            "#!/bin/sh\n[ \"$1 $2\" = 'exec --help' ] || exit 1\necho 'Usage: codex exec'\n",
+        );
+        assert!(desktop_probe(&valid));
+        let silent = write_test_script(
+            &base,
+            "silent",
+            "@echo off\r\nexit /b 0\r\n",
+            "#!/bin/sh\nexit 0\n",
+        );
+        assert!(!desktop_probe(&silent));
+        let slow = write_test_script(
+            &base,
+            "slow",
+            "@echo off\r\nping -n 15 127.0.0.1 >nul\r\necho Usage: codex exec\r\n",
+            "#!/bin/sh\nsleep 15\necho 'Usage: codex exec'\n",
+        );
+        let start = Instant::now();
+        assert!(!desktop_probe(&slow));
+        assert!(start.elapsed() < Duration::from_secs(9));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn p2_desktop_rejects_symlink_escape_before_probe() {
+        let base =
+            std::env::temp_dir().join(format!("muse-link-{}", crate::core::token::generate()));
+        let real = p2_desktop_binary(&base, "outside");
+        let link = base.join("Codex");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(base.join("outside"), &link).unwrap();
+        #[cfg(windows)]
+        if let Err(err) = std::os::windows::fs::symlink_dir(base.join("outside"), &link) {
+            assert!(
+                matches!(err.raw_os_error(), Some(5 | 1314))
+                    && std::env::var_os("MUSE_CONNECTOR_REQUIRE_SYMLINK_TESTS").is_none(),
+                "{err}"
+            );
+            std::fs::remove_dir_all(base).unwrap();
+            return;
+        }
+        let path = link.join("resources").join(real.file_name().unwrap());
+        assert!(path.is_file());
+        assert!(!verified_desktop_cli(&path, &|_| panic!(
+            "must reject link before probing"
+        )));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn p2_desktop_protection_denies_agent_write() {
+        use crate::core::access::{AccessPolicy, GrantScope, Operation, ScopeMode};
+        use crate::core::access_runtime::AccessRuntime;
+        use crate::profile::{ProfileKind, RuntimeProfile};
+        let base =
+            std::env::temp_dir().join(format!("muse-protect-{}", crate::core::token::generate()));
+        let path = p2_desktop_binary(&base, "bin");
+        let tools = probe_tools_with(&BTreeMap::new(), |_| None, || vec![path.clone()], |_| true);
+        let protected = protected_cli_write_paths_with_detected(&BTreeMap::new(), &tools);
+        assert!(protected.contains(&path));
+        assert!(protected.contains(&std::fs::canonicalize(&path).unwrap()));
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let (access, err) = AccessRuntime::open(&RuntimeProfile {
+            home,
+            kind: ProfileKind::Development,
+            onboarding_qa: false,
+        });
+        assert!(err.is_none());
+        access
+            .save(
+                AccessPolicy {
+                    mode: ScopeMode::Folders,
+                    roots: [("work".into(), base.join("bin"))].into(),
+                    read: GrantScope::Folders,
+                    write: GrantScope::Folders,
+                    search: GrantScope::Folders,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        let relative = format!("resources/{}", path.file_name().unwrap().to_str().unwrap());
+        let resolve = |op| access.resolve_agent_target(op, "work", &relative);
+        assert!(resolve(Operation::Write).is_ok());
+        access.apply_cli_write_protection(protected);
+        assert!(access.is_write_protected_path(&std::fs::canonicalize(&path).unwrap()));
+        assert!(resolve(Operation::Write).is_err());
+        assert!(resolve(Operation::Read).is_ok());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn stale_probe_cannot_block_or_replace_new_paths() {
         use std::sync::mpsc;
@@ -2571,6 +3043,30 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn p2_reservations_bound_capacity_and_drop_on_unwind() {
+        let runner = CliRunner::new(BTreeMap::new(), Arc::new(|| {}));
+        let reserve = |id| {
+            runner.reserve_auto_dispatch(id, LocalCliTool::Claude, 1, 1, MAX_CONCURRENT_AUTO_RUNS)
+        };
+        let a = reserve("a").unwrap();
+        let b = reserve("b").unwrap();
+        assert_eq!(runner.active_and_reserved_count(), 2);
+        assert!(matches!(reserve("c"), Err(AutoStartError::AtCapacity)));
+        assert!(matches!(reserve("a"), Err(AutoStartError::AlreadyActive)));
+        assert!(runner.stop_run("a"));
+        let newer = reserve("a").unwrap();
+        drop(a);
+        assert_eq!(runner.active_and_reserved_count(), 2);
+        drop((newer, b));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _slot = reserve("panic").unwrap();
+            panic!("simulated preparation failure");
+        }));
+        assert!(caught.is_err());
+        assert_eq!(runner.active_and_reserved_count(), 0);
     }
 
     #[tokio::test]
@@ -3198,7 +3694,7 @@ mod tests {
                 Duration::from_secs(10),
             )
             .expect_err("second auto run should be suppressed during auth cooldown");
-        assert_eq!(err, AutoStartError::AtCapacity);
+        assert!(matches!(err, AutoStartError::ToolCooldown(until) if until > Instant::now()));
 
         // Manual run is never blocked by auth cooldown and clears it
         runner
