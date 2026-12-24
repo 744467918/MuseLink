@@ -59,6 +59,30 @@ function isOlder(next: { last_change_seq?: number }, current: TaskDetailView) {
   return (next.last_change_seq ?? 0) < (current.last_change_seq ?? 0);
 }
 
+function formatCountdown(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
+
+const EXTERNAL_MCP_WORKERS: TargetWorker[] = ["cursor", "omp", "opencode", "windsurf", "cline"];
+
+function inferExternalMcpWorkers(
+  clients: Array<{ name?: string | null; worker_kind?: string | null }>,
+): TargetWorker[] {
+  const found = new Set<TargetWorker>();
+  for (const client of clients) {
+    const raw = `${client.worker_kind ?? ""} ${client.name ?? ""}`.toLowerCase();
+    for (const id of EXTERNAL_MCP_WORKERS) {
+      if (raw.includes(id)) found.add(id);
+    }
+  }
+  return EXTERNAL_MCP_WORKERS.filter((id) => found.has(id));
+}
+
 function mergeTaskList(previous: TaskDetailView[], incoming: TaskDetailView[]) {
   const byId = new Map(previous.map((task) => [task.task_id, task]));
   // The list owns membership. A late row cannot undo a newer detail or approval.
@@ -219,6 +243,33 @@ export default function TasksPage({
   useEffect(() => {
     setBriefNoticeDismissed(isCollabBriefSynced(profileKey));
   }, [profileKey, snap?.revision]);
+
+  const pendingApprovals = tasksSnap?.pending_approvals ?? [];
+  const hasPendingApprovals = pendingApprovals.length > 0;
+  const [countdownTick, setCountdownTick] = useState(() => performance.now());
+  useEffect(() => {
+    if (!hasPendingApprovals) return;
+    setCountdownTick(performance.now());
+    const timer = window.setInterval(() => setCountdownTick(performance.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [hasPendingApprovals, snap?.received_tick]);
+
+  const approvalExpiryMap = useMemo(() => {
+    const map = new Map<string, number>();
+    const elapsedSec =
+      snap?.received_tick !== undefined ? Math.max(0, (countdownTick - snap.received_tick) / 1000) : 0;
+    for (const item of pendingApprovals) {
+      if (typeof item.expires_in_sec === "number" && Number.isFinite(item.expires_in_sec)) {
+        map.set(item.task_id, Math.max(0, Math.ceil(item.expires_in_sec - elapsedSec)));
+      }
+    }
+    return map;
+  }, [pendingApprovals, snap?.received_tick, countdownTick]);
+
+  const connectedExternalMcpWorkers = useMemo(
+    () => inferExternalMcpWorkers(tasksSnap?.mcp_clients ?? []),
+    [tasksSnap?.mcp_clients],
+  );
 
   const visibleSpaces = useMemo(() => {
     const list = spaces.filter((s) => !s.archived);
@@ -1172,8 +1223,10 @@ export default function TasksPage({
       onSelectDependencyTask={handleSelectTaskFromTree}
       detectedCliTools={cliRunner?.detected_tools ?? []}
       availableCliTools={availableCliTools}
+      connectedMcpWorkers={connectedExternalMcpWorkers}
       defaultCliTool={defaultCliTool}
       cliRun={selectedCliRun}
+      approvalExpiresInSec={selectedTask ? approvalExpiryMap.get(selectedTask.task_id) ?? null : null}
       onOverrideWorker={handleOverrideWorker}
       onChangeNextRun={setNextRun}
       nextRun={nextRun}
@@ -1198,26 +1251,43 @@ export default function TasksPage({
       showLegacyBriefNotice ||
       pendingApprovalTasksInSpace.length >= 2 ? (
         <div className="flex shrink-0 flex-col gap-2 border-b border-border bg-surface-rail px-4 py-2.5">
-          {pendingApprovalTasksInSpace.length >= 2 ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning/40 bg-banner-sandbox-bg/25 px-3 py-2 text-xs">
-              <span className="text-status-warning">
-                {t(
-                  "当前空间有 {0} 条待确认任务，超时未确认会自动过期。",
-                  pendingApprovalTasksInSpace.length,
-                )}
-              </span>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={busy || decidingTaskIds.length > 0}
-                className="h-7 px-2.5 text-xs"
-                onClick={handleBatchApprovePending}
-              >
-                <CheckCircle2 data-icon="inline-start" className="size-3.5" />
-                {t("全部确认（{0}）", pendingApprovalTasksInSpace.length)}
-              </Button>
-            </div>
-          ) : null}
+          {pendingApprovalTasksInSpace.length >= 2 ? (() => {
+            const expiryValues = pendingApprovalTasksInSpace
+              .map((item) => approvalExpiryMap.get(item.task_id))
+              .filter((v): v is number => typeof v === "number");
+            const earliestExpiry = expiryValues.length > 0 ? Math.min(...expiryValues) : null;
+            return (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning/40 bg-banner-sandbox-bg/25 px-3 py-2 text-xs">
+                <span className="text-status-warning tabular-nums">
+                  {earliestExpiry !== null
+                    ? earliestExpiry > 0
+                      ? t(
+                          "当前空间有 {0} 条待确认任务，最早 {1} 后自动过期。",
+                          pendingApprovalTasksInSpace.length,
+                          formatCountdown(earliestExpiry),
+                        )
+                      : t(
+                          "当前空间有 {0} 条待确认任务，部分任务即将过期。",
+                          pendingApprovalTasksInSpace.length,
+                        )
+                    : t(
+                        "当前空间有 {0} 条待确认任务，超时未确认会自动过期。",
+                        pendingApprovalTasksInSpace.length,
+                      )}
+                </span>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy || decidingTaskIds.length > 0}
+                  className="h-7 px-2.5 text-xs"
+                  onClick={handleBatchApprovePending}
+                >
+                  <CheckCircle2 data-icon="inline-start" className="size-3.5" />
+                  {t("全部确认（{0}）", pendingApprovalTasksInSpace.length)}
+                </Button>
+              </div>
+            );
+          })() : null}
           {!enabled ? (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/30 px-3 py-2 text-xs">
               <span className="text-status-warning">
@@ -1390,8 +1460,10 @@ export default function TasksPage({
             onSelectDependencyTask={handleSelectTaskFromTree}
             detectedCliTools={cliRunner?.detected_tools ?? []}
             availableCliTools={availableCliTools}
+            connectedMcpWorkers={connectedExternalMcpWorkers}
             defaultCliTool={defaultCliTool}
             cliRun={selectedCliRun}
+            approvalExpiresInSec={selectedTask ? approvalExpiryMap.get(selectedTask.task_id) ?? null : null}
             onOverrideWorker={handleOverrideWorker}
             onChangeNextRun={setNextRun}
             nextRun={nextRun}
@@ -1699,7 +1771,7 @@ export default function TasksPage({
                     />
                   </label>
                   {!trashLoading && trashIncludeWorktree && trashTarget.worktree_has_unmerged ? (
-                    <div className="rounded-md border border-status-error/45 bg-status-error/10 p-2 text-xs text-status-error">
+                    <div className="rounded-md border border-status-warning/40 bg-banner-sandbox-bg/25 p-2 text-xs leading-relaxed text-status-warning">
                       {trash.unmergedPatchNote}
                     </div>
                   ) : null}

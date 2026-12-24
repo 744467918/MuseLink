@@ -545,16 +545,20 @@ export function TaskSidebar({
           return (
             <div key={space.space_id} className="flex flex-col gap-0.5">
               <div
+                onClick={() => toggleSpaceCollapsed(space.space_id, collapsed)}
                 className={cn(
-                  "group/space flex items-center justify-between gap-1 rounded-md px-1.5 py-1.5 text-xs transition-colors hover:bg-muted/35 hover:text-foreground",
+                  "group/space flex cursor-pointer items-center justify-between gap-1 rounded-md pr-1 text-xs transition-colors hover:bg-muted/35 hover:text-foreground",
                   isSelectedSpace ? "font-medium text-foreground" : "text-muted-foreground",
                 )}
               >
                 <button
                   type="button"
                   aria-expanded={!collapsed}
-                  onClick={() => toggleSpaceCollapsed(space.space_id, collapsed)}
-                  className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleSpaceCollapsed(space.space_id, collapsed);
+                  }}
+                  className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 py-1.5 pl-1.5 pr-1 text-left"
                 >
                   <ChevronRight
                     className={cn(

@@ -1001,9 +1001,7 @@ export function LocalMcpPage({
                                     ? t("可用 · {0} 插件", item.source_detail)
                                     : t("可用 · 编辑器插件")
                                   : item.source === "desktop_app"
-                                    ? item.source_detail
-                                      ? t("可用 · {0}", item.source_detail)
-                                      : t("可用 · 桌面版")
+                                    ? t("可用 · 桌面版")
                                     : t("可用")
                               : item.custom_path_error
                                 ? t("路径不可用")
@@ -1011,6 +1009,7 @@ export function LocalMcpPage({
                             const statusTip =
                               item.source === "editor_plugin" || item.source === "desktop_app"
                                 ? [
+                                    item.source_detail ? item.source_detail : null,
                                     item.executable ? t("当前使用：{0}", item.executable) : null,
                                     t("安装独立 CLI 后会自动优先使用，点击也可直接指定自定义 CLI 路径"),
                                   ]

@@ -1253,7 +1253,7 @@ test("model manager stays compact and saves edits together", async t => {
   assert.equal(await manage.getAttribute("aria-expanded"), "false");
   await manage.click();
   await page.getByRole("button", {name: /Codex · Model/}).click();
-  await page.getByRole("button", {name: "Use CLI default", exact:true}).click();
+  await page.getByRole("button", {name: "No model override", exact:true}).click();
   await page.getByRole("combobox", {name: /Codex · Reasoning effort/}).click();
   await page.getByRole("option", {name: "High", exact:true}).click();
   await page.getByRole("button", {name: /Antigravity · Model/}).click();
@@ -1265,7 +1265,7 @@ test("model manager stays compact and saves edits together", async t => {
     command:"set_cli_models",
     args:{changes:{codex:"",antigravity:"model-two"}, effortChanges:{codex:"high"}},
   });
-  await page.getByText("Codex · Use CLI default · High", {exact:true}).waitFor();
+  await page.getByText("Codex · No model override · High", {exact:true}).waitFor();
 });
 
 test("choosing a model directly from the dropdown never starts a task and overrides last one run", async t => {
@@ -1280,12 +1280,11 @@ test("choosing a model directly from the dropdown never starts a task and overri
       await search.fill(model);
       await search.press("Enter");
     } else {
-      await search.press("ArrowDown");
-      await page.keyboard.press("ArrowDown");
+      await search.press("ArrowUp");
       await page.keyboard.press("Enter");
     }
     assert.equal((await calls()).length, model ? 0 : 1);
-    assert.ok((await choose.innerText()).includes(model || "CLI default"));
+    assert.ok((await choose.innerText()).includes(model || "No model override"));
     await run.click();
     const expectedArgs = model
       ? {taskId:"qa", tool:"codex", model, effort:"high", expectedChangeSeq:0}
@@ -1533,16 +1532,15 @@ test("targeted tasks show assignment badge, preselect target tool, warn on overr
   };
   const {page, calls} = await setup(t, false, {...modelState, view:"page", taskRows:[targetedTask]});
 
-  // Bottom launch picker preselects Claude Code instead of global default Codex.
+  // Bottom launch picker keeps its brand badge and focuses on model selection without duplicating tool switching.
   const choose = page.getByRole("button", {name:/Choose tool and model/});
   assert.match(await choose.getAttribute("aria-label"), /Claude Code/);
 
   await choose.click();
-  await page.getByRole("group", {name:"Execution tool"}).getByRole("button", {name:"Codex", exact:true}).click();
-  await page.getByText("This run will reassign to Codex, overriding Claude Code").waitFor();
+  assert.equal(await page.getByRole("group", {name:"Execution tool"}).count(), 0);
   await page.keyboard.press("Escape");
 
-  // Header assignment badge lets user reassign directly with expectedChangeSeq.
+  // Inline route assignment lets user reassign directly with expectedChangeSeq.
   const badgeBtn = page.getByRole("button", {name:"Execution tool · Claude Code"});
   await badgeBtn.click();
   await page.getByText("Reassign execution tool").waitFor();
@@ -1572,7 +1570,7 @@ test("connect agent displays Codex Desktop detection source and toggles allowed 
     },
   });
 
-  await page.getByText("Available · Codex Desktop").waitFor();
+  await page.getByText("Available · Desktop").waitFor();
   const group = page.getByRole("group", {name:"Allowed auto-run tools"});
   await group.getByRole("button", {name:"Codex", exact:true}).click();
   assert.deepEqual((await calls()).at(-1), {
@@ -1667,12 +1665,14 @@ test("unavailable targeted task disables direct run and targeted launch passes e
   const runBtn = page.getByRole("button", {name:"Run now"});
   assert.equal(await runBtn.isDisabled(), true);
 
-  // Edge case: even with only 1 available tool (Claude Code), user can open bottom picker and switch to it.
-  await page.getByRole("button", {name:/Choose tool and model/}).click();
-  await page.getByRole("group", {name:"Execution tool"}).getByRole("button", {name:"Claude Code", exact:true}).click();
-  await page.getByRole("button", {name:"sonnet", exact:true}).click();
-  assert.equal(await runBtn.isDisabled(), false);
-  await page.getByText("This run will reassign to Claude Code, overriding Codex").waitFor();
+  // Reassigning an unavailable targeted task goes through the single inline route control above.
+  assert.equal(await page.getByRole("button", {name:/Choose tool and model/}).count(), 0);
+  await page.getByRole("button", {name:"Execution tool · Codex"}).click();
+  await page.getByRole("button", {name:"Claude Code", exact:true}).click();
+  assert.deepEqual((await calls()).at(-1), {
+    command: "override_agent_task_worker",
+    args: {taskId:"qa", newTool:"claude", expectedChangeSeq:11},
+  });
 
   // Ready targeted task omits explicit tool override when unchanged and sends expectedChangeSeq (P1-06).
   const readyClaudeTask = {
@@ -1747,10 +1747,10 @@ test("external MCP target (Cursor) shows neutral MCP guidance instead of unavail
   const {page} = await setup(t, false, {...modelState, view:"page", taskRows:[cursorTask]});
 
   await page.getByRole("button", {name:"Execution tool · Cursor"}).waitFor();
-  await page.getByText("Assigned to Cursor via local MCP. Copy the task prompt for that client, or reassign it to a managed local tool above.").waitFor();
+  await page.getByText("Locked to Cursor (other Agents cannot claim it). Copy the prompt for Cursor, or reassign above.").waitFor();
   assert.equal(await page.getByText(/currently unavailable/i).count(), 0);
   assert.equal(await page.getByRole("button", {name:"Run now"}).count(), 0);
-  await page.getByRole("button", {name:"Copy task prompt"}).waitFor();
+  await page.getByRole("button", {name:"Copy for Cursor"}).waitFor();
 
   // When overridden to Codex, header menu offers restoring back to Cursor.
   const overriddenCursorTask = {

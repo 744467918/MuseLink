@@ -164,7 +164,7 @@ export default function Settings({
             <Field orientation="horizontal">
               <FieldContent>
                 <FieldLabel htmlFor="task-notifications">{t("协作任务状态变更时发送桌面通知")}</FieldLabel>
-                <FieldDescription>{t("窗口在后台或最小化时，对新任务待确认、Agent 提问、方案待审、结果待验收与异常暂停发送系统通知。")}</FieldDescription>
+                <FieldDescription>{t("窗口在后台或最小化时，当任务需要你确认、回答、验收或出现异常时发送系统通知。")}</FieldDescription>
               </FieldContent>
               <Switch
                 id="task-notifications"
