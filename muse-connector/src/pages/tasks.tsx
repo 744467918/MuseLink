@@ -298,7 +298,13 @@ export default function TasksPage({
   }, [viewMode, canvasTasks, visibleActiveTasks, selectedTaskId]);
 
   const launchKey = selectedTask?.status === "queued"
-    ? [selectedTask.task_id, selectedTask.handoff_count, selectedTask.cli_executions?.length].join("/")
+    ? [
+        selectedTask.task_id,
+        selectedTask.handoff_count,
+        selectedTask.cli_executions?.length,
+        selectedTask.routing_generation ?? 0,
+        selectedTask.effective_target_worker ?? "",
+      ].join("/")
     : null;
   useEffect(() => {
     setNextRun(null);
@@ -888,12 +894,18 @@ export default function TasksPage({
 
   const handleRunWithCli = async (
     task: TaskDetailView,
-    tool: LocalCliTool,
+    tool?: LocalCliTool,
     model?: string,
     effort?: string,
   ) => {
-    const label = cliToolMeta(tool).label;
-    const args: Record<string, unknown> = { taskId: task.task_id, tool, model };
+    const resolvedTool = tool ?? task.effective_target_worker ?? defaultCliTool ?? "claude";
+    const label = cliToolMeta(resolvedTool).label;
+    const args: Record<string, unknown> = {
+      taskId: task.task_id,
+      model,
+      expectedChangeSeq: task.last_change_seq ?? 0,
+    };
+    if (tool !== undefined) args.tool = tool;
     if (effort !== undefined) args.effort = effort;
     const result = await bridge
       .run(

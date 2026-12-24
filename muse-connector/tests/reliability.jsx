@@ -38,6 +38,7 @@ window.__TAURI_INTERNALS__ = {
     }
     if (command === "list_agent_tasks") return state.taskRows;
     if (command === "cli_model_config") {
+      if (state.cli_models) return state.cli_models;
       return {
         configured: { codex: { name: "local-profile", source: "user", alias: false, effort: "medium" } },
         recent: { codex: ["custom/model"] },

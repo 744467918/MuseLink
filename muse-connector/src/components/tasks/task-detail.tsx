@@ -163,7 +163,12 @@ export function TaskDetail({
   savedModels?: Partial<Record<LocalCliTool, string>>;
   savedEfforts?: Partial<Record<LocalCliTool, string>>;
   nextRun?: LaunchChoice | null;
-  onRunWithCli?: (task: TaskDetailView, tool: LocalCliTool, model?: string, effort?: string) => void;
+  onRunWithCli?: (
+    task: TaskDetailView,
+    tool?: LocalCliTool,
+    model?: string,
+    effort?: string,
+  ) => void;
   onStopCliRun?: (task: TaskDetailView) => void;
   mcpClientsCount?: number;
   hasRecentMcpClient?: boolean;
@@ -513,9 +518,19 @@ export function TaskDetail({
       await navigator.clipboard.writeText(prompt);
       setPickupCopied(true);
       toast.success(
-        task.previous_attempt
-          ? t("任务指令已复制，新 Agent 领单后将自动获取独立副本与历史上下文")
-          : t("任务指令已复制，可直接粘贴给本机 Agent"),
+        effectiveTargetMeta
+          ? task.previous_attempt
+            ? t(
+                "任务指令已复制，请粘贴给 {0} 客户端接续上次进度",
+                effectiveTargetMeta.label,
+              )
+            : t(
+                "任务指令已复制，请粘贴给 {0} 客户端接手执行",
+                effectiveTargetMeta.label,
+              )
+          : task.previous_attempt
+            ? t("任务指令已复制，新 Agent 领单后将自动获取独立副本与历史上下文")
+            : t("任务指令已复制，可直接粘贴给本机 Agent"),
       );
       window.setTimeout(() => setPickupCopied(false), 2200);
     } catch {
@@ -1323,13 +1338,11 @@ export function TaskDetail({
     if (task.status === "queued" && !reverse) {
       const cliActive = cliRun?.state === "starting" || cliRun?.state === "running";
       const activeToolLabel = cliRun ? cliToolMeta(cliRun.tool).label : "";
-      const primaryCliTool =
-        (effectiveTarget
-          ? availableCliTools.find((item) => item.tool === effectiveTarget)
-          : undefined) ??
-        availableCliTools.find((item) => item.tool === defaultCliTool) ??
-        availableCliTools[0] ??
-        null;
+      const primaryCliTool = effectiveTarget
+        ? (availableCliTools.find((item) => item.tool === effectiveTarget) ?? null)
+        : (availableCliTools.find((item) => item.tool === defaultCliTool) ??
+          availableCliTools[0] ??
+          null);
       const assignedUnavailableBanner =
         effectiveTargetMeta && !effectiveTargetAvailable ? (
           <div className="flex items-center gap-1.5 rounded-md border border-status-warning/40 bg-banner-sandbox-bg/25 px-2.5 py-1.5 text-[11px] text-status-warning">
@@ -1393,16 +1406,47 @@ export function TaskDetail({
           </div>
         ) : null;
 
-      const copyPickupTip = task.previous_attempt
-        ? t("复制含上次进度的交接指令，粘贴到 Cursor、终端等已接入 MCP 的新 Agent 对话中即可接续执行")
-        : t("复制任务交接指令，粘贴到 Cursor、终端等已接入本机 MCP 的任意 Agent 对话中手动接手执行");
+      const copyPickupTip = effectiveTargetMeta
+        ? task.previous_attempt
+          ? t(
+              "复制含上次进度的交接指令，粘贴到已接入本机 MCP 的 {0} 会话中即可接续执行",
+              effectiveTargetMeta.label,
+            )
+          : t(
+              "复制任务交接指令，粘贴到已接入本机 MCP 的 {0} 会话中手动接手执行",
+              effectiveTargetMeta.label,
+            )
+        : task.previous_attempt
+          ? t("复制含上次进度的交接指令，粘贴到 Cursor、终端等已接入 MCP 的新 Agent 对话中即可接续执行")
+          : t("复制任务交接指令，粘贴到 Cursor、终端等已接入本机 MCP 的任意 Agent 对话中手动接手执行");
 
-      if (primaryCliTool && onRunWithCli) {
-        const choice: LaunchChoice = nextRun ?? { tool: primaryCliTool.tool };
+      if ((primaryCliTool || availableCliTools.length > 0) && onRunWithCli) {
+        const choice: LaunchChoice =
+          nextRun ?? (effectiveTarget ? { tool: effectiveTarget } : { tool: primaryCliTool!.tool });
         const missing = !availableCliTools.some((item) => item.tool === choice.tool);
+        const willReassign = Boolean(
+          effectiveTarget && effectiveTargetMeta && choice.tool !== effectiveTarget && !missing,
+        );
+        const explicitTool =
+          nextRun || !effectiveTarget || choice.tool !== effectiveTarget ? choice.tool : undefined;
         return (
           <div className="flex min-w-0 flex-col gap-2">
             {assignedUnavailableBanner}
+            {willReassign && effectiveTargetMeta ? (
+              <div
+                role="status"
+                className="flex items-center gap-1.5 rounded-md border border-status-warning/40 bg-banner-sandbox-bg/25 px-2.5 py-1.5 text-[11px] text-status-warning"
+              >
+                <AlertTriangle className="size-3.5 shrink-0" />
+                <span>
+                  {t(
+                    "此次执行将改派给 {0}，覆盖原定的 {1}",
+                    cliToolMeta(choice.tool).label,
+                    effectiveTargetMeta.label,
+                  )}
+                </span>
+              </div>
+            ) : null}
             {mcpSetupHintBanner}
             <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
               <AppTooltip content={copyPickupTip} side="top" align="start">
@@ -1431,7 +1475,7 @@ export function TaskDetail({
                   size="sm"
                   disabled={busy || missing}
                   className={stickyBtnClass}
-                  onClick={() => onRunWithCli(task, choice.tool, choice.model, choice.effort)}
+                  onClick={() => onRunWithCli(task, explicitTool, choice.model, choice.effort)}
                 >
                   <Play data-icon="inline-start" className="size-3.5" />
                   {t("立即执行")}

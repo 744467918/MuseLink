@@ -538,11 +538,18 @@ async fn run_agent_task_with_cli(
     effort: Option<String>,
     task_id: String,
     tool: Option<core::cli_runner::LocalCliTool>,
+    expected_change_seq: Option<u64>,
     state: tauri::State<'_, Services>,
 ) -> Result<core::cli_runner::CliRunView, String> {
     let controller = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        controller.run_agent_task_with_cli(model.as_deref(), effort.as_deref(), &task_id, tool)
+        controller.run_agent_task_with_cli(
+            model.as_deref(),
+            effort.as_deref(),
+            &task_id,
+            tool,
+            expected_change_seq,
+        )
     })
     .await
     .map_err(|_| "failed to run task with local CLI".to_owned())?

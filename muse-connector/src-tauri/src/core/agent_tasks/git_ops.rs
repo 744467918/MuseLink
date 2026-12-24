@@ -290,24 +290,32 @@ pub fn capture_dirty_files(cwd: &Path) -> Option<Vec<String>> {
 /// 采集工作目录的 Git 基线快照；非 Git 仓库或缺少 git 时降级为 `git_available: false`。
 pub fn capture_baseline(cwd: &Path) -> GitBaseline {
     let captured_at = now_iso();
-    let Some(repo_root) = git_stdout_trimmed(cwd, &["rev-parse", "--show-toplevel"]) else {
+    let deadline = GitDeadline::after(20);
+    let Some(repo_root) = deadline.text(cwd, &["rev-parse", "--show-toplevel"]) else {
         return GitBaseline {
             git_available: false,
             captured_at,
             ..Default::default()
         };
     };
-    let branch = git_stdout_trimmed(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]);
-    let base_commit = git_stdout_trimmed(cwd, &["rev-parse", "--short=12", "HEAD"]);
-    let preexisting_dirty_files = capture_dirty_files(cwd).unwrap_or_default();
+    let branch = deadline.text(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let base_commit = deadline.text(cwd, &["rev-parse", "--short=12", "HEAD"]);
+    let dirty_opt = capture_dirty_files(cwd);
+    let confirmed_empty = if base_commit.is_none() {
+        is_unborn_empty_repo(deadline, cwd) == Some(true)
+    } else {
+        false
+    };
+    let complete = dirty_opt.is_some() && (base_commit.is_some() || confirmed_empty);
 
     GitBaseline {
         git_available: true,
         repo_root: Some(repo_root),
         branch,
         base_commit,
-        preexisting_dirty_files,
+        preexisting_dirty_files: dirty_opt.unwrap_or_default(),
         source_preexisting_dirty_files: None,
+        baseline_complete: (!complete).then_some(false),
         captured_at,
     }
 }
@@ -653,9 +661,12 @@ pub fn collect_git_evidence(
         .ok()
         .filter(|o| o.status.success());
     let mut collection_complete = status_out.is_some()
+        && baseline.baseline_complete != Some(false)
         && match unborn {
             Some(true) => true,
-            Some(false) => branch.is_some() && head_commit.is_some(),
+            Some(false) => {
+                branch.is_some() && head_commit.is_some() && baseline.base_commit.is_some()
+            }
             None => false,
         };
     let current_dirty = status_out
@@ -787,6 +798,7 @@ pub fn check_managed_source_repo_drift(
         return;
     }
     let Some(ref preexisting) = baseline.source_preexisting_dirty_files else {
+        evidence.collection_complete = false;
         return;
     };
     let Some(current_dirty) = capture_dirty_files(source_cwd) else {
@@ -1058,12 +1070,23 @@ pub fn discard_managed_worktree(wt: &ManagedWorktreeState) -> Result<(), String>
     Ok(())
 }
 
-/// 导出受管 Worktree 中尚未合并的提交与未提交变更补丁（供清理前随任务包移入系统回收站反悔）。
+/// 导出受管 Worktree 中可无损还原的未合并提交与已跟踪变更补丁（供清理前随任务包移入系统回收站反悔）。
+/// 若副本存在未跟踪新文件、二进制差异或非 UTF-8 字节改动（纯文本补丁无法无损恢复），返回 `None` 以保留工作树。
 pub fn export_unmerged_patch(wt: &ManagedWorktreeState) -> Option<String> {
     if wt.cleaned || !wt.worktree_dir.exists() {
         return None;
     }
     let deadline = GitDeadline::after(45);
+    let untracked = deadline
+        .cmd(
+            &wt.worktree_dir,
+            &["ls-files", "--others", "--exclude-standard"],
+        )
+        .ok()?;
+    if !untracked.status.success() || !untracked.stdout.is_empty() {
+        // Untracked files cannot be restored losslessly from a text patch.
+        return None;
+    }
     let mut sections = Vec::new();
     let range = format!("{}..HEAD", wt.base_commit);
     for (label, args) in [
@@ -1072,16 +1095,18 @@ pub fn export_unmerged_patch(wt: &ManagedWorktreeState) -> Option<String> {
             &["format-patch", "--stdout", &range][..],
         ),
         ("Uncommitted Tracked Diff".into(), &["diff", "HEAD"][..]),
-        (
-            "Untracked Files in Worktree".into(),
-            &["ls-files", "--others", "--exclude-standard"][..],
-        ),
     ] {
         let out = deadline.cmd(&wt.worktree_dir, args).ok()?;
         if !out.status.success() {
             return None;
         }
-        let text = String::from_utf8_lossy(&out.stdout);
+        let text = std::str::from_utf8(&out.stdout).ok()?;
+        let has_binary = text
+            .lines()
+            .any(|line| line.starts_with("Binary files ") || line == "GIT binary patch");
+        if has_binary {
+            return None;
+        }
         if !text.trim().is_empty() {
             sections.push(format!("# === {label} ===\n{text}"));
         }
@@ -1214,7 +1239,15 @@ pub fn worktree_has_unmerged_changes_checked(
     wt: &ManagedWorktreeState,
     already_verified_not_merged: bool,
 ) -> bool {
-    if wt.cleaned || wt.merged || !wt.worktree_dir.exists() {
+    if wt.cleaned || !wt.worktree_dir.exists() {
+        return false;
+    }
+    let worktree_dirty = !git_cmd(&wt.worktree_dir, &["status", "--porcelain=v1"])
+        .is_ok_and(|out| out.status.success() && out.stdout.is_empty());
+    if worktree_dirty {
+        return true;
+    }
+    if wt.merged {
         return false;
     }
     if !already_verified_not_merged && is_worktree_branch_merged(wt, None) {
@@ -1231,8 +1264,6 @@ pub fn worktree_has_unmerged_changes_checked(
                 .ok()
         });
     count != Some(0)
-        || !git_cmd(&wt.worktree_dir, &["status", "--porcelain=v1"])
-            .is_ok_and(|out| out.status.success() && out.stdout.is_empty())
 }
 
 fn is_sensitive_repo_path(path: &str) -> bool {
@@ -1658,11 +1689,25 @@ mod tests {
         assert!(export_unmerged_patch(&wt).is_none());
         FAKE_GIT.set(Some(|cwd, args| match args {
             ["format-patch", ..] => hang(cwd, "sleep"),
+            ["ls-files", ..] => reply(0, ""),
             _ => reply(0, "partial"),
         }));
         assert!(export_unmerged_patch(&wt).is_none());
-        // Non-UTF-8 diff bytes (e.g. GBK/Shift-JIS source files) must remain exportable lossily.
+        // Untracked, binary, or non-UTF-8 changes cannot be restored losslessly from a text patch;
+        // retain the worktree by returning None.
         FAKE_GIT.set(Some(|_, args| match args {
+            ["ls-files", ..] => reply(0, "new_untracked.txt\n"),
+            _ => reply(0, ""),
+        }));
+        assert!(export_unmerged_patch(&wt).is_none());
+        FAKE_GIT.set(Some(|_, args| match args {
+            ["ls-files", ..] => reply(0, ""),
+            ["diff", "HEAD"] => reply(0, "Binary files a/img.png and b/img.png differ\n"),
+            _ => reply(0, ""),
+        }));
+        assert!(export_unmerged_patch(&wt).is_none());
+        FAKE_GIT.set(Some(|_, args| match args {
+            ["ls-files", ..] => reply(0, ""),
             ["diff", "HEAD"] => {
                 #[cfg(unix)]
                 use std::os::unix::process::ExitStatusExt;
@@ -1676,8 +1721,7 @@ mod tests {
             }
             _ => reply(0, ""),
         }));
-        let non_utf8_patch = export_unmerged_patch(&wt).unwrap();
-        assert!(non_utf8_patch.contains("diff --git a/gbk.txt b/gbk.txt"));
+        assert!(export_unmerged_patch(&wt).is_none());
     }
 
     #[test]
@@ -1802,5 +1846,67 @@ mod tests {
             fs::read_to_string(dir.0.join(".git/index.lock")).unwrap(),
             "keep"
         );
+    }
+
+    #[test]
+    fn p4_post_merge_dirty_worktree_and_incomplete_baseline_protection() {
+        let dir = Fixture::new();
+        let mut wt = dir.worktree();
+        wt.merged = true;
+        fs::create_dir_all(&wt.worktree_dir).unwrap();
+        FAKE_GIT.set(Some(|_, args| match args {
+            ["status", "--porcelain=v1"] => reply(0, " M post-merge.txt\n"),
+            _ => reply(0, ""),
+        }));
+        assert!(
+            worktree_has_unmerged_changes(&wt),
+            "post-merge dirty worktree must still be treated as having unmerged changes"
+        );
+
+        // P1-01: non-empty repo where short HEAD capture failed must mark baseline incomplete
+        // and prevent collect_git_evidence from reporting collection_complete=true.
+        FAKE_GIT.set(Some(|cwd, args| match args {
+            ["rev-parse", "--show-toplevel"] => reply(0, cwd.to_str().unwrap()),
+            ["rev-parse", "--abbrev-ref", "HEAD"] => reply(0, "main"),
+            ["rev-parse", "--short=12", "HEAD"] => reply(128, ""),
+            ["symbolic-ref", "--short", "HEAD"] => reply(0, "main"),
+            ["show-ref", "--head", "-q"] => reply(0, ""),
+            ["status", "--porcelain=v1", "-uall"] => reply(0, ""),
+            _ => reply(0, ""),
+        }));
+        let incomplete_base = capture_baseline(&dir.0);
+        assert_eq!(incomplete_base.baseline_complete, Some(false));
+        FAKE_GIT.set(Some(|_, args| match args {
+            ["symbolic-ref", "--short", "HEAD"] => reply(0, "main"),
+            ["show-ref", "--head", "-q"] => reply(0, ""),
+            ["rev-parse", "--short", "HEAD"] => reply(0, "abc1234"),
+            ["status", "--porcelain=v1"] => reply(0, ""),
+            _ => reply(0, ""),
+        }));
+        let ev = collect_git_evidence(&dir.0, WorkspaceMode::Inplace, &incomplete_base, &[], &[]);
+        assert!(
+            !ev.collection_complete,
+            "missing base_commit on non-empty repo must not yield collection_complete=true"
+        );
+
+        // ManagedWorktree missing source_preexisting_dirty_files must also mark collection_complete=false.
+        let missing_source_base = GitBaseline {
+            git_available: true,
+            repo_root: Some(dir.0.to_string_lossy().into_owned()),
+            branch: Some("main".into()),
+            base_commit: Some("abc1234".into()),
+            preexisting_dirty_files: Vec::new(),
+            source_preexisting_dirty_files: None,
+            baseline_complete: None,
+            captured_at: String::new(),
+        };
+        let ev_wt = collect_git_evidence(
+            &dir.0,
+            WorkspaceMode::ManagedWorktree,
+            &missing_source_base,
+            &[],
+            &[],
+        );
+        assert!(!ev_wt.collection_complete);
     }
 }

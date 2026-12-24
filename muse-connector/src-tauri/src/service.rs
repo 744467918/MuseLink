@@ -213,6 +213,7 @@ pub struct ServiceController {
     before_desktop_save: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     dispatch_owner: std::sync::OnceLock<std::sync::Weak<Self>>,
     cooldown_wake: std::sync::Mutex<Option<(Instant, tokio::sync::oneshot::Sender<()>)>>,
+    dispatch_pending_on_slot: AtomicBool,
     desktop: RwLock<DesktopState>,
     runtime: Mutex<Runtime>,
     status: watch::Sender<TunnelStatus>,
@@ -511,6 +512,7 @@ impl ServiceController {
             before_desktop_save: std::sync::OnceLock::new(),
             dispatch_owner: std::sync::OnceLock::new(),
             cooldown_wake: std::sync::Mutex::new(None),
+            dispatch_pending_on_slot: AtomicBool::new(false),
             desktop: RwLock::new(desktop),
             runtime: Mutex::new(Runtime {
                 api_task: None,
@@ -573,6 +575,18 @@ impl ServiceController {
                     });
                 }
             }));
+        }
+        {
+            let weak_rel = Arc::downgrade(&controller);
+            controller
+                .cli_runner
+                .set_on_reservation_released(Arc::new(move || {
+                    if let Some(ctrl) = weak_rel.upgrade()
+                        && ctrl.dispatch_pending_on_slot.swap(false, Ordering::AcqRel)
+                    {
+                        ctrl.wake_dispatch_at(Instant::now() + Duration::from_millis(50));
+                    }
+                }));
         }
         {
             let weak_check = Arc::downgrade(&controller);
@@ -3181,22 +3195,15 @@ impl ServiceController {
     ) -> Result<(), String> {
         let detected = self.cli_runner.detected_tools();
         self.update_desktop(|next| {
-            // Preserve a legacy default only for legacy settings. Never infer
-            // authorization from PATH order or from newly discovered tools.
-            let resolved_tool = if next.agent_task_allowed_auto_tools.is_none() {
-                auto_run_tool.or(next.agent_task_auto_run_tool)
-            } else {
-                auto_run_tool
-            };
-            if auto_run_enabled
-                && let Some(chosen) = auto_run_tool
-                && next.agent_task_auto_run_tool != Some(chosen)
-                && let Some(allowed) = next.agent_task_allowed_auto_tools.as_mut()
-            {
-                allowed.insert(chosen);
+            // Materialize legacy implicit allow-list before applying explicit updates so
+            // clearing `auto_run_tool` (switching to "targeted tasks only") actually takes
+            // effect while preserving legacy authorization without expanding it.
+            if next.agent_task_allowed_auto_tools.is_none() {
+                let effective = next.effective_allowed_auto_tools();
+                next.agent_task_allowed_auto_tools = Some(effective);
             }
             next.agent_task_auto_run_enabled = auto_run_enabled;
-            next.agent_task_auto_run_tool = resolved_tool;
+            next.agent_task_auto_run_tool = auto_run_tool;
             let allowed = next.effective_allowed_auto_tools();
             if auto_run_enabled
                 && !detected
@@ -3205,7 +3212,7 @@ impl ServiceController {
             {
                 if let Some(error) = detected
                     .iter()
-                    .find(|d| Some(d.tool) == resolved_tool && allowed.contains(&d.tool))
+                    .find(|d| Some(d.tool) == auto_run_tool && allowed.contains(&d.tool))
                     .and_then(|d| d.custom_path_error.as_ref())
                 {
                     return Err(error.clone());
@@ -3350,10 +3357,10 @@ impl ServiceController {
                 _ => format!("Saved custom {} CLI path: {}", tool.label(), custom),
             };
             self.logs
-                .runtime_event(RuntimeLogCategory::Service, "info", &detail);
+                .runtime_event(RuntimeLogCategory::Internal, "info", &detail);
         } else {
             self.logs.runtime_event(
-                RuntimeLogCategory::Service,
+                RuntimeLogCategory::Internal,
                 "info",
                 &format!(
                     "Cleared custom {} CLI path; restored auto-detection",
@@ -3496,6 +3503,36 @@ impl ServiceController {
         Ok(view)
     }
 
+    fn localize_task_override_error(err: &crate::core::agent_tasks::TaskError) -> String {
+        match err.message() {
+            "task changed; refresh and retry" => msg(
+                "任务状态或执行人已变更，请刷新后重试",
+                "Task changed; refresh and retry",
+                "タスクの状態または担当ツールが変更されました。更新してから再試行してください",
+                "작업 상태 또는 담당 도구가 변경되었습니다. 새로고침 후 다시 시도하세요",
+            ),
+            "stop or requeue active task before overriding worker" => msg(
+                "请先停止当前执行或重新入队后再更改执行工具",
+                "Stop or requeue the active task before overriding its worker",
+                "実行ツールを変更する前に、進行中の実行を停止するか再キューしてください",
+                "실행 도구를 변경하기 전에 진행 중인 실행을 중지하거나 다시 대기열에 넣으세요",
+            ),
+            "cannot override an archived task or reverse handoff" => msg(
+                "已归档任务或逆向交接不支持更改执行工具",
+                "Cannot override an archived task or reverse handoff",
+                "アーカイブ済みタスクや逆方向ハンドオフの担当ツールは変更できません",
+                "보관된 작업이나 역방향 핸드오프의 실행 도구는 변경할 수 없습니다",
+            ),
+            "task is being deleted" => msg(
+                "任务正在删除中，无法操作",
+                "Task is currently being deleted",
+                "タスクは現在削除中のため操作できません",
+                "작업이 현재 삭제 중이라 처리할 수 없습니다",
+            ),
+            other => other.to_owned(),
+        }
+    }
+
     pub fn override_agent_task_worker(
         &self,
         task_id: &str,
@@ -3517,7 +3554,7 @@ impl ServiceController {
                         .any(|id| id == task_id)
                 },
             )
-            .map_err(|err| err.message().to_owned())?;
+            .map_err(|err| Self::localize_task_override_error(&err))?;
         self.status.send_modify(|_| {});
         // finish() also notifies the background scheduler.
         if task.status == crate::core::agent_tasks::AgentTaskStatus::Queued {
@@ -3532,22 +3569,26 @@ impl ServiceController {
         effort: Option<&str>,
         task_id: &str,
         tool: Option<LocalCliTool>,
+        expected_change_seq: Option<u64>,
     ) -> Result<CliRunView, String> {
         let task = self
             .agent_tasks
             .get_task_detail(task_id)
             .ok_or_else(|| "task not found".to_owned())?;
+        if expected_change_seq.is_some_and(|seq| task.last_change_seq != seq) {
+            return Err(msg(
+                "任务状态或执行人已变更，请刷新后重试",
+                "Task changed; refresh and retry",
+                "タスクの状態または担当ツールが変更されました。更新してから再試行してください",
+                "작업 상태 또는 담당 도구가 변경되었습니다. 새로고침 후 다시 시도하세요",
+            ));
+        }
         let desktop = self.desktop_state();
+        let detected = self.cli_runner.detected_tools();
         let chosen = tool
             .or(task.effective_target_worker)
             .or(desktop.agent_task_auto_run_tool)
-            .or_else(|| {
-                self.cli_runner
-                    .detected_tools()
-                    .into_iter()
-                    .find(|t| t.available)
-                    .map(|t| t.tool)
-            })
+            .or_else(|| detected.iter().find(|t| t.available).map(|t| t.tool))
             .ok_or_else(|| {
                 msg(
                     "未检测到已安装的 Claude Code、Codex 或 Antigravity 命令行工具",
@@ -3556,6 +3597,18 @@ impl ServiceController {
                     "이 컴퓨터에서 Claude Code, Codex 또는 Antigravity CLI를 찾지 못했습니다",
                 )
             })?;
+        // Verify the chosen tool is currently available before writing any persistent worker override.
+        if let Some(item) = detected.iter().find(|t| t.tool == chosen)
+            && !item.available
+        {
+            if let Some(ref custom_err) = item.custom_path_error {
+                return Err(custom_err.clone());
+            }
+            return Err(format!(
+                "{} CLI is not installed or not found in PATH",
+                chosen.label()
+            ));
+        }
         let mut selection = crate::core::cli_model::select_with_effort(
             desktop.agent_task_cli_models.get(&chosen),
             model,
@@ -3588,7 +3641,7 @@ impl ServiceController {
         let task = if override_needed {
             self.agent_tasks
                 .override_task_worker(task_id, Some(chosen), task.last_change_seq, "desktop:local")
-                .map_err(|err| err.message().to_owned())?
+                .map_err(|err| Self::localize_task_override_error(&err))?
         } else {
             task
         };
@@ -3716,13 +3769,17 @@ impl ServiceController {
             || !desktop.agent_task_auto_run_enabled
             || allowed.is_empty()
             || !self.agent_tasks.cli_dispatch_enabled()
-            || self.cli_runner.active_and_reserved_count() >= MAX_CONCURRENT_AUTO_RUNS
         {
+            return;
+        }
+        if self.cli_runner.active_and_reserved_count() >= MAX_CONCURRENT_AUTO_RUNS {
+            self.dispatch_pending_on_slot.store(true, Ordering::Release);
             return;
         }
         let detected = self.cli_runner.cached_detected_tools();
         let mut earliest: Option<Instant> = None;
         let mut retry_route = false;
+        let mut hit_capacity = false;
         for candidate in self.agent_tasks.list_queued_auto_dispatch_candidates() {
             let Some(tool) = candidate.target_worker.or(desktop.agent_task_auto_run_tool) else {
                 continue;
@@ -3743,7 +3800,10 @@ impl ServiceController {
                 .and_then(|slot| self.launch_auto_cli_for_candidate(&candidate, tool, slot));
             match result {
                 Ok(_) => {}
-                Err(AutoStartError::AtCapacity) => break,
+                Err(AutoStartError::AtCapacity) => {
+                    hit_capacity = true;
+                    break;
+                }
                 Err(AutoStartError::ToolCooldown(until)) => {
                     earliest = Some(earliest.map_or(until, |old| old.min(until)));
                 }
@@ -3764,6 +3824,12 @@ impl ServiceController {
                     );
                 }
             }
+        }
+        if hit_capacity {
+            self.dispatch_pending_on_slot.store(true, Ordering::Release);
+        } else {
+            self.dispatch_pending_on_slot
+                .store(false, Ordering::Release);
         }
         if retry_route {
             // A change notification may have arrived while its old slot was held.
@@ -12849,7 +12915,7 @@ mod tests {
             .unwrap();
         let first = p2_queue(&ctrl, &p, Some(Codex), false);
         assert_eq!(
-            ctrl.run_agent_task_with_cli(None, None, &first, None)
+            ctrl.run_agent_task_with_cli(None, None, &first, None, None)
                 .unwrap()
                 .tool,
             Codex
@@ -12857,7 +12923,7 @@ mod tests {
         let id = p2_queue(&ctrl, &p, Some(Claude), false);
         let original = ctrl.agent_tasks.get_task_detail(&id).unwrap();
         assert_eq!(
-            ctrl.run_agent_task_with_cli(None, None, &id, Some(Codex))
+            ctrl.run_agent_task_with_cli(None, None, &id, Some(Codex), None)
                 .unwrap()
                 .tool,
             Codex
@@ -13027,6 +13093,7 @@ mod tests {
             Some("medium"),
             &task_id,
             Some(LocalCliTool::Claude),
+            None,
         )
         .expect("should launch mock claude inside worktree");
 
@@ -13168,5 +13235,160 @@ mod tests {
         ctrl.shutdown().await;
         drop(ctrl);
         let _ = std::fs::remove_dir_all(&profile.home);
+    }
+
+    #[tokio::test]
+    async fn p4_settings_toggle_and_legacy_target_only_never_expand_authorization() {
+        use LocalCliTool::*;
+        let (ctrl, p) = p2_controller().await;
+        // Simulate legacy config: auto_run_enabled=true, auto_run_tool=Some(Claude),
+        // agent_task_allowed_auto_tools=None.
+        ctrl.update_desktop(|next| {
+            next.agent_task_auto_run_enabled = true;
+            next.agent_task_auto_run_tool = Some(Claude);
+            next.agent_task_allowed_auto_tools = None;
+            Ok(true)
+        })
+        .unwrap();
+
+        // P1-03: switching to "targeted tasks only" (auto_run_tool=None) must materialize
+        // legacy allow-list [Claude] and actually clear auto_run_tool to None.
+        ctrl.set_agent_task_cli_settings(true, None, CliPermissionMode::WorkspaceAuto)
+            .await
+            .unwrap();
+        let snap = ctrl.desktop_state();
+        assert_eq!(snap.agent_task_auto_run_tool, None);
+        assert_eq!(
+            snap.agent_task_allowed_auto_tools,
+            Some([Claude].into_iter().collect())
+        );
+
+        let generic = p2_queue(&ctrl, &p, None, false);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(ctrl.agent_tasks.is_task_still_queued(&generic));
+
+        // P0-02: clearing allow-list and turning off, then toggling on without re-checking
+        // any tool must be rejected and never auto-grant any tool.
+        ctrl.set_agent_task_cli_settings(false, None, CliPermissionMode::WorkspaceAuto)
+            .await
+            .unwrap();
+        ctrl.set_agent_task_allowed_auto_tools(vec![]).unwrap();
+        assert!(
+            ctrl.set_agent_task_cli_settings(true, None, CliPermissionMode::WorkspaceAuto)
+                .await
+                .is_err()
+        );
+        let after = ctrl.desktop_state();
+        assert!(!after.agent_task_auto_run_enabled);
+        assert!(after.effective_allowed_auto_tools().is_empty());
+        assert!(ctrl.agent_tasks.is_task_still_queued(&generic));
+        p2_finish(&ctrl).await;
+    }
+
+    #[tokio::test]
+    async fn p4_custom_cli_path_never_leaks_via_agent_runtime_logs() {
+        let (ctrl, _p) = p2_controller().await;
+        // Inject both a simulated legacy Service log with a non-prefix Unix path and a new save.
+        ctrl.logs.runtime_event(
+            RuntimeLogCategory::Service,
+            "info",
+            "Saved custom Codex CLI path: /mnt/tools/codex (codex 1.0)",
+        );
+        ctrl.logs.runtime_event(
+            RuntimeLogCategory::Internal,
+            "info",
+            "Saved custom Claude Code CLI path: /srv/private/claude (claude 2.0)",
+        );
+
+        let audit = ctrl.api.audit();
+        for token_id in ["tok_a", "tok_b"] {
+            for kind in [
+                crate::core::audit::AgentLogKind::Runtime,
+                crate::core::audit::AgentLogKind::All,
+            ] {
+                let payload = crate::core::audit::query_agent_logs(
+                    audit,
+                    Some(&ctrl.logs),
+                    token_id,
+                    kind,
+                    50,
+                    false,
+                );
+                let serialized = payload.to_string();
+                assert!(
+                    !serialized.contains("/mnt/tools/codex")
+                        && !serialized.contains("/srv/private/claude"),
+                    "custom CLI paths must never leak via agent logs ({token_id}/{kind:?}): {serialized}"
+                );
+            }
+        }
+        p2_finish(&ctrl).await;
+    }
+
+    #[tokio::test]
+    async fn p4_stale_manual_launch_rejected_and_override_errors_localized() {
+        use LocalCliTool::*;
+        let (ctrl, p) = p2_controller().await;
+        crate::profile::set_current_language(Language::Chinese);
+        let id = p2_queue(&ctrl, &p, Some(Claude), false);
+        let before = ctrl.agent_tasks.get_task_detail(&id).unwrap();
+
+        // P2-03: stale override error localized in zh-CN.
+        let err_zh = ctrl
+            .override_agent_task_worker(&id, Some(Codex), before.last_change_seq + 99)
+            .unwrap_err();
+        assert!(
+            err_zh.contains("刷新后重试"),
+            "expected localized zh-CN conflict error, got: {err_zh}"
+        );
+
+        // P1-06: manual launch with stale expected_change_seq rejected without overriding worker.
+        let launch_err = ctrl
+            .run_agent_task_with_cli(
+                None,
+                None,
+                &id,
+                Some(Codex),
+                Some(before.last_change_seq + 99),
+            )
+            .unwrap_err();
+        assert!(launch_err.contains("刷新后重试"), "got: {launch_err}");
+        let after = ctrl.agent_tasks.get_task_detail(&id).unwrap();
+        assert_eq!(after.effective_target_worker, Some(Claude));
+        assert_eq!(after.routing_generation, 0);
+        p2_finish(&ctrl).await;
+    }
+
+    #[tokio::test]
+    async fn p4_capacity_full_arrival_wakes_after_reservation_drop() {
+        use LocalCliTool::*;
+        let (ctrl, p) = p2_controller().await;
+        ctrl.set_agent_task_allowed_auto_tools(vec![Codex]).unwrap();
+        ctrl.set_agent_task_cli_settings(true, None, CliPermissionMode::WorkspaceAuto)
+            .await
+            .unwrap();
+
+        // Hold both auto-dispatch slots via reservations (simulating 2 concurrent prepares).
+        let r1 = ctrl
+            .cli_runner
+            .reserve_auto_dispatch("hold_1", Codex, 0, 1, MAX_CONCURRENT_AUTO_RUNS)
+            .unwrap();
+        let r2 = ctrl
+            .cli_runner
+            .reserve_auto_dispatch("hold_2", Codex, 0, 1, MAX_CONCURRENT_AUTO_RUNS)
+            .unwrap();
+
+        // Queue a 3rd task while slots are full -> schedule marks dispatch_pending_on_slot.
+        let late = p2_queue(&ctrl, &p, Some(Codex), false);
+        ctrl.schedule_auto_cli_dispatch();
+        assert!(ctrl.dispatch_pending_on_slot.load(Ordering::Acquire));
+        assert!(ctrl.agent_tasks.executions(&late).is_empty());
+
+        // Drop both reservations (simulating both prepares failing) -> must auto-wake and launch `late`.
+        drop(r1);
+        drop(r2);
+        p2_wait(&ctrl, || !ctrl.agent_tasks.executions(&late).is_empty()).await;
+        assert_eq!(ctrl.agent_tasks.executions(&late)[0].tool, Codex);
+        p2_finish(&ctrl).await;
     }
 }

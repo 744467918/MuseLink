@@ -1,3 +1,4 @@
+import { cliToolMeta } from "@/lib/cli-tools";
 import type { Language, Translate } from "@/lib/i18n";
 import type { AgentTaskStatus, TaskDetailView, TaskEndpoint } from "@/lib/use-bridge";
 
@@ -360,10 +361,15 @@ export function buildAgentPickupPrompt(
   const displayCode = formatTaskShortCode(task.short_code);
   const codePrefix = displayCode ? `${displayCode} ` : "";
   const cwdHint = task.effective_cwd || task.source_cwd;
+  const targetWorker = task.effective_target_worker ?? task.spec.target_worker ?? null;
+  const targetWorkerLabel = targetWorker ? cliToolMeta(targetWorker).label : null;
   if (language === "en") {
     return [
       `Please claim and complete MuseLink task ${codePrefix}\`${task.task_id}\` ("${task.spec.title}") via the \`muselink\` MCP server.`,
       `- Space: ${spaceLabel}`,
+      targetWorkerLabel
+        ? `- Assigned tool: ${targetWorkerLabel} (must be claimed by a matching ${targetWorkerLabel} client)`
+        : null,
       cwdHint ? `- Working directory: ${cwdHint}` : null,
       isResume
         ? worktreePreserved
@@ -382,6 +388,9 @@ export function buildAgentPickupPrompt(
     return [
       `\`muselink\` MCP サーバー経由で MuseLink タスク ${codePrefix}\`${task.task_id}\`（「${task.spec.title}」）を受注して進めてください。`,
       `- スペース: ${spaceLabel}`,
+      targetWorkerLabel
+        ? `- 指定ツール: ${targetWorkerLabel}（一致する ${targetWorkerLabel} クライアントで受注してください）`
+        : null,
       cwdHint ? `- 作業ディレクトリ: ${cwdHint}` : null,
       isResume
         ? worktreePreserved
@@ -400,6 +409,9 @@ export function buildAgentPickupPrompt(
     return [
       `\`muselink\` MCP 서버를 통해 MuseLink 작업 ${codePrefix}\`${task.task_id}\`("${task.spec.title}")을 수락하고 진행해 주세요.`,
       `- 스페이스: ${spaceLabel}`,
+      targetWorkerLabel
+        ? `- 지정 도구: ${targetWorkerLabel}(일치하는 ${targetWorkerLabel} 클라이언트에서 수령해야 합니다)`
+        : null,
       cwdHint ? `- 작업 디렉터리: ${cwdHint}` : null,
       isResume
         ? worktreePreserved
@@ -417,6 +429,9 @@ export function buildAgentPickupPrompt(
   return [
     `请通过 \`muselink\` MCP 接取并完成 MuseLink 任务 ${codePrefix}\`${task.task_id}\`（「${task.spec.title}」）。`,
     `- 所属空间：${spaceLabel}`,
+    targetWorkerLabel
+      ? `- 指定执行工具：${targetWorkerLabel}（需使用匹配的 ${targetWorkerLabel} 客户端认领）`
+      : null,
     cwdHint ? `- 目标目录：${cwdHint}` : null,
     isResume
       ? worktreePreserved
@@ -754,8 +769,8 @@ export function trashCopy(t: Translate, platform?: string | null) {
       ? t("任务记录与交接文件将移入系统废纸篓（可随时找回），审计日志不受影响。")
       : t("任务记录与交接文件将移入系统回收站（可随时找回），审计日志不受影响。"),
     unmergedPatchNote: isMac
-      ? t("注意：该隔离副本尚有未合并改动。清理前会自动导出 unmerged-changes.patch 补丁随任务包一起移入系统废纸篓，以便事后找回。")
-      : t("注意：该隔离副本尚有未合并改动。清理前会自动导出 unmerged-changes.patch 补丁随任务包一起移入系统回收站，以便事后找回。"),
+      ? t("注意：该隔离副本尚有未合并改动。若仅含已跟踪 UTF-8 文本改动，清理前会自动导出 unmerged-changes.patch 补丁随任务包一起移入系统废纸篓；若含未跟踪、二进制或非 UTF-8 文件，将自动保留副本避免丢失内容。")
+      : t("注意：该隔离副本尚有未合并改动。若仅含已跟踪 UTF-8 文本改动，清理前会自动导出 unmerged-changes.patch 补丁随任务包一起移入系统回收站；若含未跟踪、二进制或非 UTF-8 文件，将自动保留副本避免丢失内容。"),
     confirmSpaceTitle: isMac
       ? t("将此已归档空间移至系统废纸篓？")
       : t("将此已归档空间移至系统回收站？"),

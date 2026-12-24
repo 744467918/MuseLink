@@ -1288,8 +1288,8 @@ test("choosing a model directly from the dropdown never starts a task and overri
     assert.ok((await choose.innerText()).includes(model || "CLI default"));
     await run.click();
     const expectedArgs = model
-      ? {taskId:"qa", tool:"codex", model, effort:"high"}
-      : {taskId:"qa", tool:"codex", model};
+      ? {taskId:"qa", tool:"codex", model, effort:"high", expectedChangeSeq:0}
+      : {taskId:"qa", tool:"codex", model, expectedChangeSeq:0};
     assert.deepEqual((await calls()).at(-1), {command:"run_agent_task_with_cli",args:expectedArgs});
     await page.getByText("Codex · saved-model", {exact:true}).waitFor();
   }
@@ -1329,7 +1329,7 @@ test("model dropdown searches local candidates, cancels cleanly, and switches to
   const bounds = await run.boundingBox();
   assert.ok(bounds.x + bounds.width <= 680 && bounds.y + bounds.height <= 500);
   await run.click();
-  assert.deepEqual((await calls()).at(-1), {command:"run_agent_task_with_cli",args:{taskId:"qa",tool:"claude",model:name}});
+  assert.deepEqual((await calls()).at(-1), {command:"run_agent_task_with_cli",args:{taskId:"qa",tool:"claude",model:name,expectedChangeSeq:0}});
 });
 
 test("task model summaries show configured, alias, MCP self-report, and Unknown for legacy tasks", async t => {
@@ -1468,7 +1468,7 @@ test("switching to a model that does not support the current effort clears incom
   await run.click();
   assert.deepEqual((await calls()).at(-1), {
     command: "run_agent_task_with_cli",
-    args: {taskId:"qa", tool:"codex", model:"gpt-6.3-astra"},
+    args: {taskId:"qa", tool:"codex", model:"gpt-6.3-astra", expectedChangeSeq:0},
   });
 
   // 2. DefaultEditor: selecting medium then switching to gpt-6.3-astra resets effort to CLI default
@@ -1585,4 +1585,130 @@ test("connect agent displays Codex Desktop detection source and toggles allowed 
     command: "set_agent_task_allowed_auto_tools",
     args: {tools:[]},
   });
+});
+
+test("connect agent blocks auto-run toggle when allow-list is empty and allows revoking unavailable checked tools", async t => {
+  const mixedTools = [
+    {tool:"codex", label:"Codex", available:false, source:"none"},
+    {tool:"claude", label:"Claude Code", available:true, source:"auto", executable:"C:\\bin\\claude.exe"},
+  ];
+  const {page, calls} = await setup(t, false, {
+    ...modelState,
+    view: "connect",
+    cli_runner: {
+      detected_tools: mixedTools,
+      allowed_auto_tools: ["codex"],
+      auto_run_enabled: false,
+      auto_run_tool: null,
+      permission_mode: "workspace_auto",
+      runs: [],
+    },
+  });
+
+  // P0-02: No available tool is allowed -> total switch is disabled and hint is shown.
+  const toggle = page.getByRole("switch", {name:"Auto-start tasks after confirmation"});
+  assert.equal(await toggle.isDisabled(), true);
+  await page.getByText("Select at least one available tool below before turning on automatic execution").waitFor();
+
+  // P1-04: Unavailable Codex is checked, so user CAN still click to revoke it.
+  const group = page.getByRole("group", {name:"Allowed auto-run tools"});
+  const codexBtn = group.getByRole("button", {name:"Codex", exact:true});
+  assert.equal(await codexBtn.isDisabled(), false);
+  await codexBtn.click();
+  assert.deepEqual((await calls()).at(-1), {
+    command: "set_agent_task_allowed_auto_tools",
+    args: {tools:[]},
+  });
+});
+
+test("unavailable targeted task disables direct run and targeted launch passes expectedChangeSeq", async t => {
+  const onlyClaude = [
+    {tool:"claude", label:"Claude Code", available:true, source:"auto", executable:"C:\\bin\\claude.exe"},
+    {tool:"codex", label:"Codex", available:false, source:"none"},
+  ];
+  const unavailableTargetTask = {
+    ...modelTask,
+    last_change_seq: 11,
+    target_worker: "codex",
+    effective_target_worker: "codex",
+    routing_generation: 0,
+    spec: {...modelTask.spec, target_worker: "codex"},
+  };
+  const {page, calls} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    cli_runner: {
+      detected_tools: onlyClaude,
+      allowed_auto_tools: ["claude"],
+      auto_run_enabled: false,
+      auto_run_tool: "claude",
+      permission_mode: "workspace_auto",
+      runs: [],
+    },
+    taskRows: [unavailableTargetTask],
+  });
+
+  // P1-05: Direct run button is disabled when targeted Codex is unavailable (no silent fallback to Claude).
+  const runBtn = page.getByRole("button", {name:"Run now"});
+  assert.equal(await runBtn.isDisabled(), true);
+
+  // Ready targeted task omits explicit tool override when unchanged and sends expectedChangeSeq (P1-06).
+  const readyClaudeTask = {
+    ...unavailableTargetTask,
+    last_change_seq: 12,
+    target_worker: "claude",
+    effective_target_worker: "claude",
+    spec: {...modelTask.spec, target_worker: "claude"},
+  };
+  const {page: page2, calls: calls2} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    cli_runner: {
+      detected_tools: onlyClaude,
+      allowed_auto_tools: ["claude"],
+      auto_run_enabled: false,
+      auto_run_tool: "claude",
+      permission_mode: "workspace_auto",
+      runs: [],
+    },
+    taskRows: [readyClaudeTask],
+  });
+  await page2.getByRole("button", {name:"Run now"}).click();
+  assert.deepEqual((await calls2()).at(-1), {
+    command: "run_agent_task_with_cli",
+    args: {taskId:"qa", model:undefined, expectedChangeSeq:12},
+  });
+});
+
+test("model search promotes existing exact ID over suffixed recent match and syncs Tab + ArrowDown + Enter focus", async t => {
+  const {page} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    cli_models: {
+      configured: {},
+      recent: {codex: ["gpt-6.3-astra"]},
+      available: {codex: ["gpt-6.3"]},
+      model_labels: {},
+      effort_options: {},
+    },
+    taskRows: [modelTask],
+  });
+  const choose = page.getByRole("button", {name:/Choose tool and model/});
+  await choose.click();
+  const search = page.getByRole("textbox", {name:"Search or enter a model ID"});
+  await search.fill("gpt-6.3");
+
+  const items = page.locator("[data-model-item]");
+  await items.first().waitFor();
+  // P1-10: Existing exact match `gpt-6.3` in available group is promoted ahead of `gpt-6.3-astra` in recent group.
+  assert.equal(await items.nth(0).innerText(), "gpt-6.3");
+  assert.equal(await items.nth(0).getAttribute("data-highlighted"), "true");
+  assert.equal(await items.nth(1).innerText(), "gpt-6.3-astra");
+
+  // P1-11: Tab into first model button, press ArrowDown, then press Enter -> picks second item consistently.
+  await search.press("Tab");
+  await page.keyboard.press("ArrowDown");
+  assert.equal(await items.nth(1).getAttribute("data-highlighted"), "true");
+  await page.keyboard.press("Enter");
+  assert.equal(await choose.getAttribute("aria-label"), "Choose tool and model · Codex · gpt-6.3-astra");
 });

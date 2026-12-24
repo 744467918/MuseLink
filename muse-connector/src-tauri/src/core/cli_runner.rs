@@ -485,7 +485,7 @@ fn push_protected_cli_path(raw: &str, protected: &mut Vec<PathBuf>, seen: &mut H
     }
 }
 
-/// 收集自定义 CLI 路径及其规范化真实目标路径（含符号链接/重解析目标与 Windows 长路径拼写），供 `AccessRuntime` 纳入动态写保护。
+/// 收集自定义 CLI 路径、Codex Desktop 固定候选路径及其规范化真实目标路径（含符号链接/重解析目标与 Windows 长路径拼写），供 `AccessRuntime` 纳入动态写保护。
 pub(crate) fn protected_cli_write_paths(
     custom_paths: &BTreeMap<LocalCliTool, String>,
 ) -> Vec<PathBuf> {
@@ -493,6 +493,11 @@ pub(crate) fn protected_cli_write_paths(
     let mut seen = HashSet::new();
     for raw in custom_paths.values() {
         push_protected_cli_path(raw, &mut protected, &mut seen);
+    }
+    for candidate in cli_adapters::codex_desktop_candidates() {
+        if let Some(raw) = candidate.to_str() {
+            push_protected_cli_path(raw, &mut protected, &mut seen);
+        }
     }
     protected
 }
@@ -839,25 +844,116 @@ fn desktop_probe(path: &Path) -> bool {
         .is_ok_and(|t| t.join().unwrap_or(false))
 }
 
-fn verified_desktop_cli(path: &Path, probe: &impl Fn(&Path) -> bool) -> bool {
-    type CachedCheck = (DesktopFingerprint, Arc<std::sync::OnceLock<bool>>);
-    static CACHE: std::sync::LazyLock<Mutex<HashMap<PathBuf, CachedCheck>>> =
+const DESKTOP_PROBE_FAIL_TTL: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+struct DesktopProbeState {
+    in_flight: bool,
+    result: Option<(bool, Instant)>,
+}
+
+struct DesktopProbeSlot {
+    state: Mutex<DesktopProbeState>,
+    done: std::sync::Condvar,
+}
+
+impl DesktopProbeSlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(DesktopProbeState::default()),
+            done: std::sync::Condvar::new(),
+        }
+    }
+}
+
+struct DesktopProbeInFlightGuard<'a> {
+    slot: &'a DesktopProbeSlot,
+    completed: bool,
+}
+
+impl Drop for DesktopProbeInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let mut st = self
+                .slot
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.in_flight = false;
+            self.slot.done.notify_all();
+        }
+    }
+}
+
+type DesktopProbeCache = HashMap<PathBuf, (DesktopFingerprint, Arc<DesktopProbeSlot>)>;
+
+fn desktop_probe_cache() -> &'static Mutex<DesktopProbeCache> {
+    static CACHE: std::sync::LazyLock<Mutex<DesktopProbeCache>> =
         std::sync::LazyLock::new(Mutex::default);
+    &CACHE
+}
+
+pub(crate) fn clear_failed_desktop_probe_cache() {
+    let mut cache = desktop_probe_cache().lock().unwrap();
+    cache.retain(|_, (_, slot)| {
+        let Ok(st) = slot.state.try_lock() else {
+            return true;
+        };
+        st.in_flight || matches!(st.result, Some((true, _)))
+    });
+}
+
+fn desktop_verify_failed_msg() -> String {
+    msg(
+        "Codex Desktop 内置 CLI 校验失败，请刷新检测或检查安装完整性",
+        "Codex Desktop CLI verification failed",
+        "Codex Desktop 内蔵 CLI の検証に失敗しました。再検出するかインストール状態を確認してください",
+        "Codex Desktop 내장 CLI 검증에 실패했습니다. 다시 감지하거나 설치 상태를 확인하세요",
+    )
+}
+
+fn verified_desktop_cli(path: &Path, probe: &impl Fn(&Path) -> bool) -> bool {
     let Some(key) = desktop_fingerprint(path) else {
         return false;
     };
-    // Concurrent refreshes share one probe, but no cache mutex covers I/O.
-    let check = {
-        let mut cache = CACHE.lock().unwrap();
+    // Concurrent refreshes share one probe, while failed probes expire after a short TTL
+    // and can be cleared immediately by explicit refreshes.
+    let slot = {
+        let mut cache = desktop_probe_cache().lock().unwrap();
         let entry = cache
             .entry(key.canonical.clone())
-            .or_insert_with(|| (key.clone(), Default::default()));
+            .or_insert_with(|| (key.clone(), Arc::new(DesktopProbeSlot::new())));
         if entry.0 != key {
-            *entry = (key.clone(), Default::default());
+            *entry = (key.clone(), Arc::new(DesktopProbeSlot::new()));
         }
         entry.1.clone()
     };
-    *check.get_or_init(|| probe(&key.canonical)) && desktop_fingerprint(path).as_ref() == Some(&key)
+    let ok = {
+        let mut st = slot.state.lock().unwrap();
+        while st.in_flight {
+            st = slot.done.wait(st).unwrap();
+        }
+        match st.result {
+            Some((true, _)) => true,
+            Some((false, at)) if at.elapsed() < DESKTOP_PROBE_FAIL_TTL => false,
+            _ => {
+                st.in_flight = true;
+                drop(st);
+                let mut reset = DesktopProbeInFlightGuard {
+                    slot: &slot,
+                    completed: false,
+                };
+                let ok = probe(&key.canonical);
+                let mut st = slot.state.lock().unwrap();
+                st.result = Some((ok, Instant::now()));
+                st.in_flight = false;
+                reset.completed = true;
+                slot.done.notify_all();
+                ok
+            }
+        }
+    };
+    ok && desktop_fingerprint(path).as_ref() == Some(&key)
 }
 
 fn probe_all_tools(custom_paths: &BTreeMap<LocalCliTool, String>) -> Vec<DetectedCliTool> {
@@ -1060,6 +1156,8 @@ type SecretProtectFn = Arc<dyn Fn(&str) + Send + Sync>;
 struct ResolvedCliTarget {
     executable: PathBuf,
     editor_settings_path: Option<PathBuf>,
+    desktop_fingerprint: Option<DesktopFingerprint>,
+    custom_paths_gen: u64,
 }
 
 struct ActiveRun {
@@ -1067,6 +1165,7 @@ struct ActiveRun {
 }
 
 type LocalDiagnostic = Arc<dyn Fn(&str) + Send + Sync>;
+type RunnerCallbackSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct AutoReservation {
@@ -1077,16 +1176,34 @@ struct AutoReservation {
 
 pub(crate) struct AutoDispatchReservation {
     inner: Arc<Mutex<RunnerInner>>,
+    on_released: RunnerCallbackSlot,
     task_id: String,
     entry: AutoReservation,
 }
 
 impl Drop for AutoDispatchReservation {
     fn drop(&mut self) {
-        let mut guard = self.inner.lock().unwrap();
-        // A cancelled reservation may already have a newer owner for this task.
-        if guard.reservations.get(&self.task_id) == Some(&self.entry) {
-            guard.reservations.remove(&self.task_id);
+        let released = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A cancelled reservation may already have a newer owner for this task.
+            if guard.reservations.get(&self.task_id) == Some(&self.entry) {
+                guard.reservations.remove(&self.task_id);
+                true
+            } else {
+                false
+            }
+        };
+        if released
+            && let Some(cb) = self
+                .on_released
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        {
+            cb();
         }
     }
 }
@@ -1115,6 +1232,7 @@ pub(crate) struct CliRunner {
     inner: Arc<Mutex<RunnerInner>>,
     on_change: Arc<dyn Fn() + Send + Sync>,
     on_finished: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    on_reservation_released: RunnerCallbackSlot,
     post_exit_check: Arc<Mutex<Option<PostExitCheckFn>>>,
     is_still_unclaimed: Arc<Mutex<Option<UnclaimedCheckFn>>>,
     protect_secret: Arc<Mutex<Option<SecretProtectFn>>>,
@@ -1146,6 +1264,7 @@ impl CliRunner {
             })),
             on_change,
             on_finished: Arc::new(Mutex::new(None)),
+            on_reservation_released: Arc::new(Mutex::new(None)),
             post_exit_check: Arc::new(Mutex::new(None)),
             is_still_unclaimed: Arc::new(Mutex::new(None)),
             protect_secret: Arc::new(Mutex::new(None)),
@@ -1158,6 +1277,10 @@ impl CliRunner {
 
     pub(crate) fn set_on_finished(&self, cb: Arc<dyn Fn() + Send + Sync>) {
         *self.on_finished.lock().unwrap() = Some(cb);
+    }
+
+    pub(crate) fn set_on_reservation_released(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.on_reservation_released.lock().unwrap() = Some(cb);
     }
 
     pub(crate) fn set_post_exit_check(&self, cb: PostExitCheckFn) {
@@ -1308,6 +1431,7 @@ impl CliRunner {
         guard.reservations.insert(task_id.to_owned(), entry);
         Ok(AutoDispatchReservation {
             inner: self.inner.clone(),
+            on_released: self.on_reservation_released.clone(),
             task_id: task_id.to_owned(),
             entry,
         })
@@ -1380,12 +1504,15 @@ impl CliRunner {
         probe_all_tools(paths)
     }
 
-    fn probe_tools_unlocked(&self, force_refresh: bool) -> Vec<DetectedCliTool> {
-        for attempt in 0..3 {
+    fn try_probe_tools_unlocked(
+        &self,
+        force_refresh: bool,
+    ) -> Result<(Vec<DetectedCliTool>, u64), String> {
+        for _attempt in 0..3 {
             let (paths, generation) = {
                 let guard = self.inner.lock().unwrap();
                 if !force_refresh && let Some(tools) = &guard.detected_cache {
-                    return tools.clone();
+                    return Ok((tools.clone(), guard.custom_paths_gen));
                 }
                 (guard.custom_paths.clone(), guard.custom_paths_gen)
             };
@@ -1393,13 +1520,26 @@ impl CliRunner {
             let mut guard = self.inner.lock().unwrap();
             if generation == guard.custom_paths_gen {
                 guard.detected_cache = Some(fresh.clone());
-                return fresh;
-            }
-            if attempt == 2 {
-                return fresh;
+                return Ok((fresh, generation));
             }
         }
-        unreachable!()
+        let guard = self.inner.lock().unwrap();
+        if let Some(cached) = &guard.detected_cache {
+            return Ok((cached.clone(), guard.custom_paths_gen));
+        }
+        Err(msg(
+            "CLI 配置正在更新，请稍后重试",
+            "CLI configuration changed while probing; retry",
+            "CLI 設定が更新中のため、少し待ってから再試行してください",
+            "CLI 설정이 업데이트 중입니다. 잠시 후 다시 시도하세요",
+        ))
+    }
+
+    fn probe_tools_unlocked(&self, force_refresh: bool) -> Vec<DetectedCliTool> {
+        match self.try_probe_tools_unlocked(force_refresh) {
+            Ok((tools, _)) => tools,
+            Err(_) => self.cached_detected_tools(),
+        }
     }
 
     pub(crate) fn cached_tools_for_paths(
@@ -1418,6 +1558,7 @@ impl CliRunner {
     }
 
     pub(crate) fn refresh_detected_tools(&self) -> Vec<DetectedCliTool> {
+        clear_failed_desktop_probe_cache();
         let tools = self.probe_tools_unlocked(true);
         self.invalidate_models();
         tools
@@ -1427,6 +1568,7 @@ impl CliRunner {
         &self,
         custom_paths: BTreeMap<LocalCliTool, String>,
     ) -> Vec<DetectedCliTool> {
+        clear_failed_desktop_probe_cache();
         let generation = {
             let mut guard = self.inner.lock().unwrap();
             guard.custom_paths_gen += 1;
@@ -1560,7 +1702,7 @@ impl CliRunner {
     }
 
     fn resolve_executable_for_tool(&self, tool: LocalCliTool) -> Result<ResolvedCliTarget, String> {
-        let detected = self.detected_tools();
+        let (detected, custom_paths_gen) = self.try_probe_tools_unlocked(false)?;
         let item = detected
             .into_iter()
             .find(|item| item.tool == tool)
@@ -1578,6 +1720,8 @@ impl CliRunner {
                 Ok(ResolvedCliTarget {
                     executable: validate_custom_cli_path(raw)?,
                     editor_settings_path: None,
+                    desktop_fingerprint: None,
+                    custom_paths_gen,
                 })
             }
             DetectedCliSource::DesktopApp => {
@@ -1585,10 +1729,13 @@ impl CliRunner {
                     .executable
                     .map(PathBuf::from)
                     .filter(|path| verified_desktop_cli(path, &desktop_probe))
-                    .ok_or_else(|| "Codex Desktop CLI verification failed".to_owned())?;
+                    .ok_or_else(desktop_verify_failed_msg)?;
+                let fp = desktop_fingerprint(&executable).ok_or_else(desktop_verify_failed_msg)?;
                 Ok(ResolvedCliTarget {
                     executable,
                     editor_settings_path: None,
+                    desktop_fingerprint: Some(fp),
+                    custom_paths_gen,
                 })
             }
             DetectedCliSource::EditorPlugin => {
@@ -1598,6 +1745,8 @@ impl CliRunner {
                 Ok(ResolvedCliTarget {
                     executable,
                     editor_settings_path: item.editor_settings_path,
+                    desktop_fingerprint: None,
+                    custom_paths_gen,
                 })
             }
             _ => {
@@ -1607,6 +1756,8 @@ impl CliRunner {
                 Ok(ResolvedCliTarget {
                     executable,
                     editor_settings_path: None,
+                    desktop_fingerprint: None,
+                    custom_paths_gen,
                 })
             }
         }
@@ -1710,20 +1861,26 @@ impl CliRunner {
         } else {
             self.auth_cooldown_until.lock().unwrap().remove(&tool);
         }
-        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
         {
             let mut guard = self.inner.lock().unwrap();
             if guard.reservations.get(&task_id) != Some(&reservation.entry) {
                 return Err(AutoStartError::AlreadyActive);
             }
+            if guard.custom_paths_gen != target.custom_paths_gen {
+                return Err(AutoStartError::RouteChanged);
+            }
+            if let Some(tools) = guard.detected_cache.as_ref()
+                && !tools.iter().any(|d| {
+                    d.tool == tool
+                        && d.available
+                        && d.executable.as_deref().map(Path::new) == Some(&target.executable)
+                })
+            {
+                return Err(AutoStartError::RouteChanged);
+            }
             if let Some(change_seq) = auto_dispatch {
-                if !guard.detected_cache.as_ref().is_some_and(|tools| {
-                    tools.iter().any(|d| {
-                        d.tool == tool
-                            && d.available
-                            && d.executable.as_deref().map(Path::new) == Some(&target.executable)
-                    })
-                }) {
+                if guard.detected_cache.is_none() {
                     return Err(AutoStartError::RouteChanged);
                 }
                 if guard
@@ -1798,7 +1955,72 @@ impl CliRunner {
         }
 
         let execution = Execution::new(tool, selection, &cwd, &extra_env, &invocation.args);
-        record_local_execution(&ledger, &inner, &task_id, execution.clone());
+        if let Err(err) = record_local_execution(&ledger, &inner, &task_id, execution.clone()) {
+            {
+                let mut guard = inner.lock().unwrap();
+                guard.active.remove(&task_id);
+                if let Some(change_seq) = auto_dispatch {
+                    guard.auto_dispatched.remove(&(task_id.clone(), change_seq));
+                    if guard.auto_preflight_failures.len() > 512 {
+                        guard.auto_preflight_failures.clear();
+                    }
+                    let count = guard
+                        .auto_preflight_failures
+                        .entry((task_id.clone(), change_seq))
+                        .or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+                let now = now_iso();
+                Self::insert_run_view(
+                    &mut guard,
+                    &task_id,
+                    CliRunView {
+                        task_id: task_id.clone(),
+                        tool,
+                        state: "failed",
+                        started_at: view.started_at.clone(),
+                        finished_at: Some(now),
+                        exit_code: None,
+                        output_tail: None,
+                        error: Some(err.clone()),
+                    },
+                );
+            }
+            (on_change)();
+            if let Some(cb) = self.on_reservation_released.lock().unwrap().clone() {
+                cb();
+            }
+            return Err(AutoStartError::Failed(err));
+        }
+
+        if cancel_rx.try_recv().is_ok() {
+            finish_run(
+                &ledger,
+                execution,
+                &inner,
+                &on_change,
+                &on_finished,
+                &task_id,
+                "stopped",
+                None,
+                None,
+                Some("stopped by user".to_owned()),
+            );
+            let stopped = inner
+                .lock()
+                .unwrap()
+                .runs
+                .get(&task_id)
+                .cloned()
+                .unwrap_or(CliRunView {
+                    state: "stopped",
+                    finished_at: Some(now_iso()),
+                    error: Some("stopped by user".to_owned()),
+                    ..view
+                });
+            return Ok(stopped);
+        }
+
         let prompt = if ledger.strong_count() > 0 {
             format!(
                 "{prompt}\n- Include cli_run_id \"{}\" in muselink_claim_task for this launch.",
@@ -1807,6 +2029,7 @@ impl CliRunner {
         } else {
             prompt
         };
+        let expected_desktop_fp = target.desktop_fingerprint;
         tauri::async_runtime::spawn(async move {
             run_managed_cli(
                 ledger,
@@ -1820,6 +2043,7 @@ impl CliRunner {
                 task_id,
                 tool,
                 invocation,
+                expected_desktop_fp,
                 extra_env,
                 sensitive_values,
                 cwd,
@@ -1902,9 +2126,14 @@ impl CliRunner {
                 "a local CLI run is already active for this task".to_owned()
             }
             AutoStartError::Failed(msg) => msg,
+            AutoStartError::RouteChanged => msg(
+                "任务状态或 CLI 配置已变更，请刷新后重试",
+                "Task or CLI configuration changed; refresh and retry",
+                "タスクまたは CLI 設定が変更されました。更新してから再試行してください",
+                "작업 또는 CLI 설정이 변경되었습니다. 새로고침 후 다시 시도하세요",
+            ),
             AutoStartError::AtCapacity
             | AutoStartError::ToolCooldown(_)
-            | AutoStartError::RouteChanged
             | AutoStartError::AlreadyDispatched
             | AutoStartError::RetryExhausted => "unable to start local CLI run".to_owned(),
         })
@@ -2060,6 +2289,7 @@ async fn run_managed_cli(
     task_id: String,
     tool: LocalCliTool,
     invocation: CliInvocation,
+    expected_desktop_fp: Option<DesktopFingerprint>,
     extra_env: Vec<(String, String)>,
     sensitive_values: Vec<String>,
     cwd: PathBuf,
@@ -2068,6 +2298,38 @@ async fn run_managed_cli(
     pre_claim_timeout: Duration,
     mut cancel_rx: oneshot::Receiver<()>,
 ) {
+    if cancel_rx.try_recv().is_ok() {
+        finish_run(
+            &ledger,
+            execution,
+            &inner,
+            &on_change,
+            &on_finished,
+            &task_id,
+            "stopped",
+            None,
+            None,
+            Some("stopped by user".to_owned()),
+        );
+        return;
+    }
+    if let Some(expected_fp) = expected_desktop_fp
+        && desktop_fingerprint(Path::new(&invocation.program)).as_ref() != Some(&expected_fp)
+    {
+        finish_run(
+            &ledger,
+            execution,
+            &inner,
+            &on_change,
+            &on_finished,
+            &task_id,
+            "failed",
+            None,
+            None,
+            Some(desktop_verify_failed_msg()),
+        );
+        return;
+    }
     let started_instant = Instant::now();
     let mut cmd = tokio::process::Command::new(&invocation.program);
     apply_invocation_to_command(&mut cmd, &invocation);
@@ -2179,20 +2441,26 @@ async fn run_managed_cli(
     let total_deadline = tokio::time::Instant::now() + run_timeout;
 
     if let Some(mut stdin) = child.stdin.take() {
-        let write_prompt = async {
-            let _ = stdin.write_all(prompt.as_bytes()).await;
-            let _ = stdin.write_all(b"\n").await;
-            let _ = stdin.shutdown().await;
-        };
-        tokio::select! {
-            _ = write_prompt => {}
-            _ = &mut cancel_rx => {
-                stopped_by_user = true;
-                drop(stdin);
-            }
-            _ = tokio::time::sleep_until(total_deadline) => {
-                timed_out_reason = Some((false, run_timeout));
-                drop(stdin);
+        if cancel_rx.try_recv().is_ok() {
+            stopped_by_user = true;
+            drop(stdin);
+        } else {
+            let write_prompt = async {
+                let _ = stdin.write_all(prompt.as_bytes()).await;
+                let _ = stdin.write_all(b"\n").await;
+                let _ = stdin.shutdown().await;
+            };
+            tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    stopped_by_user = true;
+                    drop(stdin);
+                }
+                _ = tokio::time::sleep_until(total_deadline) => {
+                    timed_out_reason = Some((false, run_timeout));
+                    drop(stdin);
+                }
+                _ = write_prompt => {}
             }
         }
     }
@@ -2407,7 +2675,7 @@ fn record_local_execution(
     inner: &Mutex<RunnerInner>,
     task_id: &str,
     execution: Execution,
-) {
+) -> Result<(), String> {
     if let Some(runtime) = ledger.upgrade()
         && let Err(summary) = runtime.record_execution(task_id, execution)
     {
@@ -2415,7 +2683,9 @@ fn record_local_execution(
         if let Some(log) = diagnostic {
             log(&summary);
         }
+        return Err(summary);
     }
+    Ok(())
 }
 
 fn finish_run(
@@ -2432,7 +2702,7 @@ fn finish_run(
 ) {
     execution.finished_at = Some(now_iso());
     execution.outcome = state.into();
-    record_local_execution(ledger, inner, task_id, execution);
+    let _ = record_local_execution(ledger, inner, task_id, execution);
     {
         let mut guard = inner.lock().unwrap();
         guard.active.remove(task_id);
@@ -3915,6 +4185,294 @@ mod tests {
             .expect("B cache must remain intact");
         assert_eq!(cached.len(), 1);
         assert_eq!(cached[0].id, "gemini-beta");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p4_desktop_candidates_protected_before_probe_and_failed_probe_recovers_on_refresh() {
+        // P0-04: fixed Codex Desktop candidates are write-protected even before first probe.
+        let candidates = cli_adapters::codex_desktop_candidates();
+        if !candidates.is_empty() {
+            let protected = protected_cli_write_paths(&BTreeMap::new());
+            for cand in &candidates {
+                assert!(
+                    protected.contains(cand),
+                    "expected desktop candidate {:?} in pre-probe write protection",
+                    cand
+                );
+            }
+        }
+
+        // P1-12: failed probe can recover immediately after explicit refresh cache clear,
+        // and concurrent probes for the same fingerprint deduplicate to one call.
+        let base = std::env::temp_dir().join(format!(
+            "muse-p4-desktop-retry-{}",
+            crate::core::token::generate()
+        ));
+        let path = p2_desktop_binary(&base, "retry");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fail_first = {
+            let calls = calls.clone();
+            move |_: &Path| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                false
+            }
+        };
+        assert!(!verified_desktop_cli(&path, &fail_first));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // Short-TTL caches failure before refresh.
+        assert!(!verified_desktop_cli(&path, &fail_first));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Clearing failed cache (as done by refresh_detected_tools) allows immediate recovery.
+        clear_failed_desktop_probe_cache();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let ok_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let path_a = path.clone();
+        let path_b = path.clone();
+        let calls_a = ok_calls.clone();
+        let calls_b = ok_calls.clone();
+        let b_a = barrier.clone();
+        let b_b = barrier.clone();
+        let t1 = std::thread::spawn(move || {
+            b_a.wait();
+            verified_desktop_cli(&path_a, &|_| {
+                calls_a.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(60));
+                true
+            })
+        });
+        let t2 = std::thread::spawn(move || {
+            b_b.wait();
+            verified_desktop_cli(&path_b, &|_| {
+                calls_b.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(60));
+                true
+            })
+        });
+        assert!(t1.join().unwrap());
+        assert!(t2.join().unwrap());
+        assert_eq!(
+            ok_calls.load(Ordering::SeqCst),
+            1,
+            "concurrent verification of the same desktop fingerprint must deduplicate"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn p4_triple_config_drift_never_returns_stale_probe() {
+        let mut runner = CliRunner::new(BTreeMap::new(), Arc::new(|| {}));
+        let inner = runner.inner.clone();
+        runner.before_probe = Some(Arc::new(move || {
+            let mut guard = inner.lock().unwrap();
+            guard.custom_paths_gen += 1;
+            guard.detected_cache = None;
+        }));
+        assert!(
+            runner.try_probe_tools_unlocked(true).is_err(),
+            "exhausting retries under concurrent config drift must fail rather than return stale probe"
+        );
+    }
+
+    #[tokio::test]
+    async fn p4_stop_during_execution_save_and_save_failure_never_spawn_process() {
+        use crate::core::access_runtime::AccessRuntime;
+        use crate::core::agent_tasks::{AgentTaskRuntime, WorkspaceMode};
+        use crate::core::agent_tokens::{AgentPrincipal, AgentTaskInboxMode, AgentTokenScopes};
+        use crate::profile::{ProfileKind, RuntimeProfile};
+
+        let base = std::env::temp_dir().join(format!(
+            "muse-p4-stop-spawn-{}",
+            crate::core::token::generate()
+        ));
+        let home = base.join("home");
+        let work = base.join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let spawned_marker = base.join("spawned.flag");
+        let mock_cli = write_test_script(
+            &base,
+            "mock-claude",
+            &format!(
+                "@echo off\r\necho spawned > \"{}\"\r\nexit /b 0\r\n",
+                spawned_marker.display()
+            ),
+            &format!(
+                "#!/bin/sh\necho spawned > \"{}\"\nexit 0\n",
+                spawned_marker.display()
+            ),
+        );
+
+        let profile = RuntimeProfile {
+            home: home.clone(),
+            kind: ProfileKind::Development,
+            onboarding_qa: false,
+        };
+        let (access, _) = AccessRuntime::open(&profile);
+        let runtime = AgentTaskRuntime::new(
+            &home,
+            true,
+            WorkspaceMode::Inplace,
+            AgentTaskInboxMode::NotifyDirect,
+            access,
+        );
+        let runner = Arc::new(CliRunner::new(
+            BTreeMap::from([(
+                LocalCliTool::Claude,
+                mock_cli.to_string_lossy().into_owned(),
+            )]),
+            Arc::new(|| {}),
+        ));
+        let _ = runner.detected_tools();
+
+        // Create tasks so record_execution actually runs save_task_meta.
+        let policy = crate::core::access::AccessPolicy {
+            mode: crate::core::access::ScopeMode::Folders,
+            roots: [("work".into(), work.clone())].into(),
+            read: crate::core::access::GrantScope::Folders,
+            write: crate::core::access::GrantScope::Folders,
+            search: crate::core::access::GrantScope::Folders,
+            ..Default::default()
+        };
+        runtime.access_for_test().save(policy, false).unwrap();
+        let principal = AgentPrincipal {
+            token_id: "tok_stop".into(),
+            muse_name: Some("Muse".into()),
+            previous_muse_name: None,
+            note: String::new(),
+            token_hint: "mfa_test".into(),
+            scopes: AgentTokenScopes {
+                search: true,
+                read: true,
+                write: true,
+                exec: false,
+                agent_tasks: true,
+            },
+            agent_task_inbox_mode: AgentTaskInboxMode::NotifyDirect,
+            roots: None,
+        };
+        let (_, fail_created) = runtime
+            .submit_task(
+                &principal,
+                crate::core::agent_tasks::AgentTaskSubmitRequest {
+                    target_worker: Some("claude".into()),
+                    title: "Save fail task".into(),
+                    goal: "Ensure failed execution save aborts launch before spawn".into(),
+                    root: "work".into(),
+                    cwd: String::new(),
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["none".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::Inplace),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(300),
+                    max_revisions: Some(1),
+                    idempotency_key: "idem-p4-save-fail".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        // Replace the task directory with a regular file so save_task_meta fails deterministically.
+        let fail_dir = runtime.task_dir_for_test(&fail_created.task_id);
+        std::fs::remove_dir_all(&fail_dir).unwrap();
+        std::fs::write(&fail_dir, b"block-meta-save").unwrap();
+
+        // Case B (P1-08): record_execution fails on disk save -> must abort launch,
+        // never spawn process, free active slot, and not lock auto_dispatched.
+        let res = runner
+            .reserve_auto_dispatch(&fail_created.task_id, LocalCliTool::Claude, 0, 1, 2)
+            .unwrap();
+        let err = runner.start_auto_selected(
+            Selection::default(),
+            Arc::downgrade(&runtime),
+            res,
+            1,
+            || Ok(()),
+            work.clone(),
+            "hello".into(),
+            CliPermissionMode::WorkspaceAuto,
+            Duration::from_secs(30),
+        );
+        assert!(matches!(err, Err(AutoStartError::Failed(_))));
+        assert_eq!(runner.active_count(), 0);
+        assert!(
+            !runner
+                .inner
+                .lock()
+                .unwrap()
+                .auto_dispatched
+                .contains(&(fail_created.task_id.clone(), 1))
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !spawned_marker.exists(),
+            "failed execution record save must never spawn CLI process"
+        );
+
+        // Case A (P1-07): stop_run issued while record_execution is saving must abort before spawn.
+        let (tx_stopped, rx_stopped) = std::sync::mpsc::channel();
+        let runner_for_hook = runner.clone();
+        let (_, created) = runtime
+            .submit_task(
+                &principal,
+                crate::core::agent_tasks::AgentTaskSubmitRequest {
+                    target_worker: Some("claude".into()),
+                    title: "Stop before spawn".into(),
+                    goal: "Ensure stop_run cancels launch before child spawn".into(),
+                    root: "work".into(),
+                    cwd: String::new(),
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["none".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::Inplace),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(300),
+                    max_revisions: Some(1),
+                    idempotency_key: "idem-p4-stop-spawn".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        let task_id_hook = created.task_id.clone();
+        runtime.set_before_execution_save_hook_for_test(Box::new(move || {
+            let stopped = runner_for_hook.stop_run(&task_id_hook);
+            let _ = tx_stopped.send(stopped);
+        }));
+        let res2 = runner
+            .reserve_manual(&created.task_id, LocalCliTool::Claude, 0)
+            .unwrap();
+        let view = runner
+            .start_selected(
+                Selection::default(),
+                Arc::downgrade(&runtime),
+                res2,
+                || Ok(()),
+                work,
+                "hello".into(),
+                CliPermissionMode::WorkspaceAuto,
+                Duration::from_secs(30),
+            )
+            .unwrap();
+        assert!(rx_stopped.recv_timeout(Duration::from_secs(2)).unwrap());
+        assert_eq!(view.state, "stopped");
+        assert_eq!(runner.active_count(), 0);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !spawned_marker.exists(),
+            "stopped launch must never spawn CLI process"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

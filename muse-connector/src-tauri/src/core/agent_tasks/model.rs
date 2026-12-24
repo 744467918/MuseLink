@@ -466,6 +466,9 @@ pub struct GitBaseline {
     /// 主仓库初始脏文件快照（仅托管隔离副本模式采集），用于交付时检测主目录意外写入。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_preexisting_dirty_files: Option<Vec<String>>,
+    /// 若基线采集过程中短 HEAD 或脏文件检查失败，标记为 `Some(false)`，防止后续误判为“完整、无变更”。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_complete: Option<bool>,
     pub captured_at: String,
 }
 

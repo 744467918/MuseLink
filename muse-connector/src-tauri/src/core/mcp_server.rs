@@ -614,13 +614,13 @@ fn dispatch_tool(tasks: &AgentTaskRuntime, name: &str, args: Value) -> Result<Va
                 identity_source: "self_reported".to_owned(),
             };
             let ext_wt = args.get("external_worktree_path").and_then(Value::as_str);
+            let cli_run_id = match args.get("cli_run_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if !s.trim().is_empty() => Some(s.as_str()),
+                _ => return Err("cli_run_id must be a non-empty string".to_owned()),
+            };
             let payload = tasks
-                .claim_with_run(
-                    task_id,
-                    worker,
-                    ext_wt,
-                    args.get("cli_run_id").and_then(Value::as_str),
-                )
+                .claim_with_run(task_id, worker, ext_wt, cli_run_id)
                 .map_err(map_task_err)?;
             serde_json::to_value(payload).map_err(|e| e.to_string())
         }
@@ -1961,6 +1961,41 @@ mod tests {
         )
         .await;
         assert_eq!(ok_null["status"], "queued");
+
+        // P2-01: muselink_claim_task rejects invalid cli_run_id types or blank strings, while allowing null.
+        for bad_run_id in [json!(123), json!({}), json!("   ")] {
+            let err_claim = send_raw(
+                18,
+                "muselink_claim_task",
+                json!({
+                    "task_id": t2.task_id,
+                    "worker_kind": "claude-code",
+                    "worker_id": "mcp-val-w1",
+                    "cli_run_id": bad_run_id
+                }),
+            )
+            .await;
+            assert!(
+                err_claim["result"]["isError"].as_bool().unwrap_or(false),
+                "expected invalid cli_run_id to be rejected: {err_claim}"
+            );
+            assert_eq!(
+                rt.get_task_detail(&t2.task_id).unwrap().status,
+                AgentTaskStatus::Queued
+            );
+        }
+        let ok_null_claim = call(
+            19,
+            "muselink_claim_task",
+            json!({
+                "task_id": t2.task_id,
+                "worker_kind": "claude-code",
+                "worker_id": "mcp-val-w1",
+                "cli_run_id": null
+            }),
+        )
+        .await;
+        assert_eq!(ok_null_claim["status"], "running");
 
         let _ = std::fs::remove_dir_all(&base);
     }

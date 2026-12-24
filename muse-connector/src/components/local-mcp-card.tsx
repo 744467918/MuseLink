@@ -309,6 +309,7 @@ export function LocalMcpPage({
   const autoRunTool: LocalCliTool | null = cliRunner?.auto_run_tool ?? null;
   const allowedAutoTools: LocalCliTool[] = cliRunner?.allowed_auto_tools ?? [];
   const allowedAutoToolSet = new Set<LocalCliTool>(allowedAutoTools);
+  const hasAvailableAllowedTool = availableCliTools.some((item) => allowedAutoToolSet.has(item.tool));
   const cliPermissionMode: CliPermissionMode = cliRunner?.permission_mode ?? "workspace_auto";
   const isWindows = snapshot.platform === "windows";
   const hasBrokenCustomCliPath = detectedCliTools.some((item) => Boolean(item.custom_path_error));
@@ -968,16 +969,17 @@ export function LocalMcpPage({
                       id="agent-task-auto-run"
                       aria-label={t("任务确认后自动开始执行")}
                       checked={autoRunEnabled}
-                      disabled={busy || (!autoRunEnabled && availableCliTools.length === 0)}
+                      disabled={busy || (!autoRunEnabled && !hasAvailableAllowedTool)}
                       onCheckedChange={(checked) => {
-                        const fallbackTool =
-                          checked && !autoRunTool && allowedAutoTools.length === 0
-                            ? (availableCliTools[0]?.tool ?? null)
-                            : autoRunTool;
-                        updateCliSettings(checked, fallbackTool, cliPermissionMode);
+                        updateCliSettings(checked, autoRunTool, cliPermissionMode);
                       }}
                     />
                   </div>
+                  {!autoRunEnabled && availableCliTools.length > 0 && !hasAvailableAllowedTool ? (
+                    <p className="text-xs leading-[18px] text-status-warning">
+                      {t("请先在下方勾选至少一个可用工具，再开启自动执行")}
+                    </p>
+                  ) : null}
 
                   <div className="flex flex-col gap-2 rounded-lg border border-border/80 bg-muted/20 px-3 py-2 text-xs">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1234,7 +1236,7 @@ export function LocalMcpPage({
                     ) : null}
                   </div>
 
-                  {availableCliTools.length > 0 ? (
+                  {availableCliTools.length > 0 || allowedAutoTools.length > 0 ? (
                     <div className="flex flex-col gap-3 pt-0.5">
                       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
                         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -1252,7 +1254,7 @@ export function LocalMcpPage({
                         >
                           {detectedCliTools.map((item) => {
                             const checked = allowedAutoToolSet.has(item.tool);
-                            const disabled = busy || !item.available;
+                            const disabled = busy || (!checked && !item.available);
                             return (
                               <button
                                 key={item.tool}
@@ -1283,6 +1285,11 @@ export function LocalMcpPage({
                           <p className="text-xs leading-[18px] text-muted-foreground">
                             {t("任务未指定执行工具时优先使用的本机命令行工具；也可设为仅按任务指定执行。")}
                           </p>
+                          {autoRunTool && !allowedAutoToolSet.has(autoRunTool) ? (
+                            <p className="text-[11px] leading-snug text-status-warning">
+                              {t("当前默认工具未勾选允许自动执行，未定向任务将保持排队等待")}
+                            </p>
+                          ) : null}
                         </div>
                         <Select
                           value={autoRunTool ?? "__none__"}
@@ -1311,12 +1318,14 @@ export function LocalMcpPage({
                         </Select>
                       </div>
 
-                      <ModelDefaults
-                        bridge={bridge}
-                        tools={availableCliTools}
-                        primary={autoRunTool ?? availableCliTools[0]?.tool ?? null}
-                        refresh={modelRefresh}
-                      />
+                      {availableCliTools.length > 0 ? (
+                        <ModelDefaults
+                          bridge={bridge}
+                          tools={availableCliTools}
+                          primary={autoRunTool ?? availableCliTools[0]?.tool ?? null}
+                          refresh={modelRefresh}
+                        />
+                      ) : null}
 
                       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
                         <div className="flex min-w-0 flex-1 flex-col gap-0.5">

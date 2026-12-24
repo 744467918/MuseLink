@@ -284,6 +284,7 @@ function ModelListPanel({
     text: string;
     sub?: string;
     group?: string;
+    groupName?: string;
     isCustom?: boolean;
   };
   const matchedOptions: ModelOption[] = [];
@@ -294,7 +295,6 @@ function ModelListPanel({
   const seen = new Set<string>();
   const qLower = query.toLowerCase();
   function add(group: string, names: string[]) {
-    let first = true;
     for (const id of names) {
       const pretty = labelMap[id];
       const matches =
@@ -306,33 +306,49 @@ function ModelListPanel({
         id,
         text: tool === "antigravity" && pretty ? pretty : id,
         sub: tool === "antigravity" && pretty ? id : undefined,
-        group: first ? group : undefined,
+        groupName: group,
       });
-      first = false;
     }
   }
   add(t("最近使用"), recent);
   if (config) add(t("本机配置"), [config]);
   add(t("可用模型"), available);
   if (value) add(t("指定模型"), [value]);
+  if (query) {
+    const exactIdx = matchedOptions.findIndex((opt) => opt.id === query);
+    const ciExactIdx =
+      exactIdx >= 0
+        ? exactIdx
+        : matchedOptions.findIndex((opt) => opt.id?.toLowerCase() === qLower);
+    if (ciExactIdx > 0) {
+      const [exactItem] = matchedOptions.splice(ciExactIdx, 1);
+      matchedOptions.unshift(exactItem);
+    }
+  }
   const hasExactMatch = seen.has(query);
   const customOption: ModelOption | null =
     customAllowed && !hasExactMatch
       ? {
           id: query,
           text: t("使用「{0}」", query),
-          group: t("自定义模型 ID 或名称"),
+          groupName: t("自定义模型 ID 或名称"),
           isCustom: true,
         }
       : null;
   // Promote exact custom IDs containing structural delimiters (e.g. `gemini-4-neon`
   // when `gemini-4-neon-high` also exists) so Enter picks the typed ID instead of a suffixed match.
   const promoteCustom = Boolean(customOption && /[-./:]/.test(query));
-  const options = customOption
+  const rawOptions = customOption
     ? promoteCustom
       ? [customOption, ...matchedOptions]
       : [...matchedOptions, customOption]
     : matchedOptions;
+  let lastGroup: string | undefined;
+  const options = rawOptions.map((opt) => {
+    const showGroup = opt.groupName && opt.groupName !== lastGroup ? opt.groupName : undefined;
+    lastGroup = opt.groupName;
+    return { ...opt, group: showGroup };
+  });
 
   const safeHighlight =
     options.length > 0 ? Math.min(Math.max(highlightedIndex, 0), options.length - 1) : -1;
@@ -349,8 +365,8 @@ function ModelListPanel({
     item?.scrollIntoView({ block: "nearest" });
   }, [safeHighlight, options.length]);
 
-  const docked = Boolean((tools && tools.length > 1 && onSelectTool) || onSelectEffort);
   const overrideAssigned = Boolean(assignedTool && tool !== assignedTool);
+  const docked = Boolean((tools && tools.length > 1 && onSelectTool) || onSelectEffort || overrideAssigned);
 
   return (
     <div
@@ -359,6 +375,23 @@ function ModelListPanel({
         if (e.nativeEvent.isComposing || !["ArrowDown", "ArrowUp"].includes(e.key)) return;
         if (!options.length) return;
         e.preventDefault();
+        const targetEl = e.target as HTMLElement | null;
+        if (targetEl?.matches?.("[data-model-item]")) {
+          const items = Array.from(
+            listRef.current?.querySelectorAll<HTMLElement>("[data-model-item]") ?? [],
+          );
+          if (!items.length) return;
+          const focusedIdx = items.indexOf(targetEl);
+          const cur = focusedIdx >= 0 ? focusedIdx : safeHighlight;
+          const nextIdx =
+            e.key === "ArrowDown"
+              ? (cur + 1) % items.length
+              : (cur - 1 + items.length) % items.length;
+          setHighlightActive(true);
+          setHighlightedIndex(nextIdx);
+          items[nextIdx]?.focus();
+          return;
+        }
         setHighlightActive(true);
         setHighlightedIndex((prev) => {
           const cur = Math.min(Math.max(prev, 0), options.length - 1);
@@ -415,6 +448,22 @@ function ModelListPanel({
             </p>
           ) : null}
         </div>
+      ) : overrideAssigned && assignedTool ? (
+        <div className="shrink-0 border-b border-border/60 bg-muted/20 p-2">
+          <p
+            role="status"
+            className="flex items-center gap-1.5 rounded-md bg-banner-sandbox-bg/40 px-2 py-1 text-[11px] leading-snug text-status-warning"
+          >
+            <AlertTriangle className="size-3 shrink-0" />
+            <span>
+              {t(
+                "此次执行将改派给 {0}，覆盖原定的 {1}",
+                cliToolMeta(tool).label,
+                cliToolMeta(assignedTool).label,
+              )}
+            </span>
+          </p>
+        </div>
       ) : null}
 
       <div
@@ -465,6 +514,10 @@ function ModelListPanel({
                   data-model-item=""
                   data-highlighted={isHighlighted ? "true" : undefined}
                   aria-pressed={isSelected}
+                  onFocus={() => {
+                    setHighlightedIndex(index);
+                    setHighlightActive(true);
+                  }}
                   onMouseEnter={() => {
                     setHighlightedIndex(index);
                     setHighlightActive(true);
@@ -691,11 +744,9 @@ export function LaunchModelPopover({
   const models = useModels(refreshTick);
 
   useEffect(() => {
-    if (!open) {
-      setDraftTool(choice.tool);
-      setDraftEffort(choice.effort);
-    }
-  }, [choice.tool, choice.effort, open]);
+    setDraftTool(choice.tool);
+    setDraftEffort(choice.effort);
+  }, [choice.tool, choice.effort, assignedTool]);
 
   const toolMeta = cliToolMeta(choice.tool);
   const effectiveModel = choice.model !== undefined ? choice.model || undefined : saved[choice.tool];
