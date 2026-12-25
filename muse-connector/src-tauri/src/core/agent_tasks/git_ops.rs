@@ -31,7 +31,7 @@ const SENSITIVE_FILENAMES: &[&str] = &[
 
 const OUTPUT_LIMIT: usize = 2 * 1024 * 1024;
 const PATCH_LIMIT: usize = 8 * 1024 * 1024;
-pub const INCOMPLETE_EVIDENCE_WARNING: &str = "Git evidence collection was incomplete (command failed, timed out, or encountered non-UTF-8 paths); verify repository changes manually before accepting";
+pub const INCOMPLETE_EVIDENCE_WARNING: &str = "Git evidence collection was incomplete (command failed, timed out, exceeded a limit, or encountered non-UTF-8 paths); verify repository changes manually before accepting";
 
 fn mark_evidence_incomplete(evidence: &mut GitEvidence) {
     evidence.collection_complete = false;
@@ -736,6 +736,8 @@ pub fn collect_git_evidence(
     let Some(_) = deadline.text(effective_cwd, &["rev-parse", "--show-toplevel"]) else {
         return GitEvidence {
             git_available: false,
+            evidence_complete: Some(false),
+            drift_warnings: vec![INCOMPLETE_EVIDENCE_WARNING.to_owned()],
             workspace_mode,
             ..Default::default()
         };
@@ -786,24 +788,37 @@ pub fn collect_git_evidence(
     let mut committed_files = BTreeSet::new();
     let mut diff_stat_parts = Vec::new();
 
-    if let Some(base) = baseline.base_commit.as_deref() {
-        let range = format!("{base}..HEAD");
+    let range = baseline
+        .base_commit
+        .as_ref()
+        .map(|base| format!("{base}..HEAD"));
+    let first_commit = baseline.started_unborn && unborn == Some(false);
+    if let Some(revs) = range.as_deref().or(first_commit.then_some("HEAD")) {
+        // Read a sentinel row to distinguish exactly 32 commits from a truncated list.
         if let Ok(log_out) = deadline.cmd(
             effective_cwd,
-            &["log", "--format=%h%x09%s", "--max-count=32", &range],
+            &["log", "--format=%h%x09%s", "--max-count=33", revs],
         ) && log_out.status.success()
         {
             for line in String::from_utf8_lossy(&log_out.stdout).lines() {
+                if new_commits.len() == 32 {
+                    collection_complete = false;
+                    break;
+                }
                 if let Some((hash, subject)) = line.split_once('\t') {
                     new_commits.push(CommitInfo {
                         hash: hash.trim().to_owned(),
                         subject: subject.trim().to_owned(),
                     });
+                } else {
+                    collection_complete = false;
                 }
             }
         } else {
             collection_complete = false;
         }
+    }
+    if let Some(range) = range {
         if let Ok(names_out) = deadline.cmd(effective_cwd, &["diff", "--name-only", "-z", &range])
             && names_out.status.success()
         {
@@ -829,26 +844,10 @@ pub fn collect_git_evidence(
         } else {
             collection_complete = false;
         }
-    } else if baseline.started_unborn && unborn == Some(false) {
-        if let Ok(log_out) = deadline.cmd(
-            effective_cwd,
-            &["log", "--format=%h%x09%s", "--max-count=32", "HEAD"],
-        ) && log_out.status.success()
-        {
-            for line in String::from_utf8_lossy(&log_out.stdout).lines() {
-                if let Some((hash, subject)) = line.split_once('\t') {
-                    new_commits.push(CommitInfo {
-                        hash: hash.trim().to_owned(),
-                        subject: subject.trim().to_owned(),
-                    });
-                }
-            }
-        } else {
-            collection_complete = false;
-        }
+    } else if first_commit {
         if let Ok(names_out) = deadline.cmd(
             effective_cwd,
-            &["ls-tree", "-r", "--name-only", "-z", "HEAD"],
+            &["ls-tree", "--full-tree", "-r", "--name-only", "-z", "HEAD"],
         ) && names_out.status.success()
         {
             let (paths, names_non_utf8) = parse_name_only_paths_checked(&names_out.stdout);
@@ -1979,6 +1978,114 @@ mod tests {
 
     fn hang(cwd: &Path, mode: &str) -> TestGit {
         TestGit::Command(helper(cwd, mode), Duration::from_millis(2500))
+    }
+
+    #[test]
+    fn first_commit_from_subdirectory_keeps_root_paths_and_sensitive_files() {
+        let dir = Fixture::new();
+        let repo = dir.0.join("fresh");
+        let app = repo.join("app");
+        fs::create_dir_all(&app).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-b", "main"]);
+        let baseline = capture_baseline(&app);
+        assert!(baseline.started_unborn);
+        fs::write(repo.join(".env"), "fixture").unwrap();
+        fs::write(repo.join("main.rs"), "root").unwrap();
+        fs::write(app.join("main.rs"), "sub").unwrap();
+        git(&["add", "-f", "."]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-m",
+            "first",
+        ]);
+        let collect = || {
+            collect_git_evidence(
+                &app,
+                WorkspaceMode::Inplace,
+                &baseline,
+                &["app".into()],
+                &[],
+            )
+        };
+        let evidence = collect();
+        assert_eq!(evidence.evidence_complete, Some(true));
+        assert_eq!(
+            evidence.task_changed_files,
+            [".env", "app/main.rs", "main.rs"]
+        );
+        assert_eq!(evidence.sensitive_paths_touched, [".env"]);
+        assert_eq!(evidence.out_of_scope_paths_touched, [".env", "main.rs"]);
+        fs::write(repo.join("new.txt"), "untracked").unwrap();
+        assert!(collect().task_changed_files.contains(&"new.txt".to_owned()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            fs::write(
+                repo.join(std::ffi::OsStr::from_bytes(b"bad-\xff")),
+                "fixture",
+            )
+            .unwrap();
+            git(&["add", "-f", "."]);
+            git(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "-m",
+                "raw",
+            ]);
+            assert_eq!(collect().evidence_complete, Some(false));
+        }
+    }
+
+    #[test]
+    fn evidence_flags_missing_root_and_commit_overflow() {
+        let dir = Fixture::new();
+        let base = GitBaseline {
+            git_available: true,
+            base_commit: Some("base".into()),
+            ..Default::default()
+        };
+        let collect = || collect_git_evidence(&dir.0, WorkspaceMode::Inplace, &base, &[], &[]);
+        FAKE_GIT.set(Some(|_, _| reply(1, "")));
+        let missing = collect();
+        assert!(!missing.git_available);
+        assert_eq!(missing.evidence_complete, Some(false));
+        assert_eq!(missing.drift_warnings, [INCOMPLETE_EVIDENCE_WARNING]);
+        FAKE_GIT.set(Some(|_, args| match args {
+            ["log", _, "--max-count=33", _] => reply(0, &"abc\tcommit\n".repeat(33)),
+            ["rev-parse", ..] => reply(0, "demo"),
+            _ => reply(0, ""),
+        }));
+        let truncated = collect();
+        assert_eq!(truncated.new_commits.len(), 32);
+        assert_eq!(truncated.evidence_complete, Some(false));
+        assert_eq!(truncated.drift_warnings, [INCOMPLETE_EVIDENCE_WARNING]);
+        FAKE_GIT.set(Some(|_, args| match args {
+            ["log", _, "--max-count=33", _] => reply(0, &"abc\tcommit\n".repeat(32)),
+            ["rev-parse", ..] => reply(0, "demo"),
+            _ => reply(0, ""),
+        }));
+        let exact = collect();
+        assert_eq!(exact.new_commits.len(), 32);
+        assert_eq!(exact.evidence_complete, Some(true));
     }
 
     #[test]

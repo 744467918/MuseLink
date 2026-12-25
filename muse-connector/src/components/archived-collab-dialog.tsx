@@ -377,7 +377,7 @@ export default function ArchivedCollabDialog({
             filteredGroups.map((group) => (
               <div
                 key={group.space.space_id}
-                className="flex flex-col overflow-hidden rounded-xl border border-border/70 bg-card/40"
+                className="flex shrink-0 flex-col overflow-hidden rounded-xl border border-border/70 bg-card/40"
               >
                 {/* 空间分组头 */}
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-muted/25 px-3.5 py-2">

@@ -1372,7 +1372,7 @@ test("interrupted launch replaces running in list and canvas and requires confir
   const task = {...claimedTask, cli_interrupted:true, cli_executions:[{...endedRun, outcome:"failed", reported:[]}]};
   const run = {task_id:task.task_id, tool:"claude", state:"failed", error:"Command unavailable"};
   const {page, calls} = await setup(t, false, {...modelState, view:"page", taskRows:[task],
-    cli_runner:{...modelState.cli_runner, runs:[run]}});
+    cli_runner:{...modelState.cli_runner, auto_run_enabled:true, runs:[run]}});
   await page.setViewportSize({width:1050,height:700});
   await page.getByRole("button",{name:/Default space/}).first().click();
   const interrupted = page.getByText("Interrupted", {exact:true});
@@ -1383,6 +1383,7 @@ test("interrupted launch replaces running in list and canvas and requires confir
   const reopen = page.getByRole("button",{name:"Reopen task",exact:true});
   await reopen.click();
   const dialog = page.getByRole("dialog");
+  await dialog.getByText(/Reopening does not start the task automatically/).waitFor();
   await dialog.getByRole("button",{name:"Cancel"}).click();
   assert.deepEqual(await calls(),[]);
   await page.getByText("Canvas view",{exact:true}).click();
@@ -2105,6 +2106,30 @@ test("Issue #73: stale, rejected and null trash details cannot authorize cleanup
   await page.evaluate(row => window.pendingDetails.shift().resolve(row), liveCopy);
   await dialog.getByText(/1\.00 MiB/).waitFor();
   assert.ok(await move.isEnabled());
+});
+
+test("archive lets the mouse reach the last task in a long group", async t => {
+  const taskRows = Array.from({length:16}, (_, index) => ({
+    ...liveCopy, archived:true, task_id:"archived-" + index,
+    spec:{...liveCopy.spec, title:"Demo " + index},
+  }));
+  const {page} = await setup(t, false, {
+    ...taskPage, archiveView:true, taskRows,
+    agent_tasks:{...taskPage.agent_tasks, spaces:[{...taskPage.agent_tasks.spaces[0], archived_tasks:taskRows.length}]},
+  });
+  const first = page.getByText("Demo 0", {exact:true});
+  const last = page.getByText("Demo 15", {exact:true});
+  await first.hover();
+  await page.mouse.wheel(0, 1100);
+  await page.waitForFunction(() => {
+    const buttons = document.querySelectorAll('[role="dialog"] button');
+    const last = [...buttons].filter(button => button.textContent.trim() === "Unarchive").at(-1);
+    if (!last) return false;
+    const box = last.getBoundingClientRect();
+    return last.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+  });
+  assert.ok((await last.boundingBox()).y < 680);
+  await page.getByRole("button", {name:"Unarchive", exact:true}).last().click({trial:true});
 });
 
 test("Issue #73: archive ignores late and closed responses and supports same-count refresh", async t => {

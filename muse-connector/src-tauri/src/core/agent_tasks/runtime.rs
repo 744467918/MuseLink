@@ -457,6 +457,7 @@ impl Drop for TaskWorktreeOpGuard<'_> {
 
 #[derive(Debug, Clone)]
 pub struct QueuedAutoDispatchCandidate {
+    pub is_resume: bool,
     pub target_worker: Option<TargetWorker>,
     pub routing_generation: u64,
     pub task_id: String,
@@ -1291,9 +1292,7 @@ impl AgentTaskRuntime {
                 st.mcp_visible(t)
                     && t.direction != TaskDirection::AgentToMuse
                     && t.status == AgentTaskStatus::Queued
-                    && (t.previous_attempt.is_none()
-                        || t.last_requeued_routing_gen
-                            .is_some_and(|prev_gen| t.routing_generation > prev_gen))
+                    && t.auto_dispatch_eligible()
             })
             .map(|t| {
                 let cwd = if !t.effective_cwd.as_os_str().is_empty() {
@@ -1304,6 +1303,7 @@ impl AgentTaskRuntime {
                 (
                     (t.created_at.clone(), t.last_change_seq, t.task_id.clone()),
                     QueuedAutoDispatchCandidate {
+                        is_resume: t.previous_attempt.is_some(),
                         target_worker: t.effective_target_worker(),
                         routing_generation: t.routing_generation,
                         task_id: t.task_id.clone(),
@@ -1519,6 +1519,9 @@ impl AgentTaskRuntime {
             ));
         }
         let record = st.tasks.get_mut(task_id).unwrap();
+        if record.previous_attempt.is_some() && record.last_requeued_routing_gen.is_none() {
+            record.last_requeued_routing_gen = Some(record.routing_generation);
+        }
         record.routing_override = new_tool;
         record.routing_override_by = Some(actor.to_owned());
         record.routing_generation = record.routing_generation.saturating_add(1);
@@ -1542,6 +1545,7 @@ impl AgentTaskRuntime {
         generation: u64,
         target: Option<TargetWorker>,
         seq: u64,
+        automatic: bool,
     ) -> Result<impl Drop + use<'a>, AutoStartError> {
         let st = self.write_state();
         if st.deleting.contains(id) {
@@ -1555,6 +1559,7 @@ impl AgentTaskRuntime {
             || record.routing_generation != generation
             || record.effective_target_worker() != target
             || record.last_change_seq != seq
+            || (automatic && !record.auto_dispatch_eligible())
         {
             return Err(AutoStartError::RouteChanged);
         }
@@ -3377,6 +3382,14 @@ impl AgentTaskRuntime {
         &self,
         task_id: &str,
     ) -> Result<PreparedCliWorkspace, TaskError> {
+        self.prepare_cli_workspace(task_id, None)
+    }
+
+    pub(crate) fn prepare_cli_workspace(
+        &self,
+        task_id: &str,
+        auto_seq: Option<u64>,
+    ) -> Result<PreparedCliWorkspace, TaskError> {
         // Phase 1: Inspect under lock; fast-path if non-worktree or already prepared.
         let (source_cwd, dep_count, upstreams) = {
             let mut st = self.current_state();
@@ -3395,6 +3408,13 @@ impl AgentTaskRuntime {
                 .map(|s| s.space_id.clone())
                 .collect();
             let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
+            if auto_seq.is_some_and(|seq| {
+                seq != record.last_change_seq || !record.auto_dispatch_eligible()
+            }) {
+                return Err(TaskError::Conflict(
+                    "auto-dispatch candidate changed".into(),
+                ));
+            }
             if record.archived || archived_spaces.contains(&record.space_id) {
                 return Err(TaskError::Conflict(
                     "archived task cannot be prepared".to_owned(),
@@ -3622,20 +3642,37 @@ impl AgentTaskRuntime {
         }
     }
 
-    // These snapshots never create task events, change auto-dispatch keys or
-    // expose local settings to the worker. A failed metadata write is nonfatal.
+    // The local execution ledger does not create task events or expose local settings.
+    // The initial save must succeed before spawn, including any handoff pickup.
     pub(crate) fn record_execution(
         &self,
         id: &str,
         mut run: crate::core::cli_model::Execution,
+        auto_generation: Option<u64>,
     ) -> Result<(), String> {
         const MAX_CLI_EXECUTIONS: usize = 32;
         let st = self.write_state();
         let Some(task) = st.tasks.get(id) else {
+            if auto_generation.is_some() {
+                return Err(format!("task_id={id} auto_task_missing"));
+            }
             return Ok(());
         };
         let run_id = run.run_id.clone();
         let mut next = task.clone();
+        // Save the handoff pickup and execution in the same metadata write before spawn.
+        // A failed write must leave the generation eligible for retry.
+        if let Some(generation) = auto_generation {
+            if task.status != AgentTaskStatus::Queued
+                || task.routing_generation != generation
+                || !task.auto_dispatch_eligible()
+            {
+                return Err(format!("task_id={id} run_id={run_id} auto_route_changed"));
+            }
+            if task.previous_attempt.is_some() {
+                next.last_requeued_routing_gen = Some(generation);
+            }
+        }
         if let Some(prev) = next
             .cli_executions
             .iter_mut()
@@ -6907,6 +6944,114 @@ mod tests {
     }
 
     #[test]
+    fn handoff_rejects_stale_scan_and_consumes_one_pickup_across_comments_and_restart() {
+        use crate::core::{
+            cli_model::{Execution, Selection},
+            cli_runner::{LocalCliTool, TargetWorker},
+        };
+        let (base, project, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        rt.set_mcp_status(true, None, None);
+        let issued = rt
+            .access
+            .create_agent_token(
+                crate::core::agent_tokens::AgentTokenDraft {
+                    note: "Pickup test".into(),
+                    scopes: p.scopes.clone(),
+                    agent_task_inbox_mode: AgentTaskInboxMode::NotifyDirect,
+                    roots: None,
+                },
+                false,
+                |_| {},
+            )
+            .unwrap();
+        let p = rt.access.principal_by_id(&issued.token.id).unwrap();
+        let mut req = sample_req("one-pickup", Some(WorkspaceMode::Inplace));
+        req.require_plan_review = false;
+        let id = rt.submit_task(&p, req, "local").unwrap().1.task_id;
+        let stale = rt.list_queued_auto_dispatch_candidates().pop().unwrap();
+        rt.claim_task(&id, worker(), None).unwrap();
+        let released = rt.release_claim(&id, "worker-1", "handoff", None).unwrap();
+        assert!(
+            rt.prepare_cli_workspace(&id, Some(stale.last_change_seq))
+                .is_err()
+        );
+        assert!(
+            rt.cli_route_guard(&id, 0, None, released.last_change_seq, true)
+                .is_err()
+        );
+        assert!(
+            rt.cli_route_guard(&id, 0, None, released.last_change_seq, false)
+                .is_ok()
+        );
+        assert!(rt.executions(&id).is_empty());
+
+        // A legacy record with no recorded generation must remain idle until explicit override.
+        rt.write_state()
+            .tasks
+            .get_mut(&id)
+            .unwrap()
+            .last_requeued_routing_gen = None;
+        assert!(rt.list_queued_auto_dispatch_candidates().is_empty());
+        rt.override_task_worker(
+            &id,
+            Some(TargetWorker::Codex),
+            released.last_change_seq,
+            "desktop",
+        )
+        .unwrap();
+        let candidate = rt.list_queued_auto_dispatch_candidates().pop().unwrap();
+        assert!(candidate.is_resume);
+        let prepared = rt
+            .prepare_cli_workspace(&id, Some(candidate.last_change_seq))
+            .unwrap();
+        assert!(
+            rt.cli_route_guard(
+                &id,
+                candidate.routing_generation,
+                candidate.target_worker,
+                prepared.last_change_seq,
+                true
+            )
+            .is_ok()
+        );
+        let mut run = Execution::new(
+            LocalCliTool::Codex,
+            Selection::default(),
+            &project,
+            &[],
+            &[],
+        );
+        rt.record_execution(&id, run.clone(), Some(candidate.routing_generation))
+            .unwrap();
+        run.finished_at = Some(now_iso());
+        run.outcome = "exited".into();
+        rt.record_execution(&id, run, None).unwrap();
+        rt.reply_task(None, "desktop", &id, reply(AgentTaskReplyAction::Comment))
+            .unwrap();
+        let seq = rt.get_task_detail(&id).unwrap().last_change_seq;
+        assert!(seq > prepared.last_change_seq);
+        assert!(rt.list_queued_auto_dispatch_candidates().is_empty());
+        let reopened = AgentTaskRuntime::new(
+            &base.join("home"),
+            true,
+            WorkspaceMode::Inplace,
+            AgentTaskInboxMode::NotifyDirect,
+            rt.access.clone(),
+        );
+        assert!(reopened.list_queued_auto_dispatch_candidates().is_empty());
+        reopened
+            .override_task_worker(&id, None, seq, "desktop")
+            .unwrap();
+        let restored = reopened
+            .list_queued_auto_dispatch_candidates()
+            .pop()
+            .unwrap();
+        assert_eq!(restored.target_worker, None);
+        assert!(restored.routing_generation > candidate.routing_generation);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn execution_io_failure_is_private_and_concurrent_cancel_survives() {
         use crate::core::cli_runner::{CliRunner, LocalCliTool};
         use std::fs;
@@ -6936,7 +7081,7 @@ mod tests {
         let original = meta.with_extension("backup");
         fs::rename(&meta, &original).unwrap();
         fs::create_dir(&meta).unwrap();
-        let summary = rt.record_execution(id, run.clone()).unwrap_err();
+        let summary = rt.record_execution(id, run.clone(), None).unwrap_err();
         assert_eq!(
             summary,
             format!("task_id={id} run_id=demo-run task_metadata_save_failed")
@@ -6971,7 +7116,7 @@ mod tests {
                 .is_ok()
         );
         std::thread::scope(|scope| {
-            let save = scope.spawn(|| rt.record_execution(id, run));
+            let save = scope.spawn(|| rt.record_execution(id, run, None));
             ready.recv_timeout(Duration::from_secs(5)).unwrap();
             assert!(rt.state.try_lock().unwrap().metadata_busy);
             assert!(rt.executions(id).is_empty());
@@ -7021,12 +7166,12 @@ mod tests {
             worker_id: None,
             handoff: 0,
         };
-        rt.record_execution(id, run.clone()).unwrap();
+        rt.record_execution(id, run.clone(), None).unwrap();
         run.finished_at = Some(now_iso());
-        rt.record_execution(id, run.clone()).unwrap();
+        rt.record_execution(id, run.clone(), None).unwrap();
         run.run_id = "second".into();
         run.finished_at = None;
-        rt.record_execution(id, run.clone()).unwrap();
+        rt.record_execution(id, run.clone(), None).unwrap();
         assert_eq!(
             rt.get_task_detail(id).unwrap().last_change_seq,
             v.last_change_seq
@@ -7038,7 +7183,7 @@ mod tests {
         let claimed_seq = rt.get_task_detail(id).unwrap().last_change_seq;
         run.finished_at = Some(now_iso());
         run.outcome = "failed".into();
-        rt.record_execution(id, run).unwrap();
+        rt.record_execution(id, run, None).unwrap();
         assert_eq!(rt.snapshot().in_progress_count, 0);
         assert_eq!(rt.snapshot().needs_attention_count, 1);
         assert_eq!(rt.attention_counts(), (0, 1));
@@ -7084,7 +7229,7 @@ mod tests {
             worker_id: None,
             handoff: 0,
         };
-        rt.record_execution(id, late_finish.clone()).unwrap();
+        rt.record_execution(id, late_finish.clone(), None).unwrap();
         let reopened = AgentTaskRuntime::new(
             &base.join("home"),
             true,
@@ -7105,7 +7250,9 @@ mod tests {
         // Execution history is capped at 32 entries.
         for i in 0..40 {
             late_finish.run_id = format!("cap-{i}");
-            reopened.record_execution(id, late_finish.clone()).unwrap();
+            reopened
+                .record_execution(id, late_finish.clone(), None)
+                .unwrap();
         }
         assert_eq!(reopened.executions(id).len(), 32);
         let reviewed = reopened.get_task_detail(id).unwrap();
@@ -11310,7 +11457,8 @@ mod tests {
             worker_id: None,
             handoff: 0,
         };
-        rt.record_execution(&task_id, initial_run.clone()).unwrap();
+        rt.record_execution(&task_id, initial_run.clone(), None)
+            .unwrap();
 
         rt.claim_with_run(
             &task_id,
@@ -11348,7 +11496,7 @@ mod tests {
         finished_run.finished_at = Some(now_iso());
         finished_run.outcome = "exited".into();
         finished_run.reported_effort = None;
-        rt.record_execution(&task_id, finished_run).unwrap();
+        rt.record_execution(&task_id, finished_run, None).unwrap();
 
         let execs = rt.executions(&task_id);
         assert_eq!(execs.len(), 1);

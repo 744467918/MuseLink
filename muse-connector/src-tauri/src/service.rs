@@ -3408,7 +3408,7 @@ impl ServiceController {
             );
             if is_resume {
                 lines.push(
-                    "- Continue in the preserved worktree. Inspect previous_attempt, failed_attempts, side_effects, existing_handoff_files, plan, and existing git changes before editing, and preserve prior progress.".into(),
+                    "- Continue in the provided working directory. Inspect previous_attempt, failed_attempts, side_effects, existing_handoff_files, plan, and existing git changes before editing, and preserve prior progress.".into(),
                 );
             }
             lines.push(
@@ -3416,7 +3416,7 @@ impl ServiceController {
             );
         } else if is_resume {
             lines.push(
-                "- This task was handed off from a previous attempt with its isolated worktree preserved. Call `muselink_claim_task` with this `task_id`, inspect `previous_attempt`, `existing_handoff_files`, `plan`, and existing git changes before continuing."
+                "- This task was handed off from a previous attempt. Preserve prior progress. Call `muselink_claim_task` with this `task_id`, inspect `previous_attempt`, `existing_handoff_files`, `plan`, and existing git changes before continuing."
                     .into(),
             );
         } else {
@@ -3477,6 +3477,7 @@ impl ServiceController {
                     task.routing_generation,
                     task.effective_target_worker,
                     prepared.last_change_seq,
+                    false,
                 )?;
                 Ok((route, access))
             },
@@ -3694,7 +3695,7 @@ impl ServiceController {
     ) -> Result<CliRunView, AutoStartError> {
         let prepared = self
             .agent_tasks
-            .prepare_managed_worktree_for_cli(&candidate.task_id)
+            .prepare_cli_workspace(&candidate.task_id, Some(candidate.last_change_seq))
             .map_err(|e| AutoStartError::Failed(e.message().to_owned()))?;
         let cwd = prepared.effective_cwd;
         let cwd_display = cwd.to_string_lossy();
@@ -3703,7 +3704,7 @@ impl ServiceController {
             &candidate.task_id,
             &candidate.title,
             &cwd_display,
-            false,
+            candidate.is_resume,
         );
         let run_timeout = Duration::from_secs(candidate.timeout_sec.clamp(60, 7200));
         let desktop_snap = self.desktop_state();
@@ -3736,6 +3737,7 @@ impl ServiceController {
                     candidate.routing_generation,
                     candidate.target_worker,
                     prepared.last_change_seq,
+                    true,
                 )?;
                 let latest = self.desktop.read().unwrap();
                 let expected_tool = match candidate.target_worker {
@@ -3789,45 +3791,47 @@ impl ServiceController {
                 return;
             }
         }
-        self.auto_dispatch_dirty.store(true, Ordering::Release);
+        // Both flags participate in one handoff: the last reader must observe dirty
+        // or the producer must observe the released running slot.
+        self.auto_dispatch_dirty.store(true, Ordering::SeqCst);
         if self
             .auto_dispatch_running
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
             return;
         }
+        // Own the flag before spawning so cancellation before the first poll also resets it.
+        struct RunningReset(Arc<ServiceController>);
+        impl Drop for RunningReset {
+            fn drop(&mut self) {
+                self.0.auto_dispatch_running.store(false, Ordering::SeqCst);
+            }
+        }
         let ctrl = self.clone();
+        let mut guard = RunningReset(ctrl.clone());
         tauri::async_runtime::spawn(async move {
             let _ = tauri::async_runtime::spawn_blocking(move || {
                 loop {
-                    struct RunningReset<'a>(&'a AtomicBool);
-                    impl Drop for RunningReset<'_> {
-                        fn drop(&mut self) {
-                            self.0.store(false, Ordering::Release);
+                    while ctrl.auto_dispatch_dirty.swap(false, Ordering::SeqCst) {
+                        if ctrl.exiting.load(Ordering::Acquire)
+                            || ctrl.maintenance.load(Ordering::Acquire)
+                        {
+                            return;
                         }
+                        ctrl.schedule_auto_cli_dispatch();
                     }
-                    {
-                        let _guard = RunningReset(&ctrl.auto_dispatch_running);
-                        while ctrl.auto_dispatch_dirty.swap(false, Ordering::AcqRel) {
-                            if ctrl.exiting.load(Ordering::Acquire)
-                                || ctrl.maintenance.load(Ordering::Acquire)
-                            {
-                                return;
-                            }
-                            ctrl.schedule_auto_cli_dispatch();
-                        }
-                    }
-                    // Re-check dirty after releasing `running` so a signal arriving between
-                    // `swap(false)` and `store(false)` is never stranded.
-                    if !ctrl.auto_dispatch_dirty.load(Ordering::Acquire)
+                    drop(guard);
+                    // Re-check after releasing the slot so a concurrent signal is not stranded.
+                    if !ctrl.auto_dispatch_dirty.load(Ordering::SeqCst)
                         || ctrl
                             .auto_dispatch_running
-                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                             .is_err()
                     {
                         break;
                     }
+                    guard = RunningReset(ctrl.clone());
                 }
             })
             .await;
@@ -12919,6 +12923,78 @@ mod tests {
         ctrl.cli_runner.stop_all();
         p2_wait(ctrl, || ctrl.cli_runner.active_and_reserved_count() == 0).await;
         let _ = std::fs::remove_dir_all(&ctrl.profile.home);
+    }
+
+    #[tokio::test]
+    async fn handoff_stale_candidate_and_comment_never_launch_an_extra_cli() {
+        use LocalCliTool::*;
+        let (ctrl, p) = p2_controller().await;
+        let id = p2_queue(&ctrl, &p, None, false);
+        let stale = ctrl
+            .agent_tasks
+            .list_queued_auto_dispatch_candidates()
+            .pop()
+            .unwrap();
+        ctrl.agent_tasks
+            .claim_task(
+                &id,
+                crate::core::agent_tasks::WorkerIdentity {
+                    worker_kind: "cursor".into(),
+                    worker_id: "external".into(),
+                    worker_name: None,
+                    worker_session_id: None,
+                    external_ref: None,
+                    identity_verified: false,
+                    identity_source: "self_reported".into(),
+                },
+                None,
+            )
+            .unwrap();
+        let released = ctrl
+            .agent_tasks
+            .release_claim(&id, "external", "handoff", None)
+            .unwrap();
+        ctrl.set_agent_task_allowed_auto_tools(vec![Codex, Claude])
+            .unwrap();
+        ctrl.set_agent_task_cli_settings(true, Some(Claude), CliPermissionMode::WorkspaceAuto)
+            .await
+            .unwrap();
+        let slot = ctrl
+            .cli_runner
+            .reserve_auto_dispatch(
+                &id,
+                Claude,
+                stale.routing_generation,
+                stale.last_change_seq,
+                MAX_CONCURRENT_AUTO_RUNS,
+            )
+            .unwrap();
+        assert!(
+            ctrl.launch_auto_cli_for_candidate(&stale, Claude, slot)
+                .is_err()
+        );
+        assert!(ctrl.agent_tasks.executions(&id).is_empty());
+
+        ctrl.override_agent_task_worker(&id, Some(TargetWorker::Codex), released.last_change_seq)
+            .unwrap();
+        p2_wait(&ctrl, || !ctrl.agent_tasks.executions(&id).is_empty()).await;
+        assert!(ctrl.stop_agent_task_cli_run(&id));
+        p2_wait(&ctrl, || ctrl.cli_runner.active_and_reserved_count() == 0).await;
+        assert!(ctrl.agent_tasks.is_task_still_queued(&id));
+        let updated = ctrl.post_agent_task_message(&id, "more context").unwrap();
+        ctrl.schedule_auto_cli_dispatch();
+        assert_eq!(ctrl.agent_tasks.executions(&id).len(), 1);
+        assert_eq!(ctrl.agent_tasks.executions(&id)[0].tool, Codex);
+        ctrl.override_agent_task_worker(&id, None, updated.last_change_seq)
+            .unwrap();
+        p2_wait(&ctrl, || ctrl.agent_tasks.executions(&id).len() == 2).await;
+        assert_eq!(ctrl.agent_tasks.executions(&id)[1].tool, Claude);
+        for tool in [Codex, Antigravity] {
+            let prompt =
+                ServiceController::build_cli_pickup_prompt_parts(tool, &id, "test", "work", true);
+            assert!(prompt.contains("previous_attempt") && prompt.contains("existing git changes"));
+        }
+        p2_finish(&ctrl).await;
     }
 
     #[tokio::test]

@@ -788,8 +788,6 @@ async fn run_probe_inner(
         }
         Err(_) => None,
     };
-    #[cfg(unix)]
-    let child_pgid = child.id().map(|pid| pid as libc::pid_t);
 
     let stdout_handle = child.stdout.take().map(|mut reader| {
         tauri::async_runtime::spawn(async move {
@@ -824,7 +822,7 @@ async fn run_probe_inner(
         })
     });
 
-    let wait_res = tokio::time::timeout_at(deadline, child.wait()).await;
+    let wait_res = tokio::time::timeout_at(deadline, wait_for_cli_exit(&mut child)).await;
     let status = match wait_res {
         Ok(Ok(status)) => status,
         Ok(Err(err)) => {
@@ -833,11 +831,7 @@ async fn run_probe_inner(
                 job.terminate();
             }
             #[cfg(unix)]
-            if let Some(pgid) = child_pgid {
-                unsafe {
-                    let _ = libc::killpg(pgid, libc::SIGKILL);
-                }
-            }
+            kill_owned_group(&child);
             let _ = child.kill().await;
             let _ = child.wait().await;
             #[cfg(windows)]
@@ -857,11 +851,7 @@ async fn run_probe_inner(
                 job.terminate();
             }
             #[cfg(unix)]
-            if let Some(pgid) = child_pgid {
-                unsafe {
-                    let _ = libc::killpg(pgid, libc::SIGKILL);
-                }
-            }
+            kill_owned_group(&child);
             let _ = child.kill().await;
             let _ = child.wait().await;
             #[cfg(windows)]
@@ -873,14 +863,6 @@ async fn run_probe_inner(
     #[cfg(windows)]
     drop(child_job);
 
-    #[cfg(unix)]
-    if let Some(pgid) = child_pgid {
-        // Reap any background descendants forked by a wrapper/launcher across both
-        // desktop and custom/model probes, matching Windows `KILL_ON_JOB_CLOSE`.
-        unsafe {
-            let _ = libc::killpg(pgid, libc::SIGKILL);
-        }
-    }
     let drain_budget = || {
         if desktop {
             deadline.saturating_duration_since(tokio::time::Instant::now())
@@ -2181,7 +2163,13 @@ impl CliRunner {
         }
 
         let execution = Execution::new(tool, selection, &cwd, &extra_env, &invocation.args);
-        if let Err(err) = record_local_execution(&ledger, &inner, &task_id, execution.clone()) {
+        if let Err(err) = record_local_execution(
+            &ledger,
+            &inner,
+            &task_id,
+            execution.clone(),
+            auto_dispatch.map(|_| reservation.entry.routing_generation),
+        ) {
             let wake_slot = {
                 let mut guard = inner.lock().unwrap();
                 guard.active.remove(&task_id);
@@ -2520,21 +2508,74 @@ fn redact_sensitive_tail(
     Some(text)
 }
 
+// Only the owner waits for this setsid child. WNOWAIT keeps its PID reserved
+// even if the last descendant exits between observing exit and signalling the group.
+#[cfg(unix)]
+fn observe_cli_exit(pid: libc::pid_t) -> std::io::Result<bool> {
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            return Ok(unsafe { info.si_pid() } == pid);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kill_owned_group(child: &tokio::process::Child) {
+    if let Some(pid) = child.id().map(|id| id as libc::pid_t)
+        && pid > 1
+        && observe_cli_exit(pid).is_ok()
+    {
+        unsafe {
+            libc::killpg(pid, libc::SIGKILL);
+        }
+    }
+}
+
+async fn wait_for_cli_exit(
+    child: &mut tokio::process::Child,
+) -> std::io::Result<std::process::ExitStatus> {
+    #[cfg(unix)]
+    if let Some(pid) = child
+        .id()
+        .map(|id| id as libc::pid_t)
+        .filter(|pid| *pid > 1)
+    {
+        // The wait is cancellable. Never put a blocking waitid on the async executor.
+        let mut delay = 5;
+        while !observe_cli_exit(pid)? {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            delay = (delay * 2).min(100);
+        }
+        unsafe {
+            libc::killpg(pid, libc::SIGKILL);
+        }
+    }
+    child.wait().await
+}
+
 async fn terminate_child_tree(
     child: &mut tokio::process::Child,
     #[cfg(windows)] child_job: &Option<super::job::ChildJob>,
-    #[cfg(unix)] child_pgid: Option<libc::pid_t>,
 ) {
     #[cfg(windows)]
     if let Some(job) = child_job {
         job.terminate();
     }
     #[cfg(unix)]
-    if let Some(pgid) = child_pgid {
-        unsafe {
-            let _ = libc::killpg(pgid, libc::SIGKILL);
-        }
-    }
+    kill_owned_group(child);
     let _ = child.kill().await;
     let _ = tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, child.wait()).await;
 }
@@ -2676,8 +2717,6 @@ async fn run_managed_cli(
 
     #[cfg(windows)]
     let child_job = super::job::ChildJob::attach_tokio(&child).ok();
-    #[cfg(unix)]
-    let child_pgid = child.id().map(|pid| pid as libc::pid_t);
 
     {
         let mut guard = inner.lock().unwrap();
@@ -2765,7 +2804,7 @@ async fn run_managed_cli(
         #[cfg(windows)]
         terminate_child_tree(&mut child, &child_job).await;
         #[cfg(unix)]
-        terminate_child_tree(&mut child, child_pgid).await;
+        terminate_child_tree(&mut child).await;
         None
     } else {
         let total_sleep = tokio::time::sleep_until(total_deadline);
@@ -2777,7 +2816,7 @@ async fn run_managed_cli(
 
         loop {
             tokio::select! {
-                status = child.wait() => {
+                status = wait_for_cli_exit(&mut child) => {
                     break status.ok();
                 }
                 _ = &mut cancel_rx => {
@@ -2785,7 +2824,7 @@ async fn run_managed_cli(
                     #[cfg(windows)]
                     terminate_child_tree(&mut child, &child_job).await;
                     #[cfg(unix)]
-                    terminate_child_tree(&mut child, child_pgid).await;
+                    terminate_child_tree(&mut child).await;
                     break None;
                 }
                 _ = &mut pre_claim_sleep, if !pre_claim_checked => {
@@ -2797,7 +2836,7 @@ async fn run_managed_cli(
                         #[cfg(windows)]
                         terminate_child_tree(&mut child, &child_job).await;
                         #[cfg(unix)]
-                        terminate_child_tree(&mut child, child_pgid).await;
+                        terminate_child_tree(&mut child).await;
                         break None;
                     }
                 }
@@ -2806,7 +2845,7 @@ async fn run_managed_cli(
                     #[cfg(windows)]
                     terminate_child_tree(&mut child, &child_job).await;
                     #[cfg(unix)]
-                    terminate_child_tree(&mut child, child_pgid).await;
+                    terminate_child_tree(&mut child).await;
                     break None;
                 }
             }
@@ -2815,16 +2854,6 @@ async fn run_managed_cli(
 
     #[cfg(windows)]
     drop(child_job);
-
-    #[cfg(unix)]
-    if let Some(pgid) = child_pgid {
-        // Mirror Windows `KILL_ON_JOB_CLOSE`: once the managed CLI leader exits,
-        // clean up any background descendants left in its dedicated process group
-        // so they never leak as orphan daemons or hold stdout/stderr pipes open.
-        unsafe {
-            let _ = libc::killpg(pgid, libc::SIGKILL);
-        }
-    }
 
     let mut stdout_raw = Vec::new();
     let mut stderr_raw = Vec::new();
@@ -2981,9 +3010,10 @@ fn record_local_execution(
     inner: &Mutex<RunnerInner>,
     task_id: &str,
     execution: Execution,
+    auto_generation: Option<u64>,
 ) -> Result<(), String> {
     if let Some(runtime) = ledger.upgrade()
-        && let Err(summary) = runtime.record_execution(task_id, execution)
+        && let Err(summary) = runtime.record_execution(task_id, execution, auto_generation)
     {
         let diagnostic = inner.lock().unwrap().local_diagnostic.clone();
         if let Some(log) = diagnostic {
@@ -3008,7 +3038,7 @@ fn finish_run(
 ) {
     execution.finished_at = Some(now_iso());
     execution.outcome = state.into();
-    let _ = record_local_execution(ledger, inner, task_id, execution);
+    let _ = record_local_execution(ledger, inner, task_id, execution, None);
     {
         let mut guard = inner.lock().unwrap();
         guard.active.remove(task_id);
@@ -3106,6 +3136,37 @@ mod tests {
         assert!(detect(None, false, &next, true).available);
         assert_eq!(calls.get(), 3);
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_exit_cleans_group_before_reaping_leader() {
+        use tokio::io::AsyncReadExt;
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 10 & echo ready; exit 7"])
+            .stdout(std::process::Stdio::piped());
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut pipe = child.stdout.take().unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(3), wait_for_cli_exit(&mut child))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.code(), Some(7));
+        assert!(child.id().is_none());
+        let mut output = String::new();
+        tokio::time::timeout(Duration::from_secs(2), pipe.read_to_string(&mut output))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.trim(), "ready");
     }
 
     #[tokio::test]

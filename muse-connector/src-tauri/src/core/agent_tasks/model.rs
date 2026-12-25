@@ -810,6 +810,13 @@ pub struct PreviousAttempt {
 }
 
 impl TaskRecord {
+    pub(super) fn auto_dispatch_eligible(&self) -> bool {
+        self.previous_attempt.is_none()
+            || self
+                .last_requeued_routing_gen
+                .is_some_and(|last| self.routing_generation > last)
+    }
+
     pub fn effective_target_worker(&self) -> Option<TargetWorker> {
         self.routing_override.or(self.spec.target_worker)
     }
@@ -914,6 +921,7 @@ pub struct TaskRecord {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub routing_generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Last handoff or durably claimed automatic pickup. Missing legacy values stay disarmed.
     pub last_requeued_routing_gen: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cli_executions: Vec<crate::core::cli_model::Execution>,

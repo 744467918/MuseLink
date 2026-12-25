@@ -24,7 +24,7 @@
   <a href="./LICENSE"><img alt="Licencia MIT" src="https://img.shields.io/badge/License-MIT-green"></a>
   <br>
   <a href="https://github.com/Aenvo/MuseLink/releases/latest"><img alt="Última versión" src="https://img.shields.io/github/v/release/Aenvo/MuseLink"></a>
-  <a href="https://github.com/Aenvo/MuseLink/stargazers"><img alt="Estrellas en GitHub" src="https://img.shields.io/github/stars/Aenvo/MuseLink"></a>
+  <a href="https://github.com/Aenvo/MuseLink"><img alt="Estrellas en GitHub" src="https://img.shields.io/github/stars/Aenvo/MuseLink"></a>
   <a href="https://github.com/Aenvo/MuseLink/releases"><img alt="Descargas" src="https://img.shields.io/github/downloads/Aenvo/MuseLink/total"></a>
 </p>
 

@@ -590,7 +590,7 @@ fn dispatch_tool(tasks: &AgentTaskRuntime, name: &str, args: Value) -> Result<Va
                 Some(kind) => tasks.list_tasks_for_worker(
                     space_id,
                     status_filter,
-                    Some(kind.as_str().ok_or("worker_kind must be a string")?),
+                    Some(worker_kind_arg(kind)?),
                 ),
                 None => tasks.list_tasks_for_mcp(space_id, status_filter),
             };
@@ -599,7 +599,7 @@ fn dispatch_tool(tasks: &AgentTaskRuntime, name: &str, args: Value) -> Result<Va
         "muselink_claim_task" => {
             let task_id = req_str(&args, "task_id")?;
             let worker = WorkerIdentity {
-                worker_kind: req_str(&args, "worker_kind")?.to_owned(),
+                worker_kind: worker_kind_arg(&args["worker_kind"])?.to_owned(),
                 worker_id: req_str(&args, "worker_id")?.to_owned(),
                 worker_name: args
                     .get("worker_name")
@@ -809,6 +809,14 @@ fn validate_handoff_arrays(
         }
     }
     Ok(())
+}
+
+fn worker_kind_arg(value: &Value) -> Result<&str, String> {
+    let raw = value.as_str().ok_or("worker_kind must be a string")?;
+    if raw.chars().any(char::is_control) || raw.trim().is_empty() {
+        return Err("invalid worker_kind".into());
+    }
+    Ok(raw.trim())
 }
 
 fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -1170,6 +1178,15 @@ mod tests {
     use crate::core::agent_tasks::{AgentTaskSubmitRequest, WorkspaceMode};
     use crate::core::agent_tokens::{AgentPrincipal, AgentTaskInboxMode, AgentTokenScopes};
     use crate::profile::{ProfileKind, RuntimeProfile};
+
+    #[test]
+    fn worker_kind_rejects_control_chars_before_trimming() {
+        for raw in ["\tcursor", "cursor\n", "cur\rsor", "  "] {
+            assert!(worker_kind_arg(&json!(raw)).is_err());
+        }
+        assert_eq!(worker_kind_arg(&json!(" cursor ")).unwrap(), "cursor");
+        assert_eq!(worker_kind_arg(&json!("curser")).unwrap(), "curser");
+    }
 
     #[tokio::test]
     async fn mcp_jsonrpc_auth_and_end_to_end_task_flow() {

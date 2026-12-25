@@ -1598,7 +1598,7 @@ export default function TasksPage({
             <DialogDescription>
               {requeueDialog?.task.cli_interrupted
                 ? cliRunner?.auto_run_enabled
-                  ? t("已有改动会保留。已开启自动执行，任务可能由默认工具接手。")
+                  ? t("已有改动会保留。重新开放后不会自动启动。你可以立即执行、改派，或等待 Agent 领取。")
                   : t("已有改动会保留。确认后可重新选择工具和模型执行。")
                 : t("会断开当前 Agent 的连接并重新开放接取；已有代码改动、方案与沟通记录会完整保留，方便新 Agent 接着做。")}
             </DialogDescription>
