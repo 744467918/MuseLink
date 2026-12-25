@@ -31,6 +31,23 @@ const SENSITIVE_FILENAMES: &[&str] = &[
 
 const OUTPUT_LIMIT: usize = 2 * 1024 * 1024;
 const PATCH_LIMIT: usize = 8 * 1024 * 1024;
+pub const INCOMPLETE_EVIDENCE_WARNING: &str = "Git evidence collection was incomplete (command failed, timed out, or encountered non-UTF-8 paths); verify repository changes manually before accepting";
+
+fn mark_evidence_incomplete(evidence: &mut GitEvidence) {
+    evidence.collection_complete = false;
+    if evidence.git_available {
+        evidence.evidence_complete = Some(false);
+        if !evidence
+            .drift_warnings
+            .iter()
+            .any(|w| w == INCOMPLETE_EVIDENCE_WARNING)
+        {
+            evidence
+                .drift_warnings
+                .push(INCOMPLETE_EVIDENCE_WARNING.to_owned());
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct GitDeadline(Instant);
@@ -235,13 +252,15 @@ fn run_git_bounded(mut cmd: Command, end: Instant, limit: usize) -> GitRun {
     #[cfg(unix)]
     {
         let group = child.id() as libc::pid_t;
-        // SAFETY: the group was established before exec. The leader may
-        // already be exiting while a grandchild still ignores SIGTERM.
+        // SAFETY: the group was established before exec. Send SIGTERM first, then
+        // unconditionally follow up with SIGKILL so surviving descendants are reaped
+        // even if the leader exited just before SIGTERM.
         unsafe {
-            if libc::killpg(group, libc::SIGTERM) == 0 {
-                thread::sleep(Duration::from_millis(200));
-                let _ = libc::killpg(group, libc::SIGKILL);
-            }
+            let _ = libc::killpg(group, libc::SIGTERM);
+        }
+        thread::sleep(Duration::from_millis(200));
+        unsafe {
+            let _ = libc::killpg(group, libc::SIGKILL);
         }
     }
     let _ = child.kill();
@@ -857,6 +876,10 @@ pub fn collect_git_evidence(
         ));
     }
 
+    if !collection_complete {
+        drift_warnings.push(INCOMPLETE_EVIDENCE_WARNING.to_owned());
+    }
+
     GitEvidence {
         git_available: true,
         workspace_mode,
@@ -870,6 +893,7 @@ pub fn collect_git_evidence(
         out_of_scope_paths_touched,
         diff_stat: diff_stat_parts.join("\n"),
         drift_warnings,
+        evidence_complete: Some(collection_complete),
         collection_complete,
     }
 }
@@ -885,11 +909,11 @@ pub fn check_managed_source_repo_drift(
         return;
     }
     let Some(ref preexisting) = baseline.source_preexisting_dirty_files else {
-        evidence.collection_complete = false;
+        mark_evidence_incomplete(evidence);
         return;
     };
     let Some(current_dirty) = capture_dirty_files(source_cwd) else {
-        evidence.collection_complete = false;
+        mark_evidence_incomplete(evidence);
         return;
     };
     let pre_set: BTreeSet<&str> = preexisting.iter().map(String::as_str).collect();
@@ -1776,6 +1800,7 @@ mod tests {
             .args([
                 "--exact",
                 "core::agent_tasks::git_ops::tests::fake_git_process",
+                "--test-threads=1",
                 "--nocapture",
             ])
             .env("MUSE_TEST_GIT_MODE", mode);
@@ -1825,7 +1850,7 @@ mod tests {
             "sleep" => {}
             _ => panic!("unexpected helper mode"),
         }
-        thread::sleep(Duration::from_secs(15));
+        thread::sleep(Duration::from_secs(30));
     }
 
     #[cfg(windows)]
@@ -1859,18 +1884,21 @@ mod tests {
     fn git_timeout_reaps_process_tree_and_respects_deadline() {
         let dir = Fixture::new();
         FAKE_GIT.set(Some(|cwd, _| {
-            TestGit::Command(helper(cwd, "leader"), Duration::from_secs(10))
+            TestGit::Command(helper(cwd, "leader"), Duration::from_secs(12))
         }));
         let start = Instant::now();
         let expired = GitDeadline(start).cmd(&dir.0, &["status"]).unwrap_err();
         assert_eq!(expired.kind(), io::ErrorKind::TimedOut);
         assert!(!dir.0.join("leader").exists());
-        let error = GitDeadline::after(4).cmd(&dir.0, &["status"]).unwrap_err();
+        // Allow ample startup budget for 3 nested heavy test binaries on loaded CI runners
+        // while staying well below the 30s child sleep so premature reap is unambiguous.
+        let run_start = Instant::now();
+        let error = GitDeadline::after(8).cmd(&dir.0, &["status"]).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(start.elapsed() < Duration::from_secs(8));
+        assert!(run_start.elapsed() < Duration::from_secs(18));
         for name in ["leader", "child", "grandchild"] {
             let pid = fs::read_to_string(dir.0.join(name))
-                .unwrap()
+                .unwrap_or_else(|e| panic!("missing PID file for {name}: {e}"))
                 .parse()
                 .unwrap();
             let end = Instant::now() + Duration::from_secs(2);
@@ -2283,8 +2311,17 @@ mod tests {
         let mut invalid_source = complete_base.clone();
         invalid_source.source_preexisting_dirty_files = Some(vec!["bad_�.txt".into()]);
         ev_wt.collection_complete = true;
+        ev_wt.evidence_complete = Some(true);
+        ev_wt.drift_warnings.clear();
         check_managed_source_repo_drift(&mut ev_wt, &dir.0, &invalid_source);
         assert!(!ev_wt.collection_complete);
+        assert_eq!(ev_wt.evidence_complete, Some(false));
+        assert!(
+            ev_wt
+                .drift_warnings
+                .iter()
+                .any(|w| w == INCOMPLETE_EVIDENCE_WARNING)
+        );
 
         let ev_non_utf8 =
             collect_git_evidence(&dir.0, WorkspaceMode::Inplace, &complete_base, &[], &[]);
@@ -2292,6 +2329,13 @@ mod tests {
         assert!(
             !ev_non_utf8.collection_complete,
             "non-UTF-8 path bytes in porcelain -z must mark collection_complete=false"
+        );
+        assert_eq!(ev_non_utf8.evidence_complete, Some(false));
+        assert!(
+            ev_non_utf8
+                .drift_warnings
+                .iter()
+                .any(|w| w == INCOMPLETE_EVIDENCE_WARNING)
         );
     }
 

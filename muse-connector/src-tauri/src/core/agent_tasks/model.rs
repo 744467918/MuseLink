@@ -496,6 +496,10 @@ pub struct GitEvidence {
     pub diff_stat: String,
     #[serde(default)]
     pub drift_warnings: Vec<String>,
+    /// 持久化与接口输出的 Git 证据采集完整性标记（`v0.7.3` 旧记录缺省为 `None`；新采集写入 `Some(true/false)`），
+    /// 供交付审阅、Muse 远端复核及后续自动验收策略区分「干净无差异」与「采集不完整」。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_complete: Option<bool>,
     /// 仅内存态标记：区分「Git 仓库可用且本次所需 status/diff 子命令全部成功（包括合法空差异）」
     /// 与「能定位仓库但索引/差异命令失败」，避免采集失败时误将已封存的历史改动清空。
     #[serde(skip)]
@@ -630,13 +634,27 @@ pub struct RevisionFeedback {
     pub created_at: String,
 }
 
+fn deserialize_opt_status_lossy<'de, D>(
+    deserializer: D,
+) -> Result<Option<AgentTaskStatus>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    Ok(raw.and_then(|v| serde_json::from_value::<AgentTaskStatus>(v).ok()))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskEvent {
     pub seq: u64,
     pub ts: String,
     pub kind: String,
     pub actor: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_status_lossy"
+    )]
     pub status: Option<AgentTaskStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -1248,6 +1266,8 @@ pub struct AgentTasksSnapshot {
     pub mcp_last_auth_error_at: Option<String>,
     #[serde(default)]
     pub mcp_clients: Vec<ConnectedMcpClient>,
+    #[serde(default)]
+    pub connected_mcp_workers: Vec<TargetWorker>,
     pub default_workspace_mode: WorkspaceMode,
     pub inbox_mode: super::super::agent_tokens::AgentTaskInboxMode,
     pub spaces: Vec<TaskSpaceSummary>,
@@ -1604,5 +1624,25 @@ mod compatibility_tests {
             let reloaded: TaskRecord = serde_json::from_value(saved).unwrap();
             assert_eq!(serde_json::to_value(reloaded).unwrap(), sample);
         }
+    }
+
+    #[test]
+    fn task_event_preserves_row_on_future_unknown_status() {
+        let future_line = json!({
+            "seq": 7,
+            "ts": "2026-12-25T00:00:00Z",
+            "kind": "cli_exit_verifying",
+            "actor": "system:cli",
+            "status": "verifying",
+            "detail": "awaiting result verification handshake"
+        });
+        let parsed: TaskEvent = serde_json::from_value(future_line).unwrap();
+        assert_eq!(parsed.seq, 7);
+        assert_eq!(parsed.kind, "cli_exit_verifying");
+        assert_eq!(parsed.status, None);
+        assert_eq!(
+            parsed.detail.as_deref(),
+            Some("awaiting result verification handshake")
+        );
     }
 }

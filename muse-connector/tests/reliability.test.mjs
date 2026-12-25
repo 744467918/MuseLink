@@ -2155,3 +2155,86 @@ test("Issue #73: manual refresh rechecks the selected worktree after external me
   await page.getByText("Clean up copy",{exact:true}).waitFor();
   assert.equal(await page.getByText("Discard isolated copy",{exact:true}).count(),0);
 });
+
+test("reassignment menu strictly uses backend connected_mcp_workers and ignores substring client names", async t => {
+  const targeted = {
+    ...modelTask,
+    last_change_seq: 18,
+    target_worker: "codex",
+    effective_target_worker: "codex",
+    routing_generation: 0,
+    spec: {...modelTask.spec, target_worker: "codex"},
+  };
+  const {page} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    taskRows: [targeted],
+    agent_tasks: {
+      ...modelState.agent_tasks,
+      connected_mcp_workers: ["cursor"],
+      mcp_clients: [
+        {
+          client_id: "company-mcp",
+          name: "company-mcp",
+          worker_kind: null,
+          first_seen_at: "2026-12-25T00:00:00Z",
+          last_seen_at: "2026-12-25T00:00:00Z",
+          request_count: 2,
+        },
+        {
+          client_id: "cursor-other",
+          name: "cursor-other",
+          worker_kind: "cursor-other",
+          first_seen_at: "2026-12-25T00:00:00Z",
+          last_seen_at: "2026-12-25T00:00:00Z",
+          request_count: 1,
+        },
+        {
+          client_id: "cursor",
+          name: "cursor/0.49.0",
+          worker_kind: "cursor",
+          first_seen_at: "2026-12-25T00:00:00Z",
+          last_seen_at: "2026-12-25T00:00:00Z",
+          request_count: 5,
+        },
+      ],
+    },
+  });
+  await page.getByRole("button", {name: "Execution tool · Codex"}).click();
+  await page.getByText("Connected local MCP").waitFor();
+  await page.getByRole("button", {name: "Cursor"}).waitFor();
+  assert.equal(await page.getByRole("button", {name: "omp"}).count(), 0);
+});
+
+test("remote approval console renders effective_target_worker route on pending collaboration tasks", async t => {
+  const {page} = await setup(t, true, {
+    has_pin: false,
+    pending_approvals: [],
+    pending_task_approvals: [
+      {
+        task_id: "tsk_remote_target_1",
+        space_id: "default",
+        token_id: "tok_1",
+        token_label: "Muse Work",
+        target_worker: "claude",
+        effective_target_worker: "cursor",
+        routing_generation: 1,
+        direction: "muse_to_agent",
+        from: {kind: "muse", token_id: "tok_1", label: "Muse Work"},
+        to: {kind: "agent"},
+        title: "Verify remote target display",
+        goal: "Ensure mobile reviewer sees effective assigned worker",
+        root: "workspace",
+        cwd: "app",
+        spec_hash: "sha256-demo",
+        workspace_mode: "managed_worktree",
+        require_plan_review: true,
+        acceptance_count: 1,
+        out_of_scope_count: 1,
+        created_at: "2026-12-25T00:00:00Z",
+        expires_in_sec: 300,
+      },
+    ],
+  });
+  await page.locator("#task-pending-list").getByText("Muse Work → Cursor").waitFor();
+});

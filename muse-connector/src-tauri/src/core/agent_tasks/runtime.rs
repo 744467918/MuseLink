@@ -468,6 +468,23 @@ pub struct QueuedAutoDispatchCandidate {
     pub timeout_sec: u64,
 }
 
+fn collect_connected_mcp_workers(
+    clients: &HashMap<String, ConnectedMcpClient>,
+) -> Vec<TargetWorker> {
+    let mut set = std::collections::BTreeSet::new();
+    for client in clients.values() {
+        if let Some(target) = client
+            .worker_kind
+            .as_deref()
+            .and_then(|k| parse_target_worker(k).ok())
+            .or_else(|| infer_mcp_client_target_worker(&client.name))
+        {
+            set.insert(target);
+        }
+    }
+    set.into_iter().collect()
+}
+
 impl AgentTaskRuntime {
     pub(crate) fn new(
         bridge_home: &Path,
@@ -945,6 +962,7 @@ impl AgentTaskRuntime {
                 .cmp(&a.last_seen_at)
                 .then_with(|| a.name.cmp(&b.name))
         });
+        let connected_mcp_workers = collect_connected_mcp_workers(&st.mcp_clients);
 
         let mut snapshot = AgentTasksSnapshot {
             enabled: st.enabled,
@@ -956,6 +974,7 @@ impl AgentTaskRuntime {
             mcp_last_seen_at: st.mcp_last_seen_at.clone(),
             mcp_last_auth_error_at: st.mcp_last_auth_error_at.clone(),
             mcp_clients,
+            connected_mcp_workers,
             default_workspace_mode: st.default_workspace_mode,
             inbox_mode: st.inbox_mode,
             spaces,
@@ -1397,18 +1416,7 @@ impl AgentTaskRuntime {
     /// 纯内存只读读取近期已接入 MCP 客户端的抽象工具类别（严禁等待元数据写锁或触发任务到期落盘）。
     pub fn connected_mcp_workers(&self) -> Vec<TargetWorker> {
         let st = self.state.lock().unwrap();
-        let mut set = std::collections::BTreeSet::new();
-        for client in st.mcp_clients.values() {
-            if let Some(target) = client
-                .worker_kind
-                .as_deref()
-                .and_then(|k| parse_target_worker(k).ok())
-                .or_else(|| infer_mcp_client_target_worker(&client.name))
-            {
-                set.insert(target);
-            }
-        }
-        set.into_iter().collect()
+        collect_connected_mcp_workers(&st.mcp_clients)
     }
 
     pub fn override_task_worker(
@@ -11682,12 +11690,14 @@ mod tests {
             );
         }
         rt.record_mcp_client_activity(Some("cursor-other"), None, Some("cursor-other"));
+        rt.record_mcp_client_activity(Some("company-mcp"), None, None);
         rt.record_mcp_client_activity(Some("cursor-vscode"), None, None);
         rt.record_mcp_client_activity(Some("omp-19.8.11"), None, None);
         let workers = rt.connected_mcp_workers();
         assert!(workers.contains(&crate::core::cli_runner::TargetWorker::Cursor));
         assert!(workers.contains(&crate::core::cli_runner::TargetWorker::Omp));
         assert_eq!(workers.len(), 2);
+        assert_eq!(rt.snapshot().connected_mcp_workers, workers);
 
         // 3. B7: connected_mcp_workers is purely read-only: does not block on metadata_busy
         //    and does not expire tasks or mutate events.

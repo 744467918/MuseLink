@@ -69,16 +69,20 @@ function formatCountdown(seconds: number): string {
 }
 
 const EXTERNAL_MCP_WORKERS: TargetWorker[] = ["cursor", "omp", "opencode", "windsurf", "cline"];
+const EXTERNAL_MCP_WORKER_SET = new Set<string>(EXTERNAL_MCP_WORKERS);
 
-function inferExternalMcpWorkers(
-  clients: Array<{ name?: string | null; worker_kind?: string | null }>,
+function resolveExternalMcpWorkers(
+  connectedWorkers: TargetWorker[] | undefined,
+  clients: Array<{ worker_kind?: string | null }>,
 ): TargetWorker[] {
-  const found = new Set<TargetWorker>();
+  if (Array.isArray(connectedWorkers)) {
+    const set = new Set<string>(connectedWorkers);
+    return EXTERNAL_MCP_WORKERS.filter((id) => set.has(id));
+  }
+  const found = new Set<string>();
   for (const client of clients) {
-    const raw = `${client.worker_kind ?? ""} ${client.name ?? ""}`.toLowerCase();
-    for (const id of EXTERNAL_MCP_WORKERS) {
-      if (raw.includes(id)) found.add(id);
-    }
+    const kind = (client.worker_kind ?? "").trim().toLowerCase();
+    if (EXTERNAL_MCP_WORKER_SET.has(kind)) found.add(kind);
   }
   return EXTERNAL_MCP_WORKERS.filter((id) => found.has(id));
 }
@@ -267,8 +271,8 @@ export default function TasksPage({
   }, [pendingApprovals, snap?.received_tick, countdownTick]);
 
   const connectedExternalMcpWorkers = useMemo(
-    () => inferExternalMcpWorkers(tasksSnap?.mcp_clients ?? []),
-    [tasksSnap?.mcp_clients],
+    () => resolveExternalMcpWorkers(tasksSnap?.connected_mcp_workers, tasksSnap?.mcp_clients ?? []),
+    [tasksSnap?.connected_mcp_workers, tasksSnap?.mcp_clients],
   );
 
   const visibleSpaces = useMemo(() => {

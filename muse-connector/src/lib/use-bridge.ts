@@ -318,6 +318,7 @@ export interface AgentTasksSnapshot {
   mcp_last_seen_at?: string | null;
   mcp_last_auth_error_at?: string | null;
   mcp_clients?: ConnectedMcpClient[];
+  connected_mcp_workers?: TargetWorker[];
   default_workspace_mode: WorkspaceMode;
   inbox_mode?: AgentTaskInboxMode;
   spaces: TaskSpaceSummary[];
@@ -391,6 +392,7 @@ export interface GitEvidence {
   out_of_scope_paths_touched: string[];
   diff_stat: string;
   drift_warnings: string[];
+  evidence_complete?: boolean | null;
 }
 export interface TaskResult {
   task_id: string;

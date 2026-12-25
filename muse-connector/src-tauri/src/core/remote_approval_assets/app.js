@@ -1394,6 +1394,30 @@
     banner.append(info, killBtn);
   }
 
+  function formatTargetWorkerLabel(raw) {
+    if (!raw || typeof raw !== "string") return "";
+    switch (raw.toLowerCase()) {
+      case "claude":
+        return "Claude Code";
+      case "codex":
+        return "Codex";
+      case "antigravity":
+        return "Antigravity";
+      case "cursor":
+        return "Cursor";
+      case "omp":
+        return "omp";
+      case "opencode":
+        return "OpenCode";
+      case "windsurf":
+        return "Windsurf";
+      case "cline":
+        return "Cline";
+      default:
+        return "";
+    }
+  }
+
   function renderPendingTasks() {
     const d = t();
     const list = (appState && appState.pending_task_approvals) || [];
@@ -1440,7 +1464,9 @@
         const toLabel = (item.to && item.to.label) || item.token_label || "Muse";
         museVal.textContent = `${fromLabel} → ${toLabel}`;
       } else {
-        museVal.textContent = item.token_label || "Muse";
+        const targetLabel = formatTargetWorkerLabel(item.effective_target_worker || item.target_worker);
+        const originLabel = item.token_label || "Muse";
+        museVal.textContent = targetLabel ? `${originLabel} → ${targetLabel}` : originLabel;
       }
       museCol.append(museLbl, museVal);
 
