@@ -6956,7 +6956,7 @@ mod tests {
             .create_agent_token(
                 crate::core::agent_tokens::AgentTokenDraft {
                     note: "Pickup test".into(),
-                    scopes: p.scopes.clone(),
+                    scopes: p.scopes,
                     agent_task_inbox_mode: AgentTaskInboxMode::NotifyDirect,
                     roots: None,
                 },
