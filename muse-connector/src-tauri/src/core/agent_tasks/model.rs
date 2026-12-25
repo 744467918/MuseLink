@@ -469,6 +469,9 @@ pub struct GitBaseline {
     /// 若基线采集过程中短 HEAD 或脏文件检查失败，标记为 `Some(false)`，防止后续误判为“完整、无变更”。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_complete: Option<bool>,
+    /// 任务基线采集时已确认为 0 commit 空 Git 仓库（unborn HEAD），用于交付时准确采集首次提交证据而不误报残缺。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub started_unborn: bool,
     pub captured_at: String,
 }
 
@@ -910,6 +913,8 @@ pub struct TaskRecord {
     pub routing_override_by: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub routing_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_requeued_routing_gen: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cli_executions: Vec<crate::core::cli_model::Execution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

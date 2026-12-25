@@ -334,6 +334,7 @@ impl AgentTaskRuntime {
             routing_override: None,
             routing_override_by: None,
             routing_generation: 0,
+            last_requeued_routing_gen: None,
             cli_executions: Vec::new(),
             mcp_reported_model: None,
             previous_attempt: None,

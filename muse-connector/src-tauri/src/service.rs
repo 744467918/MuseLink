@@ -230,6 +230,8 @@ pub struct ServiceController {
     pub exiting: AtomicBool,
     maintenance: AtomicBool,
     ntfs_service_observed: AtomicBool,
+    auto_dispatch_running: AtomicBool,
+    auto_dispatch_dirty: AtomicBool,
 }
 impl ServiceController {
     pub fn open(profile: RuntimeProfile) -> Arc<Self> {
@@ -535,6 +537,8 @@ impl ServiceController {
             exiting: AtomicBool::new(false),
             maintenance: AtomicBool::new(false),
             ntfs_service_observed: AtomicBool::new(false),
+            auto_dispatch_running: AtomicBool::new(false),
+            auto_dispatch_dirty: AtomicBool::new(false),
         });
         controller
             .api
@@ -556,12 +560,7 @@ impl ServiceController {
                 if let Some(ctrl) = weak_tasks.upgrade() {
                     ctrl.exec.bump_external_event();
                     ctrl.reconcile_terminal_cli_runs();
-                    tauri::async_runtime::spawn(async move {
-                        let _ = tauri::async_runtime::spawn_blocking(move || {
-                            ctrl.schedule_auto_cli_dispatch();
-                        })
-                        .await;
-                    });
+                    ctrl.trigger_auto_cli_dispatch_coalesced();
                 }
             }));
         }
@@ -569,12 +568,7 @@ impl ServiceController {
             let weak_cli = Arc::downgrade(&controller);
             controller.cli_runner.set_on_finished(Arc::new(move || {
                 if let Some(ctrl) = weak_cli.upgrade() {
-                    tauri::async_runtime::spawn(async move {
-                        let _ = tauri::async_runtime::spawn_blocking(move || {
-                            ctrl.schedule_auto_cli_dispatch();
-                        })
-                        .await;
-                    });
+                    ctrl.trigger_auto_cli_dispatch_coalesced();
                 }
             }));
         }
@@ -3783,6 +3777,61 @@ impl ServiceController {
             ),
         );
         Ok(view)
+    }
+
+    fn trigger_auto_cli_dispatch_coalesced(self: &Arc<Self>) {
+        if self.exiting.load(Ordering::Acquire) || self.maintenance.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let desktop = self.desktop.read().unwrap();
+            if !desktop.agent_tasks_enabled || !desktop.agent_task_auto_run_enabled {
+                return;
+            }
+        }
+        self.auto_dispatch_dirty.store(true, Ordering::Release);
+        if self
+            .auto_dispatch_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let ctrl = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                loop {
+                    struct RunningReset<'a>(&'a AtomicBool);
+                    impl Drop for RunningReset<'_> {
+                        fn drop(&mut self) {
+                            self.0.store(false, Ordering::Release);
+                        }
+                    }
+                    {
+                        let _guard = RunningReset(&ctrl.auto_dispatch_running);
+                        while ctrl.auto_dispatch_dirty.swap(false, Ordering::AcqRel) {
+                            if ctrl.exiting.load(Ordering::Acquire)
+                                || ctrl.maintenance.load(Ordering::Acquire)
+                            {
+                                return;
+                            }
+                            ctrl.schedule_auto_cli_dispatch();
+                        }
+                    }
+                    // Re-check dirty after releasing `running` so a signal arriving between
+                    // `swap(false)` and `store(false)` is never stranded.
+                    if !ctrl.auto_dispatch_dirty.load(Ordering::Acquire)
+                        || ctrl
+                            .auto_dispatch_running
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .await;
+        });
     }
 
     fn schedule_auto_cli_dispatch(&self) {
@@ -12876,11 +12925,10 @@ mod tests {
     async fn p2_cooldown_skips_head_and_wakes_without_new_events() {
         use LocalCliTool::*;
         let (ctrl, p) = p2_controller().await;
+        // FIFO queue order: put the cooled Antigravity task at the head [0], followed by Claude and Codex.
+        let agy = p2_queue(&ctrl, &p, Some(Antigravity), false);
         let claude = p2_queue(&ctrl, &p, Some(Claude), false);
         let codex = p2_queue(&ctrl, &p, Some(Codex), false);
-        // updated_at has second precision; make the cooled task strictly newest.
-        tokio::time::sleep(Duration::from_millis(1050)).await;
-        let agy = p2_queue(&ctrl, &p, Some(Antigravity), false);
         assert_eq!(
             ctrl.agent_tasks.list_queued_auto_dispatch_candidates()[0].task_id,
             agy

@@ -126,7 +126,12 @@ pub(crate) fn parse_target_worker(raw: &str) -> Result<TargetWorker, String> {
     if value.len() > 32 || raw.chars().any(char::is_control) {
         return Err("invalid target_worker".into());
     }
-    match value.to_ascii_lowercase().as_str() {
+    let normalized = value
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_ascii_lowercase();
+    match normalized.as_str() {
         "claude" | "claude_code" | "claude-code" => Ok(TargetWorker::Claude),
         "codex" | "openai-codex" | "openai_codex" | "codex-cli" | "codex_cli" => {
             Ok(TargetWorker::Codex)
@@ -142,7 +147,7 @@ pub(crate) fn parse_target_worker(raw: &str) -> Result<TargetWorker, String> {
             Ok(TargetWorker::Opencode)
         }
         "windsurf" | "windsurf-ide" | "windsurf_ide" => Ok(TargetWorker::Windsurf),
-        "cline" => Ok(TargetWorker::Cline),
+        "cline" | "roo-cline" | "roo_cline" | "roo-code" | "roo_code" => Ok(TargetWorker::Cline),
         _ => Err("unsupported target_worker".into()),
     }
 }
@@ -778,6 +783,7 @@ async fn run_probe_inner(
         Ok(job) => Some(job),
         Err(err) if desktop => {
             let _ = child.kill().await;
+            let _ = child.wait().await;
             return Err(err.to_string());
         }
         Err(_) => None,
@@ -868,7 +874,9 @@ async fn run_probe_inner(
     drop(child_job);
 
     #[cfg(unix)]
-    if desktop && let Some(pgid) = child_pgid {
+    if let Some(pgid) = child_pgid {
+        // Reap any background descendants forked by a wrapper/launcher across both
+        // desktop and custom/model probes, matching Windows `KILL_ON_JOB_CLOSE`.
         unsafe {
             let _ = libc::killpg(pgid, libc::SIGKILL);
         }
@@ -2807,6 +2815,16 @@ async fn run_managed_cli(
 
     #[cfg(windows)]
     drop(child_job);
+
+    #[cfg(unix)]
+    if let Some(pgid) = child_pgid {
+        // Mirror Windows `KILL_ON_JOB_CLOSE`: once the managed CLI leader exits,
+        // clean up any background descendants left in its dedicated process group
+        // so they never leak as orphan daemons or hold stdout/stderr pipes open.
+        unsafe {
+            let _ = libc::killpg(pgid, libc::SIGKILL);
+        }
+    }
 
     let mut stdout_raw = Vec::new();
     let mut stderr_raw = Vec::new();

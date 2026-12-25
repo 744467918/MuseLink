@@ -69,6 +69,59 @@ function formatCountdown(seconds: number): string {
 }
 
 const EXTERNAL_MCP_WORKERS: TargetWorker[] = ["cursor", "omp", "opencode", "windsurf", "cline"];
+
+function computeRemainingSec(baseSec: number, receivedTick?: number, nowTick = performance.now()): number {
+  const elapsedSec = receivedTick !== undefined ? Math.max(0, (nowTick - receivedTick) / 1000) : 0;
+  return Math.max(0, Math.ceil(baseSec - elapsedSec));
+}
+
+function SpacePendingApprovalBanner({
+  count,
+  earliestBaseSec,
+  receivedTick,
+  disabled,
+  onApproveAll,
+}: {
+  count: number;
+  earliestBaseSec: number | null;
+  receivedTick?: number;
+  disabled: boolean;
+  onApproveAll: () => void;
+}) {
+  const { t } = useLanguage();
+  const [tick, setTick] = useState(() => performance.now());
+  useEffect(() => {
+    if (earliestBaseSec === null) return;
+    setTick(performance.now());
+    const timer = window.setInterval(() => setTick(performance.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [earliestBaseSec, receivedTick]);
+
+  const earliestExpiry =
+    earliestBaseSec !== null ? computeRemainingSec(earliestBaseSec, receivedTick, tick) : null;
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning/40 bg-banner-sandbox-bg/25 px-3 py-2 text-xs">
+      <span className="text-status-warning tabular-nums">
+        {earliestExpiry !== null
+          ? earliestExpiry > 0
+            ? t("当前空间有 {0} 条待确认任务，最早 {1} 后自动过期。", count, formatCountdown(earliestExpiry))
+            : t("当前空间有 {0} 条待确认任务，部分任务即将过期。", count)
+          : t("当前空间有 {0} 条待确认任务，超时未确认会自动过期。", count)}
+      </span>
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={disabled}
+        className="h-7 px-2.5 text-xs"
+        onClick={onApproveAll}
+      >
+        <CheckCircle2 data-icon="inline-start" className="size-3.5" />
+        {t("全部确认（{0}）", count)}
+      </Button>
+    </div>
+  );
+}
 const EXTERNAL_MCP_WORKER_SET = new Set<string>(EXTERNAL_MCP_WORKERS);
 
 function resolveExternalMcpWorkers(
@@ -249,26 +302,15 @@ export default function TasksPage({
   }, [profileKey, snap?.revision]);
 
   const pendingApprovals = tasksSnap?.pending_approvals ?? [];
-  const hasPendingApprovals = pendingApprovals.length > 0;
-  const [countdownTick, setCountdownTick] = useState(() => performance.now());
-  useEffect(() => {
-    if (!hasPendingApprovals) return;
-    setCountdownTick(performance.now());
-    const timer = window.setInterval(() => setCountdownTick(performance.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [hasPendingApprovals, snap?.received_tick]);
-
-  const approvalExpiryMap = useMemo(() => {
+  const approvalBaseExpiryMap = useMemo(() => {
     const map = new Map<string, number>();
-    const elapsedSec =
-      snap?.received_tick !== undefined ? Math.max(0, (countdownTick - snap.received_tick) / 1000) : 0;
     for (const item of pendingApprovals) {
       if (typeof item.expires_in_sec === "number" && Number.isFinite(item.expires_in_sec)) {
-        map.set(item.task_id, Math.max(0, Math.ceil(item.expires_in_sec - elapsedSec)));
+        map.set(item.task_id, Math.max(0, item.expires_in_sec));
       }
     }
     return map;
-  }, [pendingApprovals, snap?.received_tick, countdownTick]);
+  }, [pendingApprovals]);
 
   const connectedExternalMcpWorkers = useMemo(
     () => resolveExternalMcpWorkers(tasksSnap?.connected_mcp_workers, tasksSnap?.mcp_clients ?? []),
@@ -1230,7 +1272,8 @@ export default function TasksPage({
       connectedMcpWorkers={connectedExternalMcpWorkers}
       defaultCliTool={defaultCliTool}
       cliRun={selectedCliRun}
-      approvalExpiresInSec={selectedTask ? approvalExpiryMap.get(selectedTask.task_id) ?? null : null}
+      approvalExpiresInSec={selectedTask ? approvalBaseExpiryMap.get(selectedTask.task_id) ?? null : null}
+      approvalReceivedTick={snap?.received_tick}
       onOverrideWorker={handleOverrideWorker}
       onChangeNextRun={setNextRun}
       nextRun={nextRun}
@@ -1257,39 +1300,17 @@ export default function TasksPage({
         <div className="flex shrink-0 flex-col gap-2 border-b border-border bg-surface-rail px-4 py-2.5">
           {pendingApprovalTasksInSpace.length >= 2 ? (() => {
             const expiryValues = pendingApprovalTasksInSpace
-              .map((item) => approvalExpiryMap.get(item.task_id))
+              .map((item) => approvalBaseExpiryMap.get(item.task_id))
               .filter((v): v is number => typeof v === "number");
-            const earliestExpiry = expiryValues.length > 0 ? Math.min(...expiryValues) : null;
+            const earliestBaseSec = expiryValues.length > 0 ? Math.min(...expiryValues) : null;
             return (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning/40 bg-banner-sandbox-bg/25 px-3 py-2 text-xs">
-                <span className="text-status-warning tabular-nums">
-                  {earliestExpiry !== null
-                    ? earliestExpiry > 0
-                      ? t(
-                          "当前空间有 {0} 条待确认任务，最早 {1} 后自动过期。",
-                          pendingApprovalTasksInSpace.length,
-                          formatCountdown(earliestExpiry),
-                        )
-                      : t(
-                          "当前空间有 {0} 条待确认任务，部分任务即将过期。",
-                          pendingApprovalTasksInSpace.length,
-                        )
-                    : t(
-                        "当前空间有 {0} 条待确认任务，超时未确认会自动过期。",
-                        pendingApprovalTasksInSpace.length,
-                      )}
-                </span>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busy || decidingTaskIds.length > 0}
-                  className="h-7 px-2.5 text-xs"
-                  onClick={handleBatchApprovePending}
-                >
-                  <CheckCircle2 data-icon="inline-start" className="size-3.5" />
-                  {t("全部确认（{0}）", pendingApprovalTasksInSpace.length)}
-                </Button>
-              </div>
+              <SpacePendingApprovalBanner
+                count={pendingApprovalTasksInSpace.length}
+                earliestBaseSec={earliestBaseSec}
+                receivedTick={snap?.received_tick}
+                disabled={busy || decidingTaskIds.length > 0}
+                onApproveAll={handleBatchApprovePending}
+              />
             );
           })() : null}
           {!enabled ? (
@@ -1467,7 +1488,8 @@ export default function TasksPage({
             connectedMcpWorkers={connectedExternalMcpWorkers}
             defaultCliTool={defaultCliTool}
             cliRun={selectedCliRun}
-            approvalExpiresInSec={selectedTask ? approvalExpiryMap.get(selectedTask.task_id) ?? null : null}
+            approvalExpiresInSec={selectedTask ? approvalBaseExpiryMap.get(selectedTask.task_id) ?? null : null}
+            approvalReceivedTick={snap?.received_tick}
             onOverrideWorker={handleOverrideWorker}
             onChangeNextRun={setNextRun}
             nextRun={nextRun}

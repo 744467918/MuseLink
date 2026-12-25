@@ -566,6 +566,7 @@ impl AgentTaskRuntime {
             });
         }
         t.to = Some(TaskEndpoint::agent(None));
+        t.last_requeued_routing_gen = Some(t.routing_generation);
         t.mcp_reported_model = None;
         t.host_restarted_stale = false;
         if t.max_handoffs == 0 {

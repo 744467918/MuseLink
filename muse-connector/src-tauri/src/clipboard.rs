@@ -285,6 +285,8 @@ mod platform {
     }
 
     fn run_clipboard_command(cmd: ClipboardCommand, secret: &str) -> io::Result<bool> {
+        use std::time::{Duration, Instant};
+
         // Stdout and stderr must be null so backgrounded clipboard daemons (wl-copy / xclip)
         // never inherit open pipes that would block wait().
         let mut child = Command::new(cmd.program)
@@ -294,10 +296,33 @@ mod platform {
             .stderr(Stdio::null())
             .spawn()?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(secret.as_bytes())?;
-        }
-        let status = child.wait()?;
+        let write_res = if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(secret.as_bytes())
+        } else {
+            Ok(())
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "clipboard utility timed out",
+                    ));
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(err);
+                }
+            }
+        }?;
+        write_res?;
         Ok(status.success())
     }
 

@@ -414,6 +414,7 @@ pub fn capture_baseline(cwd: &Path) -> GitBaseline {
         preexisting_dirty_files: dirty_opt.unwrap_or_default(),
         source_preexisting_dirty_files: None,
         baseline_complete: (!complete).then_some(false),
+        started_unborn: confirmed_empty,
         captured_at,
     }
 }
@@ -765,7 +766,9 @@ pub fn collect_git_evidence(
         && match unborn {
             Some(true) => true,
             Some(false) => {
-                branch.is_some() && head_commit.is_some() && baseline.base_commit.is_some()
+                branch.is_some()
+                    && head_commit.is_some()
+                    && (baseline.base_commit.is_some() || baseline.started_unborn)
             }
             None => false,
         };
@@ -822,6 +825,57 @@ pub fn collect_git_evidence(
             let stat = String::from_utf8_lossy(&stat_out.stdout).trim().to_owned();
             if !stat.is_empty() {
                 diff_stat_parts.push(stat);
+            }
+        } else {
+            collection_complete = false;
+        }
+    } else if baseline.started_unborn && unborn == Some(false) {
+        if let Ok(log_out) = deadline.cmd(
+            effective_cwd,
+            &["log", "--format=%h%x09%s", "--max-count=32", "HEAD"],
+        ) && log_out.status.success()
+        {
+            for line in String::from_utf8_lossy(&log_out.stdout).lines() {
+                if let Some((hash, subject)) = line.split_once('\t') {
+                    new_commits.push(CommitInfo {
+                        hash: hash.trim().to_owned(),
+                        subject: subject.trim().to_owned(),
+                    });
+                }
+            }
+        } else {
+            collection_complete = false;
+        }
+        if let Ok(names_out) = deadline.cmd(
+            effective_cwd,
+            &["ls-tree", "-r", "--name-only", "-z", "HEAD"],
+        ) && names_out.status.success()
+        {
+            let (paths, names_non_utf8) = parse_name_only_paths_checked(&names_out.stdout);
+            if names_non_utf8 {
+                collection_complete = false;
+            }
+            for p in paths {
+                if !p.is_empty() {
+                    committed_files.insert(p);
+                }
+            }
+        } else {
+            collection_complete = false;
+        }
+        if let Some(empty_tree) =
+            deadline.text(effective_cwd, &["hash-object", "-t", "tree", "--stdin"])
+        {
+            let range = format!("{empty_tree}..HEAD");
+            if let Ok(stat_out) = deadline.cmd(effective_cwd, &["diff", "--stat", &range])
+                && stat_out.status.success()
+            {
+                let stat = String::from_utf8_lossy(&stat_out.stdout).trim().to_owned();
+                if !stat.is_empty() {
+                    diff_stat_parts.push(stat);
+                }
+            } else {
+                collection_complete = false;
             }
         } else {
             collection_complete = false;
@@ -2270,6 +2324,7 @@ mod tests {
             preexisting_dirty_files: Vec::new(),
             source_preexisting_dirty_files: None,
             baseline_complete: None,
+            started_unborn: false,
             captured_at: String::new(),
         };
         let mut ev_wt = collect_git_evidence(

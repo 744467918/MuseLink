@@ -37,9 +37,7 @@ use super::super::access::{ERR_NOT_AUTHORIZED, ERR_PROTECTED, Operation};
 use super::super::access_runtime::AccessRuntime;
 use super::super::agent_tokens::{AgentPrincipal, AgentTaskInboxMode};
 use super::super::audit::{AuditEntry, now_iso};
-use super::super::cli_runner::{
-    AutoStartError, TargetWorker, infer_mcp_client_target_worker, parse_target_worker,
-};
+use super::super::cli_runner::{AutoStartError, TargetWorker, infer_mcp_client_target_worker};
 use super::super::token;
 use super::git_ops;
 use super::model::{
@@ -468,17 +466,70 @@ pub struct QueuedAutoDispatchCandidate {
     pub timeout_sec: u64,
 }
 
+const ACTIVE_MCP_CLIENT_TTL_SECS: i64 = 30 * 60;
+
+fn resolve_client_target_worker(client: &ConnectedMcpClient) -> Option<TargetWorker> {
+    client
+        .worker_kind
+        .as_deref()
+        .and_then(infer_mcp_client_target_worker)
+        .or_else(|| infer_mcp_client_target_worker(&client.name))
+}
+
 fn collect_connected_mcp_workers(
     clients: &HashMap<String, ConnectedMcpClient>,
 ) -> Vec<TargetWorker> {
     let mut set = std::collections::BTreeSet::new();
     for client in clients.values() {
-        if let Some(target) = client
-            .worker_kind
-            .as_deref()
-            .and_then(|k| parse_target_worker(k).ok())
-            .or_else(|| infer_mcp_client_target_worker(&client.name))
+        if let Some(target) = resolve_client_target_worker(client) {
+            set.insert(target);
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn collect_active_mcp_workers(
+    clients: &HashMap<String, ConnectedMcpClient>,
+    tasks: &HashMap<String, TaskRecord>,
+    now_sec: i64,
+) -> Vec<TargetWorker> {
+    if clients.is_empty() {
+        return Vec::new();
+    }
+    let mut active_task_targets = std::collections::BTreeSet::new();
+    for task in tasks.values() {
+        if task.archived
+            || !matches!(
+                task.status,
+                AgentTaskStatus::Claimed
+                    | AgentTaskStatus::Planning
+                    | AgentTaskStatus::AwaitingPlanReview
+                    | AgentTaskStatus::Running
+                    | AgentTaskStatus::NeedsInput
+                    | AgentTaskStatus::AwaitingReview
+            )
         {
+            continue;
+        }
+        if let Some(ref w) = task.worker
+            && let Some(target) = infer_mcp_client_target_worker(&w.worker_kind).or_else(|| {
+                w.worker_name
+                    .as_deref()
+                    .and_then(infer_mcp_client_target_worker)
+            })
+        {
+            active_task_targets.insert(target);
+        }
+    }
+    let mut set = std::collections::BTreeSet::new();
+    for client in clients.values() {
+        let Some(target) = resolve_client_target_worker(client) else {
+            continue;
+        };
+        let is_fresh = chrono::DateTime::parse_from_rfc3339(&client.last_seen_at)
+            .map(|dt| now_sec.saturating_sub(dt.timestamp()) <= ACTIVE_MCP_CLIENT_TTL_SECS)
+            .unwrap_or(true);
+        if is_fresh || active_task_targets.contains(&target) {
             set.insert(target);
         }
     }
@@ -1228,16 +1279,21 @@ impl AgentTaskRuntime {
     }
 
     /// 轻量只读筛选等待自动派发本机 CLI 的排队任务：不执行任何 Git 子进程或磁盘体积统计。
+    /// - 按任务创建与入队序号 **FIFO 升序** 调度，防止多任务并发派发时先入队任务被后入队任务无限插队饥饿；
+    /// - 默认不原地重复自拉起已交棒（`previous_attempt.is_some()`）的任务以防死循环，但当用户在交棒后
+    ///   显式执行了桌面改派（`routing_generation > last_requeued_routing_gen`）时允许自动拉起新工具接力一次。
     pub fn list_queued_auto_dispatch_candidates(&self) -> Vec<QueuedAutoDispatchCandidate> {
         let st = self.current_state();
-        let mut items: Vec<(String, QueuedAutoDispatchCandidate)> = st
+        let mut items: Vec<((String, u64, String), QueuedAutoDispatchCandidate)> = st
             .tasks
             .values()
             .filter(|t| {
                 st.mcp_visible(t)
                     && t.direction != TaskDirection::AgentToMuse
                     && t.status == AgentTaskStatus::Queued
-                    && t.previous_attempt.is_none()
+                    && (t.previous_attempt.is_none()
+                        || t.last_requeued_routing_gen
+                            .is_some_and(|prev_gen| t.routing_generation > prev_gen))
             })
             .map(|t| {
                 let cwd = if !t.effective_cwd.as_os_str().is_empty() {
@@ -1246,7 +1302,7 @@ impl AgentTaskRuntime {
                     t.source_cwd.clone()
                 };
                 (
-                    t.updated_at.clone(),
+                    (t.created_at.clone(), t.last_change_seq, t.task_id.clone()),
                     QueuedAutoDispatchCandidate {
                         target_worker: t.effective_target_worker(),
                         routing_generation: t.routing_generation,
@@ -1259,7 +1315,7 @@ impl AgentTaskRuntime {
                 )
             })
             .collect();
-        items.sort_by(|a, b| b.0.cmp(&a.0));
+        items.sort_by(|a, b| a.0.cmp(&b.0));
         items.into_iter().map(|(_, item)| item).collect()
     }
 
@@ -1413,10 +1469,11 @@ impl AgentTaskRuntime {
         checked_still_unmerged
     }
 
-    /// 纯内存只读读取近期已接入 MCP 客户端的抽象工具类别（严禁等待元数据写锁或触发任务到期落盘）。
+    /// 纯内存只读读取近期活跃（30 分钟内有活动或当前仍持有在途任务）的 MCP 客户端抽象工具类别，
+    /// 避免数小时前已关闭的外部 IDE 继续在 `/capabilities` 中误导 Muse 定向派单（严禁等待元数据写锁或触发落盘）。
     pub fn connected_mcp_workers(&self) -> Vec<TargetWorker> {
         let st = self.state.lock().unwrap();
-        collect_connected_mcp_workers(&st.mcp_clients)
+        collect_active_mcp_workers(&st.mcp_clients, &st.tasks, chrono::Utc::now().timestamp())
     }
 
     pub fn override_task_worker(
@@ -1842,6 +1899,7 @@ impl AgentTaskRuntime {
             routing_override: None,
             routing_override_by: None,
             routing_generation: 0,
+            last_requeued_routing_gen: None,
             cli_executions: Vec::new(),
             mcp_reported_model: None,
             previous_attempt: None,
@@ -3258,7 +3316,7 @@ impl AgentTaskRuntime {
         status_filter: Option<AgentTaskStatus>,
         worker_kind: Option<&str>,
     ) -> Vec<McpTaskSummary> {
-        let worker_target = worker_kind.and_then(|raw| parse_target_worker(raw).ok());
+        let worker_target = worker_kind.and_then(infer_mcp_client_target_worker);
         let st = self.current_state();
         let mut list: Vec<McpTaskSummary> = st
             .tasks
@@ -3679,7 +3737,7 @@ impl AgentTaskRuntime {
         external_worktree_path: Option<&str>,
         cli_run_id: Option<&str>,
     ) -> Result<McpClaimPayload, TaskError> {
-        let worker_target = parse_target_worker(&worker.worker_kind).ok();
+        let worker_target = infer_mcp_client_target_worker(&worker.worker_kind);
         let worker_tool = worker_target.and_then(TargetWorker::as_managed_cli);
         worker.validate().map_err(TaskError::Invalid)?;
 
@@ -10136,6 +10194,7 @@ mod tests {
                 routing_override: None,
                 routing_override_by: None,
                 routing_generation: 0,
+                last_requeued_routing_gen: None,
                 cli_executions: Vec::new(),
                 mcp_reported_model: None,
                 previous_attempt: None,
@@ -12315,6 +12374,231 @@ mod tests {
                 .disk_usage
                 .record_bytes
                 > 0
+        );
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn five_dimension_unborn_first_commit_worker_aliases_fifo_rearm_and_mcp_ttl() {
+        let (base, project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+
+        // 1. Unborn empty Git repository -> Agent creates the very first commit (including `.env`):
+        //    evidence must capture the initial commit + files + sensitive path without false incomplete warning.
+        let empty_repo = project_dir.join("fresh_unborn");
+        std::fs::create_dir_all(&empty_repo).unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&empty_repo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "qa@example.com"]);
+        git(&["config", "user.name", "QA"]);
+
+        let (_, unborn_task) = rt
+            .submit_task(
+                &principal,
+                AgentTaskSubmitRequest {
+                    target_worker: Some("Claude Code".into()),
+                    title: "Initial commit in unborn repo".into(),
+                    goal: "Create initial commit cleanly".into(),
+                    root: "work".into(),
+                    cwd: "repo/fresh_unborn".into(),
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["none".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::Inplace),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(300),
+                    max_revisions: Some(1),
+                    idempotency_key: "idem-5d-unborn".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+
+        // 2. Worker alias alignment: `"claude-desktop"` matches `TargetWorker::Claude`, while `"claude-other"` fails.
+        assert!(
+            rt.claim_task(
+                &unborn_task.task_id,
+                WorkerIdentity {
+                    worker_kind: "claude-other".into(),
+                    worker_id: "w-bad".into(),
+                    worker_name: None,
+                    worker_session_id: None,
+                    external_ref: None,
+                    identity_verified: false,
+                    identity_source: "self_reported".into(),
+                },
+                None,
+            )
+            .is_err()
+        );
+        rt.claim_task(
+            &unborn_task.task_id,
+            WorkerIdentity {
+                worker_kind: "claude-desktop".into(),
+                worker_id: "w-claude".into(),
+                worker_name: Some("Claude Desktop".into()),
+                worker_session_id: None,
+                external_ref: None,
+                identity_verified: false,
+                identity_source: "self_reported".into(),
+            },
+            None,
+        )
+        .unwrap();
+
+        std::fs::write(empty_repo.join("app.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(empty_repo.join(".env"), "SECRET=1\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "feat: initial commit"]);
+
+        let res = rt
+            .submit_result(
+                &unborn_task.task_id,
+                "w-claude",
+                ResultSubmitInput {
+                    summary: "Initialized repository".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(res.git_evidence.evidence_complete, Some(true));
+        assert_eq!(res.git_evidence.new_commits.len(), 1);
+        assert!(
+            res.git_evidence
+                .task_changed_files
+                .contains(&"app.rs".to_owned())
+        );
+        assert_eq!(
+            res.git_evidence.sensitive_paths_touched,
+            vec![".env".to_owned()]
+        );
+        assert!(
+            !res.git_evidence
+                .drift_warnings
+                .iter()
+                .any(|w| w == super::git_ops::INCOMPLETE_EVIDENCE_WARNING),
+            "unborn first commit must not trigger incomplete evidence warning"
+        );
+
+        // 3. FIFO auto-dispatch order & handoff re-arm on explicit desktop override:
+        let submit_targeted = |key: &str, target: &str| {
+            rt.submit_task(
+                &principal,
+                AgentTaskSubmitRequest {
+                    target_worker: Some(target.into()),
+                    title: format!("Task {key}"),
+                    goal: "Verify FIFO and handoff re-arm".into(),
+                    root: "work".into(),
+                    cwd: "repo".into(),
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["none".into()],
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    instructions: None,
+                    require_plan_review: false,
+                    workspace_mode: Some(WorkspaceMode::Inplace),
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: Some(300),
+                    max_revisions: Some(1),
+                    idempotency_key: key.into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap()
+            .1
+        };
+        let t_first = submit_targeted("idem-5d-1", "roo-code");
+        assert_eq!(
+            t_first.effective_target_worker,
+            Some(crate::core::cli_runner::TargetWorker::Cline)
+        );
+        let t_second = submit_targeted("idem-5d-2", "codex");
+        let candidates = rt.list_queued_auto_dispatch_candidates();
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|c| c.task_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![t_first.task_id.as_str(), t_second.task_id.as_str()],
+            "auto-dispatch candidates must preserve FIFO arrival order"
+        );
+
+        // Claim `t_first` via `cline-vscode`, then release back to queue -> excluded until reassigned.
+        rt.claim_task(
+            &t_first.task_id,
+            WorkerIdentity {
+                worker_kind: "cline-vscode".into(),
+                worker_id: "w-cline".into(),
+                worker_name: None,
+                worker_session_id: None,
+                external_ref: None,
+                identity_verified: false,
+                identity_source: "self_reported".into(),
+            },
+            None,
+        )
+        .unwrap();
+        let released = rt
+            .release_claim(&t_first.task_id, "w-cline", "quota exhausted", Some("50%"))
+            .unwrap();
+        assert!(
+            !rt.list_queued_auto_dispatch_candidates()
+                .iter()
+                .any(|c| c.task_id == t_first.task_id),
+            "released task must not self-relaunch without an explicit desktop reassignment"
+        );
+        let reassigned = rt
+            .override_task_worker(
+                &t_first.task_id,
+                Some(crate::core::cli_runner::TargetWorker::Codex),
+                released.last_change_seq,
+                "desktop:local",
+            )
+            .unwrap();
+        assert!(
+            rt.list_queued_auto_dispatch_candidates()
+                .iter()
+                .any(|c| c.task_id == t_first.task_id),
+            "explicit desktop reassignment after handoff must re-arm auto-dispatch once"
+        );
+        let _ = reassigned;
+
+        // 4. Stale MCP client TTL on `/capabilities` `connected_mcp_workers()` vs full desktop snapshot:
+        rt.record_mcp_client_activity(Some("windsurf-vscode"), None, None);
+        assert!(
+            rt.connected_mcp_workers()
+                .contains(&crate::core::cli_runner::TargetWorker::Windsurf)
+        );
+        {
+            let mut st = rt.state.lock().unwrap();
+            if let Some(entry) = st.mcp_clients.get_mut("windsurf-vscode") {
+                entry.last_seen_at = "2020-01-01T00:00:00Z".into();
+            }
+        }
+        assert!(
+            !rt.connected_mcp_workers()
+                .contains(&crate::core::cli_runner::TargetWorker::Windsurf),
+            "stale MCP client older than 30m with no active task must expire from /capabilities"
+        );
+        assert!(
+            rt.snapshot()
+                .connected_mcp_workers
+                .contains(&crate::core::cli_runner::TargetWorker::Windsurf),
+            "desktop snapshot retains session MCP clients for manual reassignment UI"
         );
 
         let _ = std::fs::remove_dir_all(base);

@@ -81,6 +81,54 @@ import {
 } from "@/lib/use-bridge";
 import { cn } from "@/lib/utils";
 
+function TaskApprovalCountdown({
+  baseExpiresInSec,
+  receivedTick,
+}: {
+  baseExpiresInSec: number;
+  receivedTick?: number;
+}) {
+  const { t } = useLanguage();
+  const [tick, setTick] = useState(() => performance.now());
+  useEffect(() => {
+    setTick(performance.now());
+    const timer = window.setInterval(() => setTick(performance.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [baseExpiresInSec, receivedTick]);
+
+  const elapsedSec = receivedTick !== undefined ? Math.max(0, (tick - receivedTick) / 1000) : 0;
+  const remaining = Math.max(0, Math.ceil(baseExpiresInSec - elapsedSec));
+  const urgent = remaining <= 120;
+  const text =
+    remaining > 0
+      ? (() => {
+          const s = Math.max(0, Math.floor(remaining));
+          const hrs = Math.floor(s / 3600);
+          const mins = Math.floor((s % 3600) / 60);
+          const secs = s % 60;
+          const pad = (n: number) => String(n).padStart(2, "0");
+          const formatted = hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+          return t("剩余 {0}", formatted);
+        })()
+      : t("即将过期");
+
+  return (
+    <>
+      <span aria-hidden="true" className="opacity-55">
+        ·
+      </span>
+      <span
+        className={cn(
+          "tabular-nums",
+          urgent ? "font-medium text-status-warning" : "text-muted-foreground",
+        )}
+      >
+        {text}
+      </span>
+    </>
+  );
+}
+
 export function TaskDetail({
   task,
   allTasks = [],
@@ -113,6 +161,7 @@ export function TaskDetail({
   defaultCliTool = null,
   cliRun = null,
   approvalExpiresInSec = null,
+  approvalReceivedTick,
   onOverrideWorker,
   onRunWithCli,
   onChangeNextRun,
@@ -165,6 +214,7 @@ export function TaskDetail({
   defaultCliTool?: LocalCliTool | null;
   cliRun?: CliRunView | null;
   approvalExpiresInSec?: number | null;
+  approvalReceivedTick?: number;
   onOverrideWorker?: (task: TaskDetailView, newTool: TargetWorker | null) => void;
   onChangeNextRun?: (choice: LaunchChoice | null) => void;
   savedModels?: Partial<Record<LocalCliTool, string>>;
@@ -1404,22 +1454,6 @@ export function TaskDetail({
 
   const stickyActionBar = (() => {
     if (task.status === "awaiting_approval") {
-      const countdownText =
-        typeof approvalExpiresInSec === "number"
-          ? approvalExpiresInSec > 0
-            ? (() => {
-                const s = Math.max(0, Math.floor(approvalExpiresInSec));
-                const hrs = Math.floor(s / 3600);
-                const mins = Math.floor((s % 3600) / 60);
-                const secs = s % 60;
-                const pad = (n: number) => String(n).padStart(2, "0");
-                const formatted = hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
-                return t("剩余 {0}", formatted);
-              })()
-            : t("即将过期")
-          : null;
-      const countdownUrgent =
-        typeof approvalExpiresInSec === "number" && approvalExpiresInSec <= 120;
       return (
         <div className={stickyRowClass}>
           <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
@@ -1428,18 +1462,11 @@ export function TaskDetail({
                 ? t("确认无误后将发送至 {0} 收件箱", museLabel)
                 : t("核对信息后即可确认此任务")}
             </span>
-            {countdownText ? (
-              <>
-                <span aria-hidden="true" className="opacity-55">·</span>
-                <span
-                  className={cn(
-                    "tabular-nums",
-                    countdownUrgent ? "font-medium text-status-warning" : "text-muted-foreground",
-                  )}
-                >
-                  {countdownText}
-                </span>
-              </>
+            {typeof approvalExpiresInSec === "number" ? (
+              <TaskApprovalCountdown
+                baseExpiresInSec={approvalExpiresInSec}
+                receivedTick={approvalReceivedTick}
+              />
             ) : null}
           </span>
           <div className="flex items-center gap-2">

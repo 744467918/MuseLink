@@ -906,7 +906,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "worker_kind": { "type": "string", "description": "Include untargeted tasks and tasks assigned to this worker kind" },
+                    "worker_kind": { "type": "string", "description": "Include untargeted tasks and tasks assigned to this worker kind (standard IDs: claude, codex, antigravity, cursor, omp, opencode, windsurf, cline)" },
                     "space_id": { "type": "string", "description": "Optional task space ID filter" },
                     "status": { "type": "string", "description": "Optional status filter (e.g. queued, running, planning)" }
                 }
@@ -921,7 +921,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "task_id": { "type": "string" },
                     "cli_run_id": { "type": ["string", "null"], "minLength": 1, "pattern": "\\S", "description": "Optional non-blank local launch reference (string or null), only when supplied in a MuseLink pickup prompt." },
-                    "worker_kind": { "type": "string", "description": "Client kind, e.g. antigravity, cursor, codex, claude_code, orca" },
+                    "worker_kind": { "type": "string", "description": "Client kind (use standard ID when matching a targeted task: claude, codex, antigravity, cursor, omp, opencode, windsurf, cline)" },
                     "worker_id": { "type": "string", "description": "Unique identifier for this worker session" },
                     "worker_name": { "type": "string", "description": "Human-readable client display name" },
                     "worker_session_id": { "type": "string" },
