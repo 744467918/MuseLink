@@ -819,8 +819,10 @@ pub fn collect_git_evidence(
         }
     }
     if let Some(range) = range {
-        if let Ok(names_out) = deadline.cmd(effective_cwd, &["diff", "--name-only", "-z", &range])
-            && names_out.status.success()
+        if let Ok(names_out) = deadline.cmd(
+            effective_cwd,
+            &["diff", "--no-relative", "--name-only", "-z", &range],
+        ) && names_out.status.success()
         {
             let (paths, names_non_utf8) = parse_name_only_paths_checked(&names_out.stdout);
             if names_non_utf8 {
@@ -834,7 +836,8 @@ pub fn collect_git_evidence(
         } else {
             collection_complete = false;
         }
-        if let Ok(stat_out) = deadline.cmd(effective_cwd, &["diff", "--stat", &range])
+        if let Ok(stat_out) =
+            deadline.cmd(effective_cwd, &["diff", "--no-relative", "--stat", &range])
             && stat_out.status.success()
         {
             let stat = String::from_utf8_lossy(&stat_out.stdout).trim().to_owned();
@@ -866,7 +869,8 @@ pub fn collect_git_evidence(
             deadline.text(effective_cwd, &["hash-object", "-t", "tree", "--stdin"])
         {
             let range = format!("{empty_tree}..HEAD");
-            if let Ok(stat_out) = deadline.cmd(effective_cwd, &["diff", "--stat", &range])
+            if let Ok(stat_out) =
+                deadline.cmd(effective_cwd, &["diff", "--no-relative", "--stat", &range])
                 && stat_out.status.success()
             {
                 let stat = String::from_utf8_lossy(&stat_out.stdout).trim().to_owned();
@@ -881,7 +885,7 @@ pub fn collect_git_evidence(
         }
     }
 
-    if let Ok(wt_out) = deadline.cmd(effective_cwd, &["diff", "--stat"])
+    if let Ok(wt_out) = deadline.cmd(effective_cwd, &["diff", "--no-relative", "--stat"])
         && wt_out.status.success()
     {
         let wt_stat = String::from_utf8_lossy(&wt_out.stdout).trim().to_owned();
@@ -2053,6 +2057,75 @@ mod tests {
             ]);
             assert_eq!(collect().evidence_complete, Some(false));
         }
+    }
+
+    #[test]
+    fn baseline_diff_from_subdirectory_ignores_diff_relative_config() {
+        let dir = Fixture::new();
+        let repo = dir.0.join("existing");
+        let app = repo.join("app");
+        fs::create_dir_all(&app).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "diff.relative", "true"]);
+        fs::write(repo.join("main.rs"), "v0\n").unwrap();
+        fs::write(app.join("main.rs"), "sub0\n").unwrap();
+        git(&["add", "-f", "."]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-m",
+            "base",
+        ]);
+        let baseline = capture_baseline(&app);
+        assert!(baseline.base_commit.is_some());
+
+        fs::write(repo.join(".env"), "SECRET=1\n").unwrap();
+        fs::write(repo.join("main.rs"), "v1\n").unwrap();
+        fs::write(app.join("main.rs"), "sub1\n").unwrap();
+        git(&["add", "-f", "."]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-m",
+            "changes",
+        ]);
+        fs::write(repo.join("main.rs"), "v2-uncommitted\n").unwrap();
+
+        let evidence = collect_git_evidence(
+            &app,
+            WorkspaceMode::Inplace,
+            &baseline,
+            &["app".into()],
+            &[],
+        );
+        assert_eq!(evidence.evidence_complete, Some(true));
+        assert_eq!(
+            evidence.task_changed_files,
+            [".env", "app/main.rs", "main.rs"]
+        );
+        assert_eq!(evidence.sensitive_paths_touched, [".env"]);
+        assert_eq!(evidence.out_of_scope_paths_touched, [".env", "main.rs"]);
+        assert!(evidence.diff_stat.contains(".env"));
+        assert!(evidence.diff_stat.contains("app/main.rs"));
+        assert!(evidence.diff_stat.contains("(uncommitted)"));
     }
 
     #[test]

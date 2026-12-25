@@ -27,8 +27,8 @@
   - 在 `src/components/tasks/cli-model.tsx` 中修复 `ModelListPanel` 短前缀排序、键盘焦点/悬停/回车与输入法组合态同步，扁平化模型列表并将已存默认项置顶标记「默认 ✓」、定向任务弹窗隐藏重复顶部工具切换栏、思考档位首项更名为「默认」并保留全部 9 档动态思考级别；在 `task-detail.tsx`、`task-sidebar.tsx`、`archived-collab-dialog.tsx`、`pages/tasks.tsx` 与四语 `messages.ts` 中统一路由行品牌图标齐平、新增待确认任务实时过期倒计时、整理「⋯」菜单为白字副本操作 → 分割线 → 归档 + 唯一红色删除项并优化归档弹窗交互。
 
 ### 修复
-- **交棒与交付核验**：重新开放的任务会等待接手，显式改派后只自动启动一次。修复从子目录首次提交时遗漏仓库其他文件的问题，归档长列表现在可滚动到底。
-  - 自动执行会复核最新任务状态并保留接力提示。Git 采证无法定位原仓或新增提交超过 32 条时会提示证据不完整。Unix 下先清理同组子进程，再回收主进程。
+- **修复交棒后误重复自动拉起、子目录空仓首提漏采与归档长列表滚动截断**：重新开放的任务现严格等待人工执行、改派或外部 Agent 领取，显式改派后本代次仅自动启动一次；空 Git 仓库在子目录中创建首笔提交时完整采集全仓相对路径与敏感文件告警，并修复了归档弹窗长列表无法滚至末行的问题。
+  - 在 `core/agent_tasks/{model,runtime}.rs`、`core/cli_runner.rs` 与 `service.rs` 中将 `auto_dispatch_eligible()` 校验贯通候选扫描、工作区准备、晋升守卫与派生前原子落盘（同时为自动接力补齐前任进度提示、为单飞门闩采用 `SeqCst` 与入池前 RAII 守卫、统一 MCP `worker_kind` 控制符预检）；在 `git_ops.rs` 中为首提 `ls-tree` 补齐 `--full-tree`、为有基线 `git diff` 显式加 `--no-relative` 免疫 `diff.relative=true` 配置，并在原仓失联或新增提交超 32 条时显式标记证据不完整；在 `cli_runner.rs` 中于 Unix 下通过 `waitid(..., WNOHANG | WNOWAIT)` 先清理进程组再回收组首；在 `archived-collab-dialog.tsx` 中为分组容器补齐 `shrink-0` 解除滚动裁切，并同步四语重开提示与五语 README Stars 链接。
 - **根治任务确认/接取后界面刷新延迟、长时间转圈与误报 `task is not awaiting approval` 的问题**（[#73](https://github.com/Aenvo/MuseLink/issues/73)）：拆分通知与快速列表热路径以避免重复磁盘遍历与慢 Git 查询，审批操作现即时以权威结果落态并阻止延迟返回的旧列表回退状态，快速重复点击或大量任务下不再长时间转圈；同时修复打开已归档任务旧通知触发反复刷新的问题。
   - 在 `core/agent_tasks/{runtime,collaboration}.rs` 与 `service.rs` 中新增纯内存 `list_tasks_for_notifications()`、跳过归档与磁盘遍历的快速列表路径、带写操作失效的 15 秒 `worktree_unmerged_cache` 与单调递增 `AgentTasksSnapshot.change_seq`（补载旧终态任务时推进全局 `change_seq` 并推送变更通知），并补齐 `"task is not awaiting approval"` 四语本地化；前端 `pages/tasks.tsx` 与 `archived-collab-dialog.tsx` 改由 `change_seq` 驱动单飞合并刷新与失败尾部补拉、按 `last_change_seq` 合并防止旧快照覆盖、为单项与批量审批共享在途保护、按通知 `nonce` 单次补拉缺失目标、支持归档列表手动刷新与显式刷新复核外部合并结果，未实测磁盘体积前不再显示为 `0 B`。
 - **修复回收站清理选择被延迟详情重置、隔离副本补丁导出缺口与非 ASCII 别名编码回归**（[#67](https://github.com/Aenvo/MuseLink/issues/67)）：移至回收站时关闭副本清理后，延迟返回的任务详情不再重新勾选它，详情加载失败时禁止危险确认并支持重试；同时彻底封堵隔离副本清理与分离 HEAD 场景下跳过补丁导出的风险，并补齐非 ASCII 根目录别名编码回归验证。
