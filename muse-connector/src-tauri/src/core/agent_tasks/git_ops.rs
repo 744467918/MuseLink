@@ -2037,7 +2037,8 @@ mod tests {
         assert_eq!(evidence.out_of_scope_paths_touched, [".env", "main.rs"]);
         fs::write(repo.join("new.txt"), "untracked").unwrap();
         assert!(collect().task_changed_files.contains(&"new.txt".to_owned()));
-        #[cfg(unix)]
+        // macOS APFS rejects non-UTF-8 filenames at the VFS layer with EILSEQ (errno 92).
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             use std::os::unix::ffi::OsStrExt;
             fs::write(
