@@ -453,6 +453,10 @@ pub struct SearchBackendSettings {
 #[serde(default)]
 pub struct DesktopState {
     #[serde(default)]
+    pub health_poll_interval_sec: Option<u64>,
+    #[serde(default)]
+    pub exposed_custom_mcp_workers: std::collections::BTreeSet<String>,
+    #[serde(default)]
     pub scheduled_grants_min_revision: u64,
     pub schema_version: u32,
     pub desired_enabled: bool,
@@ -501,7 +505,16 @@ pub struct DesktopState {
     #[serde(default)]
     pub search_backend: SearchBackendSettings,
 }
+pub const DEFAULT_HEALTH_POLL_INTERVAL_SEC: u64 = 15;
+pub const ALLOWED_HEALTH_POLL_INTERVALS: &[u64] = &[15, 30, 60, 120];
+
 impl DesktopState {
+    pub fn effective_health_poll_interval_sec(&self) -> u64 {
+        self.health_poll_interval_sec
+            .unwrap_or(DEFAULT_HEALTH_POLL_INTERVAL_SEC)
+            .clamp(15, 120)
+    }
+
     pub(crate) fn effective_allowed_auto_tools(
         &self,
     ) -> std::collections::BTreeSet<crate::core::cli_runner::LocalCliTool> {
@@ -519,6 +532,8 @@ impl DesktopState {
 impl Default for DesktopState {
     fn default() -> Self {
         Self {
+            health_poll_interval_sec: None,
+            exposed_custom_mcp_workers: Default::default(),
             scheduled_grants_min_revision: 0,
             schema_version: 1,
             desired_enabled: false,

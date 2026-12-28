@@ -1646,6 +1646,304 @@ fn is_tailscale_coordination_health_warning(warning: &str) -> bool {
     .any(|kw| lower.contains(kw))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MeshAuditSeverity {
+    Ok,
+    Info,
+    Warning,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MeshAuditPortFinding {
+    pub port: u16,
+    pub service: String,
+    pub exposed_non_loopback: bool,
+    pub bind_summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MeshAuditCommandHint {
+    pub title: String,
+    pub description: String,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MeshAuditReport {
+    pub platform: String,
+    pub checked_at: String,
+    pub severity: MeshAuditSeverity,
+    pub tailscale_installed: bool,
+    pub tailscale_running: bool,
+    pub exposure_mode: String,
+    pub peer_count: usize,
+    pub health_warnings: Vec<String>,
+    pub risky_ports: Vec<MeshAuditPortFinding>,
+    pub hints: Vec<MeshAuditCommandHint>,
+}
+
+fn mesh_service(port: u16) -> Option<&'static str> {
+    match port {
+        445 => Some("SMB"),
+        3389 => Some("RDP"),
+        5900 => Some("VNC"),
+        22 => Some("SSH"),
+        _ => None,
+    }
+}
+
+fn mesh_listener(ip: std::net::IpAddr, port: u16) -> Option<MeshAuditPortFinding> {
+    let ip = ip.to_canonical();
+    if ip.is_loopback() {
+        return None;
+    }
+    let service = mesh_service(port)?;
+    let bind = match (ip.is_unspecified(), ip.is_ipv4()) {
+        (true, true) => "0.0.0.0",
+        (true, false) => "[::]",
+        (false, true) => "IPv4",
+        (false, false) => "IPv6",
+    };
+    Some(MeshAuditPortFinding {
+        port,
+        service: service.into(),
+        exposed_non_loopback: true,
+        bind_summary: format!("{bind}:{port}"),
+    })
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn parse_mesh_netstat(text: &str, mac: bool) -> Vec<MeshAuditPortFinding> {
+    text.lines()
+        .filter_map(|line| {
+            let mut columns = line.split_whitespace();
+            let proto = columns.next()?;
+            let local = if mac {
+                if !matches!(proto, "tcp4" | "tcp6" | "tcp46") {
+                    return None;
+                }
+                let local = columns.nth(2)?;
+                if columns.nth(1)? != "LISTEN" {
+                    return None;
+                }
+                local
+            } else {
+                if !proto.eq_ignore_ascii_case("TCP") {
+                    return None;
+                }
+                let local = columns.next()?;
+                if !columns.nth(1)?.eq_ignore_ascii_case("LISTENING") {
+                    return None;
+                }
+                local
+            };
+            let (host, port) = local.rsplit_once(if mac { '.' } else { ':' })?;
+            let host = host.trim_matches(['[', ']']).split('%').next()?;
+            let host = match host {
+                "*" if proto == "tcp6" => "::",
+                "*" => "0.0.0.0",
+                _ => host,
+            };
+            mesh_listener(host.parse().ok()?, port.parse().ok()?)
+        })
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_mesh_proc(text: &str) -> Vec<MeshAuditPortFinding> {
+    text.lines()
+        .filter_map(|line| {
+            let mut columns = line.split_whitespace();
+            let (raw, port) = columns.nth(1)?.split_once(':')?;
+            if columns.nth(1)? != "0A" || !raw.is_ascii() || !matches!(raw.len(), 8 | 32) {
+                return None;
+            }
+            let port = u16::from_str_radix(port, 16).ok()?;
+            mesh_service(port)?;
+            // Linux prints each 32-bit address word in native byte order.
+            let mut octets = [0u8; 16];
+            for offset in (0..raw.len()).step_by(8) {
+                let word = u32::from_str_radix(&raw[offset..offset + 8], 16).ok()?;
+                octets[offset / 2..offset / 2 + 4].copy_from_slice(&word.to_ne_bytes());
+            }
+            let ip = if raw.len() == 8 {
+                std::net::IpAddr::from([octets[0], octets[1], octets[2], octets[3]])
+            } else {
+                std::net::IpAddr::from(octets)
+            };
+            mesh_listener(ip, port)
+        })
+        .collect()
+}
+
+pub fn evaluate_mesh_audit(
+    platform: &str,
+    exposure_mode: &str,
+    tailscale_status_json: Option<&Value>,
+    listeners: &[MeshAuditPortFinding],
+) -> MeshAuditReport {
+    let running = tailscale_status_json.is_some_and(|s| s["BackendState"] == "Running");
+    let peer_count = tailscale_status_json
+        .and_then(|s| s["Peer"].as_object())
+        .map_or(0, |p| p.len());
+    let health_warnings = tailscale_status_json
+        .map(|s| extract_tailscale_health(s).0)
+        .unwrap_or_default();
+    let mut risky_ports = Vec::new();
+    let mut hints = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for listener in listeners.iter().filter(|l| l.exposed_non_loopback) {
+        let port = listener.port;
+        let Some(service) = mesh_service(port) else {
+            continue;
+        };
+        // Rebuild the summary from a small vocabulary even for supplied fixtures.
+        let bind = match listener
+            .bind_summary
+            .rsplit_once(':')
+            .map(|(prefix, _)| prefix)
+        {
+            Some(v @ ("0.0.0.0" | "[::]" | "IPv4" | "IPv6")) => v,
+            Some(v) if v.contains(':') => "IPv6",
+            _ => "IPv4",
+        };
+        let bind_summary = format!("{bind}:{port}");
+        if risky_ports
+            .iter()
+            .any(|p: &MeshAuditPortFinding| p.bind_summary == bind_summary)
+        {
+            continue;
+        }
+        risky_ports.push(MeshAuditPortFinding {
+            port,
+            service: service.into(),
+            exposed_non_loopback: true,
+            bind_summary,
+        });
+        if !seen.insert(port) {
+            continue;
+        }
+        let command = match platform {
+            "windows" => format!(
+                "Get-NetTCPConnection -State Listen -LocalPort {port} | Select-Object LocalAddress,LocalPort,OwningProcess"
+            ),
+            "macos" => format!("lsof -nP -iTCP:{port} -sTCP:LISTEN"),
+            "linux" => format!("ss -ltnp 'sport = :{port}'"),
+            _ => continue,
+        };
+        hints.push(MeshAuditCommandHint {
+            title: msgf(
+                "检查 {} 端口 {}",
+                "Review {} port {}",
+                "{} ポート {} を確認",
+                "{} 포트 {} 확인",
+                &[&service, &port],
+            ),
+            description: msg(
+                "先确认监听进程。若无需远程访问，请在服务设置中限定为仅本机监听。",
+                "Check the listening process. If remote access is unnecessary, restrict the service to loopback in its settings.",
+                "待受プロセスを確認し、リモートアクセスが不要ならサービス設定でループバックに限定してください。",
+                "수신 프로세스를 확인하고 원격 접속이 필요 없다면 서비스 설정에서 루프백만 허용하세요.",
+            ),
+            command,
+        });
+    }
+    let severity = if !risky_ports.is_empty() {
+        MeshAuditSeverity::Warning
+    } else if !health_warnings.is_empty() || (tailscale_status_json.is_some() && !running) {
+        MeshAuditSeverity::Info
+    } else {
+        MeshAuditSeverity::Ok
+    };
+    MeshAuditReport {
+        platform: platform.to_owned(),
+        checked_at: String::new(),
+        severity,
+        tailscale_installed: tailscale_status_json.is_some(),
+        tailscale_running: running,
+        exposure_mode: exposure_mode.into(),
+        peer_count,
+        health_warnings,
+        risky_ports,
+        hints,
+    }
+}
+
+async fn mesh_listeners() -> Option<Vec<MeshAuditPortFinding>> {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        #[cfg(windows)]
+        let (path, args) = (
+            PathBuf::from(std::env::var_os("SystemRoot")?).join("System32/netstat.exe"),
+            ["-ano", "-p", "TCP"],
+        );
+        #[cfg(target_os = "macos")]
+        let (path, args) = (PathBuf::from("/usr/sbin/netstat"), ["-an", "-p", "tcp"]);
+        let text = tokio::time::timeout(Duration::from_secs(3), run_cli(&path, &args))
+            .await
+            .ok()?
+            .ok()?;
+        Some(parse_mesh_netstat(&text, cfg!(target_os = "macos")))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut found = Vec::new();
+        let mut read = false;
+        for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            if let Ok(text) = tokio::fs::read_to_string(path).await {
+                read = true;
+                found.extend(parse_mesh_proc(&text));
+            }
+        }
+        read.then_some(found)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+pub async fn run_tailscale_mesh_audit(exposure_mode: &str) -> MeshAuditReport {
+    let exe = tauri::async_runtime::spawn_blocking(|| discover_executable("tailscale.exe"))
+        .await
+        .ok()
+        .flatten();
+    let status = async {
+        let text = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_cli(exe.as_deref()?, &["status", "--json"]),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        serde_json::from_str::<Value>(&text)
+            .ok()
+            .filter(Value::is_object)
+    };
+    let (status, listeners) = tokio::join!(status, mesh_listeners());
+    let mut report = evaluate_mesh_audit(
+        std::env::consts::OS,
+        exposure_mode,
+        status.as_ref(),
+        listeners.as_deref().unwrap_or_default(),
+    );
+    report.checked_at = crate::core::audit::now_iso();
+    report.tailscale_installed = exe.is_some();
+    if listeners.is_none() || (exe.is_some() && status.is_none()) {
+        report.health_warnings.push(msg(
+            "部分只读检查未能完成，请稍后重试。",
+            "Some read-only checks could not finish. Try again later.",
+            "一部の読み取り専用チェックを完了できませんでした。後でもう一度お試しください。",
+            "일부 읽기 전용 점검을 완료하지 못했습니다. 나중에 다시 시도하세요.",
+        ));
+        if report.risky_ports.is_empty() {
+            report.severity = MeshAuditSeverity::Info;
+        }
+    }
+    report
+}
+
 fn extract_tailscale_health(node: &Value) -> (Vec<String>, bool) {
     let mut warnings = Vec::new();
     let mut coordination_issue = false;
@@ -2342,6 +2640,86 @@ fn ensure_exclusive_mapping_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn phase4_10_mesh_audit_redacts_endpoints_and_limits_hints() {
+        let status = json!({"BackendState":"Running","Peer":{"private-machine":{},"private-other":{}},"Health":[]});
+        let listeners = parse_mesh_netstat(
+            "TCP 192.168.2.8:445 0.0.0.0:0 LISTENING 23\nTCP [::]:3389 [::]:0 LISTENING 40",
+            false,
+        );
+        for (os, cmd) in [
+            ("windows", "Get-NetTCPConnection "),
+            ("linux", "ss -ltnp "),
+            ("macos", "lsof -nP "),
+        ] {
+            let report = evaluate_mesh_audit(os, "funnel", Some(&status), &listeners);
+            assert_eq!(report.severity, MeshAuditSeverity::Warning);
+            assert_eq!(report.exposure_mode, "funnel");
+            assert!(report.tailscale_running && report.tailscale_installed);
+            assert_eq!(report.peer_count, 2);
+            assert_eq!(report.risky_ports.len(), 2);
+            assert_eq!(report.hints.len(), 2);
+            for (hint, port) in report.hints.iter().zip([445, 3389]) {
+                assert!(hint.command.starts_with(cmd) && hint.command.contains(&port.to_string()));
+                assert!(!hint.title.is_empty() && !hint.description.is_empty());
+            }
+            let raw = serde_json::to_string(&report).unwrap();
+            assert!(!raw.contains("192.168.2.8") && !raw.contains("private-machine"));
+            assert_eq!(
+                evaluate_mesh_audit(os, "serve", Some(&status), &[]).severity,
+                MeshAuditSeverity::Ok
+            );
+        }
+        assert_eq!(
+            platform_exe_name("tailscale.exe"),
+            if cfg!(windows) {
+                "tailscale.exe"
+            } else {
+                "tailscale"
+            }
+        );
+    }
+
+    #[test]
+    fn phase4_11_loopback_and_listener_parsing() {
+        let win = parse_mesh_netstat(
+            "TCP 127.0.0.1:22 0.0.0.0:0 LISTENING 10
+TCP [::1]:445 [::]:0 LISTENING 11
+TCP [::ffff:127.0.0.1]:445 [::]:0 LISTENING 12
+TCP 0.0.0.0:445 0.0.0.0:0 LISTENING 13
+TCP [::]:3389 [::]:0 LISTENING 14
+TCP 0.0.0.0:5900 1.2.3.4:23 ESTABLISHED 15
+TCP 0.0.0.0:80 0.0.0.0:0 LISTENING 16",
+            false,
+        );
+        assert_eq!(
+            win.iter()
+                .map(|p| p.bind_summary.as_str())
+                .collect::<Vec<_>>(),
+            ["0.0.0.0:445", "[::]:3389"]
+        );
+        let linux = parse_mesh_proc(
+            "0: 0100007F:0016 00000000:0000 0A
+1: 00000000000000000000000001000000:01BD 0 0A
+2: 00000000:01BD 0 0A
+3: 00000000000000000000000000000000:0D3D 0 0A
+4: 00000000:170C 0 01
+5: 00000000:0050 0 0A",
+        );
+        assert_eq!(linux, win);
+        let mac = parse_mesh_netstat(
+            "tcp4 0 0 127.0.0.1.22 *.* LISTEN
+tcp6 0 0 ::1.5900 *.* LISTEN
+tcp4 0 0 *.22 *.* LISTEN
+tcp6 0 0 *.5900 *.* LISTEN",
+            true,
+        );
+        assert_eq!(
+            mac.iter().map(|p| p.service.as_str()).collect::<Vec<_>>(),
+            ["SSH", "VNC"]
+        );
+    }
+
     fn foreign_funnel_cfg(ports: &[u16]) -> Value {
         let mut web = serde_json::Map::new();
         let mut tcp = serde_json::Map::new();

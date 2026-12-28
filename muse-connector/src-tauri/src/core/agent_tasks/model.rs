@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+pub const QUEUED_UNCLAIMED_ALERT_SECS: i64 = 180;
 pub const DEFAULT_SPACE_ID: &str = "default";
 pub const MAX_TITLE_CHARS: usize = 120;
 pub const MAX_GOAL_CHARS: usize = 1000;
@@ -1104,6 +1105,37 @@ impl TaskRecord {
         self.token_id == token && self.visible_to_muse()
     }
 
+    pub fn queued_unclaimed_stale_at(&self, now_sec: i64) -> bool {
+        self.status == AgentTaskStatus::Queued
+            && self.worker.is_none()
+            && chrono::DateTime::parse_from_rfc3339(&self.updated_at)
+                .or_else(|_| chrono::DateTime::parse_from_rfc3339(&self.created_at))
+                .is_ok_and(|at| {
+                    now_sec.saturating_sub(at.timestamp()) >= QUEUED_UNCLAIMED_ALERT_SECS
+                })
+    }
+
+    pub fn needs_attention_at(&self, now_sec: i64) -> bool {
+        self.needs_attention() || self.queued_unclaimed_stale_at(now_sec)
+    }
+
+    pub fn attention_reason_at(&self, now_sec: i64) -> Option<&'static str> {
+        use AgentTaskStatus::*;
+        Some(match self.status {
+            AwaitingApproval => "awaiting_approval",
+            AwaitingPlanReview => "awaiting_plan_review",
+            NeedsInput => "needs_input",
+            AwaitingReview => "awaiting_review",
+            EscalatedToUser => "escalated_to_user",
+            BlockedByDependency => "blocked_by_dependency",
+            AwaitingMuseAck => "awaiting_muse_ack",
+            _ if self.host_restarted_stale && self.status.is_active() => "host_restarted_stale",
+            _ if self.needs_result_ack() => "result_ack_required",
+            _ if self.queued_unclaimed_stale_at(now_sec) => "queued_unclaimed_timeout",
+            _ => return None,
+        })
+    }
+
     pub fn needs_result_ack(&self) -> bool {
         self.direction == TaskDirection::MuseToAgent
             && self.status == AgentTaskStatus::Completed
@@ -1482,6 +1514,10 @@ pub struct MuseResultNoticeView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentTaskStatusView {
+    #[serde(default)]
+    pub needs_attention: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_reason: Option<String>,
     pub result_ack_required: bool,
     pub result_acked_at: Option<String>,
     pub target_worker: Option<TargetWorker>,
@@ -1558,6 +1594,10 @@ pub struct AgentTaskStatusView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskDetailView {
+    #[serde(default)]
+    pub needs_attention: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention_reason: Option<String>,
     pub space_default_worker: Option<TargetWorker>,
     pub effective_acceptance_mode: AcceptanceMode,
     pub effective_require_plan_review: bool,
@@ -1665,6 +1705,10 @@ pub struct ConnectedMcpClient {
     #[serde(skip)]
     pub capability_eligible: bool,
     #[serde(skip)]
+    pub custom_slug: Option<String>,
+    #[serde(skip)]
+    pub custom_last_seen_at: Option<String>,
+    #[serde(skip)]
     pub resolved_name_worker: Option<TargetWorker>,
     #[serde(skip)]
     pub resolved_kind_worker: Option<TargetWorker>,
@@ -1676,7 +1720,19 @@ pub struct ConnectedMcpClient {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct DiscoveredMcpClientView {
+    pub slug: String,
+    pub client_name: String,
+    pub version: Option<String>,
+    pub last_seen_at: String,
+    pub request_count: u64,
+    pub exposed_to_muse: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AgentTasksSnapshot {
+    #[serde(default)]
+    pub discovered_mcp_clients: Vec<DiscoveredMcpClientView>,
     pub enabled: bool,
     pub mcp_running: bool,
     pub mcp_port: Option<u16>,

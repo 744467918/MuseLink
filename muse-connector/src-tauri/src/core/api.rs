@@ -1452,8 +1452,37 @@ async fn agent_roots(State(state): State<ApiState>, request: Request) -> Respons
         };
         let (exec_cwd_required_roots, network_roots) = access.agent_root_hints_for(principal);
         let tasks_available = task_state.agent_tasks_for(principal).is_some();
+        use super::exec_policy::{DEFAULT_TIMEOUT_SEC, ExecMode, MAX_TIMEOUT_SEC};
+        let enabled = exec.as_ref().is_some_and(|e| e.available_for(principal));
+        let modes: Vec<_> = [
+            ExecMode::Direct,
+            ExecMode::Powershell,
+            ExecMode::Cmd,
+            ExecMode::Sh,
+            ExecMode::Bash,
+            ExecMode::Zsh,
+        ]
+        .into_iter()
+        .filter(|m| m.is_supported_on_current_os())
+        .collect();
+        let search = aliases(Operation::Search);
+        // IndexStatus also contains local storage statistics. Export only the phase.
+        let index = serde_json::to_value(access.index_status()).unwrap_or_default();
+        let phase = index["state"].as_str().unwrap_or("unavailable");
+        let searchable = !search.is_empty() && matches!(phase, "ready" | "directory_search");
         Some(json!({
-            "exec": exec.as_ref().is_some_and(|e| e.available_for(principal)),
+            "exec": enabled,
+            "exec_capabilities": {
+                "enabled": enabled,
+                "default_timeout_sec": DEFAULT_TIMEOUT_SEC,
+                "max_timeout_sec": MAX_TIMEOUT_SEC,
+                "max_output_bytes": super::exec_runtime::MAX_STREAM_BYTES,
+                "write_restricted_sandbox": true,
+                "sandbox_scope": "workspace_only",
+                "unsandboxed_requires_approval": true,
+                "supported_modes": modes,
+            },
+            "search_index_status": {"state": phase, "searchable": searchable},
             "agent_tasks": tasks_available,
             "agent_task_role": tasks_available.then_some(principal.agent_task_role),
             "agent_task_modes": if tasks_available { json!(["mcp_desktop"]) } else { json!([]) },
@@ -1461,7 +1490,7 @@ async fn agent_roots(State(state): State<ApiState>, request: Request) -> Respons
             "logs": true,
             "version": "1",
             "roots": {
-                "search": aliases(Operation::Search),
+                "search": search,
                 "read": aliases(Operation::Read),
                 "write": aliases(Operation::Write),
             },
@@ -2514,9 +2543,10 @@ async fn agent_task_capabilities(State(state): State<ApiState>, request: Request
             };
         };
         state.hit(true);
-        if let Err(reason) = state.agent_tasks_check_for(&principal) {
-            return exec_no_store_response(403, &task_unavailable(reason));
-        }
+        let tasks = match state.agent_tasks_check_for(&principal) {
+            Ok(tasks) => tasks,
+            Err(reason) => return exec_no_store_response(403, &task_unavailable(reason)),
+        };
         let caps = state
             .inner
             .task_capabilities
@@ -2532,6 +2562,7 @@ async fn agent_task_capabilities(State(state): State<ApiState>, request: Request
                 "default_worker": caps.default_worker,
                 "available_workers": caps.available_workers,
                 "connected_mcp_workers": caps.connected_mcp_workers,
+                "custom_mcp_workers": tasks.exposed_active_custom_mcp_workers(),
             }),
         )
     })
@@ -2779,14 +2810,128 @@ async fn agent_task_muse_result(
     .await
 }
 
+const SUBMIT_REQUIRED: &[&str] = &[
+    "title",
+    "goal",
+    "root",
+    "acceptance_criteria",
+    "out_of_scope",
+    "idempotency_key",
+];
+const REPLY_REQUIRED: &[&str] = &["action"];
+
+fn safe_deser_field(key: &str) -> &str {
+    if !key.is_empty()
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    {
+        key
+    } else {
+        "body"
+    }
+}
+
+fn describe_deser_field_errors(
+    err: &serde_json::Error,
+    body: &Value,
+    required_fields: &[&str],
+) -> Vec<Value> {
+    let mut errors: Vec<_> = required_fields
+        .iter()
+        .filter(|&&key| body.get(key).is_none())
+        .map(|key| json!({"field":key,"reason":"missing"}))
+        .collect();
+    // Never echo serde details: invalid values, enum variants and paths can all
+    // occur in those strings. Only accept a complete, safe top-level field name.
+    let message = err.to_string();
+    if let Some(rest) = message.strip_prefix("unknown field `")
+        && let Some((key, _)) = rest.split_once('`')
+    {
+        let safe = if body.get(key).is_some() {
+            safe_deser_field(key)
+        } else {
+            "body"
+        };
+        errors.push(json!({"field":safe,"reason":"unknown_field"}));
+    } else if errors.is_empty()
+        && let Some(fields) = body.as_object()
+    {
+        // These two flat request models have no dynamic field names. Replay
+        // each field in isolation; missing required siblings are expected.
+        for (key, value) in fields {
+            let single = json!({(key):value});
+            let failure = if required_fields == REPLY_REQUIRED {
+                serde_json::from_value::<AgentTaskReplyRequest>(single).err()
+            } else {
+                serde_json::from_value::<AgentTaskSubmitRequest>(single).err()
+            };
+            if let Some(failure) = failure {
+                let detail = failure.to_string();
+                if detail.starts_with("missing field ") || detail.starts_with("unknown field ") {
+                    continue;
+                }
+                let reason = if detail.starts_with("invalid type:") {
+                    "invalid_type"
+                } else {
+                    "invalid_value"
+                };
+                errors.push(json!({"field":safe_deser_field(key),"reason":reason}));
+                break;
+            }
+        }
+    }
+    if errors.is_empty() {
+        let reason = if body.is_object() {
+            "invalid_value"
+        } else {
+            "invalid_type"
+        };
+        errors.push(json!({"field":"body","reason":reason}));
+    }
+    errors
+}
+
+async fn task_deser_failure(
+    state: ApiState,
+    parts: axum::http::request::Parts,
+    message: &'static str,
+    errors: Vec<Value>,
+) -> Response {
+    blocking_response(state.inner.control_jobs.clone(), move || {
+        let hint = crate::profile::msg(
+            "请检查必填字段和枚举值，详见 GET /agent/v1/agent-tasks/capabilities。",
+            "Check required fields and enum values. See GET /agent/v1/agent-tasks/capabilities.",
+            "必須フィールドと列挙値を確認してください。詳細は GET /agent/v1/agent-tasks/capabilities を参照してください。",
+            "필수 필드와 열거 값을 확인하세요. 자세한 내용은 GET /agent/v1/agent-tasks/capabilities를 참조하세요.",
+        );
+        respond(
+            &state, &parts, 400,
+            json!({"error": message, "field_errors": errors, "hint": hint}),
+            true, None, None, None,
+        )
+    })
+    .await
+}
+
 async fn agent_task_submit(State(state): State<ApiState>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let body = match post_gate_limited(&state, &parts, body, 64 * 1024).await {
         Ok(body) => body,
         Err(response) => return response,
     };
-    let Ok(req) = serde_json::from_value::<AgentTaskSubmitRequest>(body) else {
-        return post_failure(&state, &parts, 400, "invalid agent task request", true).await;
+    let req = match <AgentTaskSubmitRequest as serde::Deserialize>::deserialize(&body) {
+        Ok(req) => req,
+        Err(err) => {
+            return task_deser_failure(
+                state,
+                parts,
+                "invalid agent task request",
+                describe_deser_field_errors(&err, &body, SUBMIT_REQUIRED),
+            )
+            .await;
+        }
     };
     let client = client_of(&parts);
     blocking_response(state.inner.control_jobs.clone(), move || {
@@ -3008,8 +3153,17 @@ async fn agent_task_reply(
         Ok(body) => body,
         Err(response) => return response,
     };
-    let Ok(req) = serde_json::from_value::<AgentTaskReplyRequest>(body) else {
-        return post_failure(&state, &parts, 400, "invalid agent task reply", true).await;
+    let req = match <AgentTaskReplyRequest as serde::Deserialize>::deserialize(&body) {
+        Ok(req) => req,
+        Err(err) => {
+            return task_deser_failure(
+                state,
+                parts,
+                "invalid agent task reply",
+                describe_deser_field_errors(&err, &body, REPLY_REQUIRED),
+            )
+            .await;
+        }
     };
     blocking_response(state.inner.control_jobs.clone(), move || {
         let _guard = state.access_guard();
@@ -7302,7 +7456,7 @@ mod tests {
         let path = "/capabilities";
         let mut expected = json!({"protocol_version":1,"features":{"target_worker":true,"space_policy":true,"pending_results":true,"result_ack":true},
             "auto_dispatch_enabled":true,"default_worker":"claude","available_workers":["claude"],
-            "connected_mcp_workers":[]});
+            "connected_mcp_workers":[],"custom_mcp_workers":[]});
         assert_eq!(e.http(&e.a.secret, path, None, 200).await, expected);
         runner.set_test_cooldown(
             Claude,
@@ -7316,6 +7470,178 @@ mod tests {
         e.env.state.agent_tasks().unwrap().set_enabled(false);
         e.http(&e.a.secret, path, None, 403).await;
         assert!(std::fs::read(tokens).unwrap() == before);
+    }
+
+    #[tokio::test]
+    async fn phase4_01_queued_timeout_list_feed_and_claim() {
+        let e = CollaborationEnv::new();
+        let a = &e.a.secret;
+        let task = e.submit("queue-alert", json!([])).await;
+        let id = task["task_id"].as_str().unwrap();
+        assert_eq!(task["status"], "queued");
+        assert_eq!(task["needs_attention"], false);
+        let tasks = e.env.state.agent_tasks().unwrap();
+        tasks.backdate_queue_for_test(id, chrono::Utc::now().timestamp() - 181);
+        let paths = [
+            ("?needs_attention=1", "tasks"),
+            ("/feed?needs_attention=1", "items"),
+        ];
+        for (path, key) in paths {
+            let result = e.http(a, path, None, 200).await;
+            assert_eq!(result["needs_attention_count"], 1);
+            assert_eq!(result[key][0]["task_id"], id);
+            assert_eq!(result[key][0]["needs_attention"], true);
+            assert_eq!(
+                result[key][0]["attention_reason"],
+                "queued_unclaimed_timeout"
+            );
+        }
+        let status = e.http(a, &format!("/{id}"), None, 200).await;
+        assert_eq!(status["attention_reason"], "queued_unclaimed_timeout");
+        assert_eq!(tasks.snapshot().needs_attention_count, 1);
+        assert_eq!(
+            tasks
+                .get_task_detail(id)
+                .unwrap()
+                .attention_reason
+                .as_deref(),
+            Some("queued_unclaimed_timeout")
+        );
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id":id,"worker_id":"w","worker_kind":"codex"}),
+            true,
+        )
+        .await;
+        for (path, key) in paths {
+            let result = e.http(a, path, None, 200).await;
+            assert_eq!(result[key], json!([]));
+        }
+        assert_eq!(tasks.snapshot().needs_attention_count, 0);
+        assert!(
+            tasks
+                .get_task_detail(id)
+                .unwrap()
+                .attention_reason
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn phase4_02_submit_errors_redact_values_and_paths() {
+        let e = CollaborationEnv::new();
+        let secret = r"C:\private\SubmitSecret";
+        for (key, reason) in [
+            ("title", "missing"),
+            ("extra_key", "unknown_field"),
+            ("workspace_mode", "invalid_value"),
+            ("acceptance_criteria", "invalid_type"),
+            (secret, "unknown_field"),
+        ] {
+            let mut body = p2_target_request("SecretKey", "codex");
+            body["goal"] = json!(secret);
+            if reason == "missing" {
+                body.as_object_mut().unwrap().remove(key);
+            } else {
+                body[key] = json!(secret);
+            }
+            let res = e.http(&e.a.secret, "", Some(body), 400).await;
+            assert_eq!(res["error"], "invalid agent task request");
+            assert_eq!(
+                res["field_errors"][0]["field"],
+                if key == secret { "body" } else { key }
+            );
+            assert_eq!(res["field_errors"][0]["reason"], reason);
+            assert!(res["hint"].is_string());
+            assert!(!res.to_string().contains("Secret"));
+        }
+    }
+
+    #[tokio::test]
+    async fn phase4_03_reply_action_error_is_redacted() {
+        let e = CollaborationEnv::new();
+        for (data, reason) in [
+            (json!({"message":"Secret"}), "missing"),
+            (json!({"action":"/home/Secret"}), "invalid_value"),
+            (json!({"action":42}), "invalid_type"),
+        ] {
+            let res = e.http(&e.a.secret, "/example/reply", Some(data), 400).await;
+            assert_eq!(res["error"], "invalid agent task reply");
+            assert_eq!(
+                res["field_errors"],
+                json!([{"field":"action","reason":reason}])
+            );
+            assert!(!res.to_string().contains("Secret"));
+        }
+    }
+
+    #[tokio::test]
+    async fn phase4_04_roots_exec_limits_and_index_stay_read_only() {
+        let e = CollaborationEnv::new();
+        let access = e.env.state.access().unwrap();
+        let (code, body, _) =
+            call(&e.env.app, "GET", "/agent/v1/roots", Some(&e.a.secret), "").await;
+        assert_eq!(code, 200);
+        let modes = if cfg!(windows) {
+            json!(["direct", "powershell", "cmd"])
+        } else if cfg!(unix) {
+            json!(["direct", "sh", "bash", "zsh"])
+        } else {
+            json!(["direct"])
+        };
+        assert_eq!(
+            body["exec_capabilities"],
+            json!({
+                "enabled":false,"default_timeout_sec":60,"max_timeout_sec":1200,"max_output_bytes":131072,
+                "write_restricted_sandbox":true,"sandbox_scope":"workspace_only","unsandboxed_requires_approval":true,
+                "supported_modes":modes
+            })
+        );
+        assert!(body["search_index_status"].get("bytes").is_none());
+        access.clear_index().unwrap();
+        for _ in 0..2 {
+            let (status, body, _) =
+                call(&e.env.app, "GET", "/agent/v1/roots", Some(&e.a.secret), "").await;
+            assert_eq!(status, 200);
+            assert_eq!(
+                body["search_index_status"],
+                json!({"state":"cleared","searchable":false})
+            );
+        }
+        assert_eq!(json!(access.index_status())["state"], "cleared");
+    }
+
+    #[tokio::test]
+    async fn phase4_08_unknown_initialize_is_local_only() {
+        let e = CollaborationEnv::new();
+        let init = json!({
+            "jsonrpc":"2.0", "id":1, "method":"initialize",
+            "params":{
+                "protocolVersion":"2025-03-26", "capabilities":{},
+                "clientInfo":{"name":"Acme Studio","version":"private-version"}
+            }
+        });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::HOST, "127.0.0.1:18796")
+            .header(header::AUTHORIZATION, format!("Bearer {}", e.local))
+            .body(Body::from(init.to_string()))
+            .unwrap();
+        let resp = e.mcp.clone().oneshot(request).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let tasks = e.env.state.agent_tasks().unwrap();
+        let snap = tasks.snapshot();
+        assert!(snap.pending_approvals.is_empty());
+        let found = &snap.discovered_mcp_clients[0];
+        assert_eq!(found.slug, "acme-studio");
+        assert!(!found.exposed_to_muse);
+        assert_eq!(found.version.as_deref(), Some("private-version"));
+        let caps = e.http(&e.a.secret, "/capabilities", None, 200).await;
+        assert_eq!(caps["custom_mcp_workers"], json!([]));
+        assert_eq!(caps["connected_mcp_workers"], json!([]));
+        assert!(!caps.to_string().to_ascii_lowercase().contains("acme"));
+        assert!(!caps.to_string().contains("private-version"));
     }
 
     fn p2_target_request(key: &str, target: &str) -> Value {

@@ -38,6 +38,8 @@ struct AgentTaskListItem<'a> {
     event_seq: u64,
     last_change_seq: u64,
     needs_attention: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attention_reason: Option<String>,
     result_ack_required: bool,
     result_acked_at: Option<&'a str>,
     host_restarted_stale: bool,
@@ -61,7 +63,12 @@ struct AgentTaskListItem<'a> {
 }
 
 impl TaskRecord {
-    fn list_item(&self, st: &RuntimeState, viewer: &TaskVisibility<'_>) -> AgentTaskListItem<'_> {
+    fn list_item(
+        &self,
+        st: &RuntimeState,
+        viewer: &TaskVisibility<'_>,
+        now_sec: i64,
+    ) -> AgentTaskListItem<'_> {
         let mut available_actions = self.status.available_actions();
         if self.status == AgentTaskStatus::AwaitingReview
             && effective_policy_for_space(st, &self.space_id).acceptance_mode
@@ -122,7 +129,8 @@ impl TaskRecord {
             max_revisions: self.spec.max_revisions,
             event_seq: self.event_seq,
             last_change_seq: self.last_change_seq,
-            needs_attention: self.needs_attention(),
+            needs_attention: self.needs_attention_at(now_sec),
+            attention_reason: self.attention_reason_at(now_sec).map(str::to_owned),
             result_ack_required: self.result_ack_required,
             result_acked_at: self.result_acked_at.as_deref(),
             available_actions,
@@ -163,8 +171,8 @@ impl TaskRecord {
         }
     }
 
-    fn feed_item(&self, st: &RuntimeState, viewer: &TaskVisibility<'_>) -> Value {
-        let mut item = json!(self.list_item(st, viewer));
+    fn feed_item(&self, st: &RuntimeState, viewer: &TaskVisibility<'_>, now_sec: i64) -> Value {
+        let mut item = json!(self.list_item(st, viewer, now_sec));
         // Feed 已在 `result_summary` 中给出完整正文，不重复附带列表用的截断副本。
         if let Some(obj) = item.as_object_mut() {
             obj.remove("summary");
@@ -256,6 +264,7 @@ impl AgentTaskRuntime {
     pub fn spaces_for(&self, token: &str) -> Value {
         let viewer = self.visibility_for(token);
         let st = self.current_state();
+        let now_sec = chrono::Utc::now().timestamp();
         let spaces: Vec<_> = st
             .spaces
             .iter()
@@ -274,7 +283,7 @@ impl AgentTaskRuntime {
                     }
                     total += 1;
                     active += usize::from(t.status.is_active());
-                    attention += usize::from(t.needs_attention());
+                    attention += usize::from(t.needs_attention_at(now_sec));
                     ack += usize::from(t.status == AgentTaskStatus::AwaitingMuseAck);
                 }
                 if !own
@@ -329,6 +338,7 @@ impl AgentTaskRuntime {
             }
             let cursor = st.change_seq;
             let reset = feed && q.since_seq > cursor;
+            let now_sec = chrono::Utc::now().timestamp();
             let mut attention = 0usize;
             let mut matches = Vec::new();
             for t in st.tasks.values() {
@@ -350,7 +360,7 @@ impl AgentTaskRuntime {
                     continue;
                 }
                 // Count the whole visible inbox, including unchanged outstanding work.
-                let needs_attention = t.needs_attention();
+                let needs_attention = t.needs_attention_at(now_sec);
                 attention += usize::from(needs_attention);
                 if q.needs_attention && !needs_attention {
                     continue;
@@ -378,7 +388,7 @@ impl AgentTaskRuntime {
                 let items: Vec<_> = matches
                     .into_iter()
                     .take(limit)
-                    .map(|t| t.list_item(&st, &viewer))
+                    .map(|t| t.list_item(&st, &viewer, now_sec))
                     .collect();
                 return Ok(
                     json!({"cursor":cursor,"total":total,"needs_attention_count":attention,"tasks":items}),
@@ -396,7 +406,7 @@ impl AgentTaskRuntime {
                 let items: Vec<_> = matches
                     .iter()
                     .take(limit)
-                    .map(|t| t.feed_item(&st, &viewer))
+                    .map(|t| t.feed_item(&st, &viewer, now_sec))
                     .collect();
                 let mut response = json!({"cursor":cursor,"has_updates":!items.is_empty(),"needs_attention_count":attention,"items":items});
                 if reset {

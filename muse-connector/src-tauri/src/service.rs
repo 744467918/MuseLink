@@ -57,7 +57,10 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, watch};
 
-fn supervisor_interval(failures: u32) -> Duration {
+fn supervisor_interval_with_base(base_sec: u64, failures: u32) -> Duration {
+    if failures == 0 {
+        return Duration::from_secs(base_sec.clamp(15, 120));
+    }
     Duration::from_secs(15 << failures.saturating_sub(1).min(3))
 }
 
@@ -198,6 +201,7 @@ pub(crate) fn grant_changed_msg() -> String {
 }
 
 pub struct ServiceController {
+    health_poll_changed: Arc<tokio::sync::Notify>,
     pub profile: RuntimeProfile,
     pub api: ApiState,
     pub(crate) history: crate::log_history::History,
@@ -380,6 +384,7 @@ impl ServiceController {
             desktop.agent_task_inbox_mode,
             access.clone(),
         );
+        agent_tasks.set_exposed_custom_mcp_workers(desktop.exposed_custom_mcp_workers.clone());
         agent_tasks.set_audit_sink(Arc::new(ApiAuditSink(api.clone())));
         api.attach_agent_tasks(agent_tasks.clone());
         let local_mcp = LocalMcpState::open(&profile.home, agent_tasks.clone());
@@ -500,6 +505,7 @@ impl ServiceController {
             local_logs.runtime_event(RuntimeLogCategory::Internal, "warning", summary);
         }));
         let controller = Arc::new(Self {
+            health_poll_changed: Default::default(),
             profile,
             api,
             history: Default::default(),
@@ -2328,6 +2334,78 @@ impl ServiceController {
                 .runtime_event(RuntimeLogCategory::Tunnel, "warning", &warning);
         }
     }
+    pub fn set_health_poll_interval(&self, interval_sec: Option<u64>) -> Result<u64, String> {
+        if interval_sec
+            .is_some_and(|sec| !crate::profile::ALLOWED_HEALTH_POLL_INTERVALS.contains(&sec))
+        {
+            return Err(msg(
+                "请选择 15、30、60 或 120 秒。",
+                "Choose 15, 30, 60 or 120 seconds.",
+                "15、30、60、120 秒のいずれかを選択してください。",
+                "15초, 30초, 60초 또는 120초를 선택하세요.",
+            ));
+        }
+        let effective = interval_sec.unwrap_or(crate::profile::DEFAULT_HEALTH_POLL_INTERVAL_SEC);
+        if self.update_desktop(|state| {
+            let changed = state.health_poll_interval_sec != interval_sec;
+            state.health_poll_interval_sec = interval_sec;
+            Ok(changed)
+        })? {
+            self.health_poll_changed.notify_one();
+            self.logs.runtime_entry(
+                "info",
+                &msgf(
+                    "稳态健康检查间隔已设为 {} 秒",
+                    "Steady health checks now run every {} seconds",
+                    "通常時のヘルスチェック間隔を {} 秒に設定しました",
+                    "정상 상태 점검 간격을 {}초로 설정했습니다",
+                    &[&effective],
+                ),
+            );
+        }
+        Ok(effective)
+    }
+
+    pub fn set_custom_mcp_worker_exposed(
+        &self,
+        slug: String,
+        exposed: bool,
+    ) -> Result<Vec<String>, String> {
+        use crate::core::agent_tasks::runtime::{
+            MAX_EXPOSED_CUSTOM_MCP_WORKERS, normalize_custom_mcp_slug,
+        };
+        let slug = normalize_custom_mcp_slug(&slug).ok_or_else(|| {
+            msg(
+                "客户端标识无效或已被保留",
+                "Invalid or reserved client identifier",
+                "クライアント識別子が無効または予約済みです",
+                "유효하지 않거나 예약된 클라이언트 ID입니다",
+            )
+        })?;
+        let mut result = Vec::new();
+        if self.update_desktop(|state| {
+            let set = &mut state.exposed_custom_mcp_workers;
+            let changed = if exposed {
+                if !set.contains(&slug) && set.len() >= MAX_EXPOSED_CUSTOM_MCP_WORKERS {
+                    return Err(msg(
+                        "最多可公开 16 个自定义客户端",
+                        "You can share up to 16 custom clients",
+                        "公開できるカスタムクライアントは最大 16 件です",
+                        "사용자 지정 클라이언트는 최대 16개까지 공개할 수 있습니다",
+                    ));
+                }
+                set.insert(slug)
+            } else {
+                set.remove(&slug)
+            };
+            result = set.iter().cloned().collect();
+            Ok(changed)
+        })? {
+            self.status.send_modify(|_| {});
+        }
+        Ok(result)
+    }
+
     pub fn spawn_supervisor(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         tauri::async_runtime::spawn(async move {
@@ -2343,8 +2421,17 @@ impl ServiceController {
                 }
                 controller.supervise().await;
                 let retry = controller.runtime.lock().await.retries;
+                let base = controller
+                    .desktop
+                    .read()
+                    .unwrap()
+                    .effective_health_poll_interval_sec();
+                let changed = controller.health_poll_changed.clone();
                 drop(controller);
-                tokio::time::sleep(supervisor_interval(retry)).await;
+                tokio::select! {
+                    _=tokio::time::sleep(supervisor_interval_with_base(base,retry))=>{},
+                    _=changed.notified()=>{},
+                }
             }
         });
     }
@@ -2781,6 +2868,13 @@ impl ServiceController {
             return Ok(false);
         }
         self.persist_desktop(&next)?;
+        // Publish the allowlist in the same serialized order as successful saves.
+        if self.desktop.read().unwrap().exposed_custom_mcp_workers
+            != next.exposed_custom_mcp_workers
+        {
+            self.agent_tasks
+                .set_exposed_custom_mcp_workers(next.exposed_custom_mcp_workers.clone());
+        }
         *self.desktop.write().unwrap() = next;
         Ok(true)
     }
@@ -4817,6 +4911,20 @@ impl ServiceController {
         self.desktop.read().unwrap().language.code()
     }
 
+    pub async fn run_tailscale_mesh_audit(&self) -> crate::tunnel::MeshAuditReport {
+        let status = self.status();
+        let mode = if !status.enabled || !status.funnel_up || self.profile.is_development() {
+            "none"
+        } else {
+            match self.desktop.read().unwrap().provider.kind {
+                ProviderKind::Tailscale => "funnel",
+                ProviderKind::TailscaleServe => "serve",
+                ProviderKind::CloudflareNamed => "cloudflare",
+            }
+        };
+        crate::tunnel::run_tailscale_mesh_audit(mode).await
+    }
+
     pub(crate) fn exposure_info(&self) -> (&'static str, &'static str) {
         let provider = self.desktop.read().unwrap().provider.kind.clone();
         match provider {
@@ -5766,6 +5874,176 @@ mod tests {
             onboarding_qa: false,
         }
     }
+    #[tokio::test]
+    async fn phase4_05_health_base_and_recovery_backoff() {
+        let old: DesktopState = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.health_poll_interval_sec, None);
+        assert_eq!(old.effective_health_poll_interval_sec(), 15);
+        for base in [15, 30, 60, 120] {
+            for (failures, expected) in [base, 15, 30, 60, 120, 120].into_iter().enumerate() {
+                assert_eq!(
+                    supervisor_interval_with_base(base, failures as u32).as_secs(),
+                    expected
+                );
+            }
+        }
+        let p = profile();
+        let ctrl = ServiceController::open_inner(p.clone(), Some(0));
+        for (value, expected) in [(5, 15), (999, 120)] {
+            let state = DesktopState {
+                health_poll_interval_sec: Some(value),
+                ..Default::default()
+            };
+            assert_eq!(state.effective_health_poll_interval_sec(), expected);
+            assert!(ctrl.set_health_poll_interval(Some(value)).is_err());
+        }
+        assert!(ctrl.desktop_state().health_poll_interval_sec.is_none());
+        drop(ctrl);
+        std::fs::remove_dir_all(p.home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn phase4_06_health_save_and_wake() {
+        let p = profile();
+        let ctrl = ServiceController::open_inner(p.clone(), Some(0));
+        let wake = ctrl.health_poll_changed.notified();
+        assert_eq!(ctrl.set_health_poll_interval(Some(60)).unwrap(), 60);
+        tokio::time::timeout(Duration::from_secs(1), wake)
+            .await
+            .unwrap();
+        assert_eq!(p.load_desktop().unwrap().health_poll_interval_sec, Some(60));
+        assert_eq!(ctrl.set_health_poll_interval(None).unwrap(), 15);
+        assert_eq!(p.load_desktop().unwrap().health_poll_interval_sec, None);
+        drop(ctrl);
+        std::fs::remove_dir_all(p.home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn phase4_09_desktop_exposure_persist_ttl_and_revoke() {
+        use crate::core::agent_tokens::AgentTokenScopes;
+        use axum::{
+            body::{Body, to_bytes},
+            http::Request,
+        };
+        use tower::ServiceExt;
+        let p = profile();
+        p.initialize_development().unwrap();
+        let ctrl = ServiceController::open_inner(p.clone(), Some(0));
+        ctrl.save_file_access(AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [("work".into(), p.home.join("files"))].into(),
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            search: GrantScope::Folders,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        ctrl.agent_tasks.set_enabled(true);
+        let auth = ctrl
+            .create_agent_token(AgentTokenDraft {
+                note: "phase4".into(),
+                scopes: AgentTokenScopes {
+                    read: true,
+                    write: true,
+                    search: true,
+                    exec: false,
+                    agent_tasks: true,
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let caps = || async {
+            let response = api::router(ctrl.api.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri("/agent/v1/agent-tasks/capabilities")
+                        .header("authorization", format!("Bearer {}", auth.secret))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap())
+                    .unwrap();
+            body["custom_mcp_workers"].clone()
+        };
+        let slug = "local-editor";
+        let announce = || {
+            ctrl.agent_tasks
+                .record_mcp_client_activity(Some("Local Editor"), Some("1.0"), None)
+        };
+        announce();
+        assert_eq!(caps().await, json!([]));
+        assert!(
+            ctrl.set_custom_mcp_worker_exposed("codex".into(), true)
+                .is_err()
+        );
+        assert_eq!(
+            ctrl.set_custom_mcp_worker_exposed(slug.into(), true)
+                .unwrap(),
+            vec![slug]
+        );
+        assert!(
+            p.load_desktop()
+                .unwrap()
+                .exposed_custom_mcp_workers
+                .contains(slug)
+        );
+        assert!(ctrl.snapshot().agent_tasks.discovered_mcp_clients[0].exposed_to_muse);
+        assert_eq!(caps().await, json!([slug]));
+        ctrl.agent_tasks
+            .backdate_mcp_client_for_test("Local Editor", "2020-01-01T00:00:00Z");
+        ctrl.agent_tasks
+            .record_mcp_client_activity_with_eligibility(
+                Some("Local Editor"),
+                None,
+                None,
+                false,
+                false,
+            );
+        assert_eq!(caps().await, json!([]));
+        announce();
+        assert_eq!(caps().await, json!([slug]));
+        ctrl.set_custom_mcp_worker_exposed(slug.into(), false)
+            .unwrap();
+        assert_eq!(caps().await, json!([]));
+        assert!(
+            p.load_desktop()
+                .unwrap()
+                .exposed_custom_mcp_workers
+                .is_empty()
+        );
+        for i in 0..16 {
+            ctrl.set_custom_mcp_worker_exposed(format!("client-{i}"), true)
+                .unwrap();
+        }
+        assert!(
+            ctrl.set_custom_mcp_worker_exposed("overflow".into(), true)
+                .is_err()
+        );
+        drop(ctrl);
+        let reopened = ServiceController::open_inner(p.clone(), Some(0));
+        assert!(
+            reopened
+                .agent_tasks
+                .exposed_active_custom_mcp_workers()
+                .is_empty()
+        );
+        reopened
+            .agent_tasks
+            .record_mcp_client_activity(Some("client-1"), None, None);
+        assert_eq!(
+            reopened.agent_tasks.exposed_active_custom_mcp_workers(),
+            vec!["client-1"]
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(p.home).unwrap();
+    }
+
     #[tokio::test]
     async fn desktop_saves_serialize_without_blocking_readers() {
         use std::sync::mpsc;
@@ -6835,7 +7113,7 @@ mod tests {
             controller.supervise().await;
             assert_eq!(controller.runtime.lock().await.retries, failures);
             assert_eq!(
-                supervisor_interval(failures).as_secs(),
+                supervisor_interval_with_base(15, failures).as_secs(),
                 [15, 30, 60, 120, 120, 120][(failures - 1) as usize]
             );
         }

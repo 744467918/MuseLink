@@ -39,7 +39,7 @@ const TIMED_GRANT_EXPIRY_POLL_SLICE: Duration = Duration::from_secs(30);
 const SESSION_TTL: Duration = Duration::from_secs(4 * 60 * 60);
 const EXPIRED_SESSION_RETENTION: Duration = Duration::from_secs(30 * 60);
 const MAX_RECENT_EXPIRED_SESSIONS: usize = 16;
-const MAX_STREAM_BYTES: usize = 128 * 1024;
+pub(crate) const MAX_STREAM_BYTES: usize = 128 * 1024;
 pub(crate) const MAX_STATUS_WAIT_MS: u64 = 25_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

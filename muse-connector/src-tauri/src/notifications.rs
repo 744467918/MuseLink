@@ -971,6 +971,8 @@ mod tests {
         };
 
         let make_task = |id: &str, status: AgentTaskStatus| TaskDetailView {
+            needs_attention: status.needs_attention(),
+            attention_reason: None,
             space_default_worker: None,
             effective_acceptance_mode: Default::default(),
             effective_require_plan_review: false,

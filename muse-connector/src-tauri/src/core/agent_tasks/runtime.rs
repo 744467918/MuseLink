@@ -305,6 +305,7 @@ struct RuntimeState {
     mcp_last_seen_at: Option<String>,
     mcp_last_auth_error_at: Option<String>,
     mcp_clients: HashMap<String, ConnectedMcpClient>,
+    exposed_custom_mcp_workers: BTreeSet<String>,
     spaces: Vec<TaskSpace>,
     tasks: HashMap<String, TaskRecord>,
     baselines: HashMap<String, GitBaseline>,
@@ -645,6 +646,46 @@ pub struct QueuedAutoDispatchCandidate {
 }
 
 const ACTIVE_MCP_CLIENT_TTL_SECS: i64 = 30 * 60;
+pub(crate) const MAX_EXPOSED_CUSTOM_MCP_WORKERS: usize = 16;
+
+pub(crate) fn normalize_custom_mcp_slug(raw: &str) -> Option<String> {
+    if is_ephemeral_probe_client(raw) || infer_mcp_client_target_worker(raw).is_some() {
+        return None;
+    }
+    let mut slug = String::new();
+    let mut separator = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') {
+            if separator {
+                slug.push('-');
+            }
+            slug.push(ch.to_ascii_lowercase());
+            separator = false;
+        } else {
+            separator = true;
+        }
+    }
+    let slug = slug.trim_matches(['-', '_']);
+    if !(2..=32).contains(&slug.len())
+        || !slug.as_bytes()[0].is_ascii_lowercase()
+        || super::super::cli_runner::parse_target_worker(slug).is_ok()
+        || infer_mcp_client_target_worker(slug).is_some()
+        || is_ephemeral_probe_client(slug)
+    {
+        return None;
+    }
+    Some(slug.to_owned())
+}
+
+fn custom_identity(client: &ConnectedMcpClient) -> Option<(&str, &str)> {
+    if resolve_client_target_worker(client).is_some() {
+        return None;
+    }
+    Some((
+        client.custom_slug.as_deref()?,
+        client.custom_last_seen_at.as_deref()?,
+    ))
+}
 
 fn resolve_client_target_worker(client: &ConnectedMcpClient) -> Option<TargetWorker> {
     client.resolved_kind_worker.or_else(|| {
@@ -814,6 +855,7 @@ impl AgentTaskRuntime {
                 mcp_last_seen_at: None,
                 mcp_last_auth_error_at: None,
                 mcp_clients: HashMap::new(),
+                exposed_custom_mcp_workers: BTreeSet::new(),
                 spaces,
                 tasks,
                 baselines,
@@ -961,10 +1003,28 @@ impl AgentTaskRuntime {
     }
 
     #[cfg(test)]
+    pub(crate) fn backdate_queue_for_test(&self, id: &str, now: i64) {
+        let mut st = self.state.lock().unwrap();
+        let task = st.tasks.get_mut(id).unwrap();
+        task.updated_at = chrono::DateTime::from_timestamp(now, 0)
+            .unwrap()
+            .to_rfc3339();
+        assert!(!task.needs_attention_at(now + 179));
+        assert!(task.queued_unclaimed_stale_at(now + 180));
+        let mut fallback = task.clone();
+        fallback.created_at = task.updated_at.clone();
+        fallback.updated_at.clear();
+        assert!(fallback.queued_unclaimed_stale_at(now + 180));
+    }
+
+    #[cfg(test)]
     pub(crate) fn backdate_mcp_client_for_test(&self, client_name: &str, ts: &str) {
         let mut st = self.state.lock().unwrap();
         if let Some(entry) = st.mcp_clients.values_mut().find(|c| c.name == client_name) {
             entry.last_seen_at = ts.to_owned();
+            if let Some(seen) = &mut entry.custom_last_seen_at {
+                *seen = ts.to_owned();
+            }
             for seen in entry.trusted_worker_seen_at.values_mut() {
                 *seen = ts.to_owned();
             }
@@ -986,6 +1046,10 @@ impl AgentTaskRuntime {
             .then(|| client_name.and_then(infer_mcp_client_target_worker))
             .flatten();
         let kind_trusted_worker = worker_kind.and_then(infer_mcp_client_target_worker);
+        // Loose User-Agent matches must never establish or refresh a custom identity.
+        let custom_slug = client_name
+            .filter(|_| name_capability_eligible && kind_trusted_worker.is_none())
+            .and_then(normalize_custom_mcp_slug);
         let cleaned_name = client_name
             .map(|c| sanitize_single_line(c, 64))
             .filter(|c| !c.is_empty());
@@ -1013,6 +1077,10 @@ impl AgentTaskRuntime {
                 let key = name.to_ascii_lowercase();
                 if let Some(entry) = st.mcp_clients.get_mut(&key) {
                     entry.last_seen_at = now.clone();
+                    if let Some(slug) = custom_slug {
+                        entry.custom_slug = Some(slug);
+                        entry.custom_last_seen_at = Some(now.clone());
+                    }
                     entry.request_count = entry.request_count.saturating_add(1);
                     if name_capability_eligible && !entry.capability_eligible {
                         entry.capability_eligible = true;
@@ -1064,6 +1132,8 @@ impl AgentTaskRuntime {
                             version: cleaned_version,
                             worker_kind: cleaned_kind,
                             capability_eligible: name_capability_eligible,
+                            custom_last_seen_at: custom_slug.as_ref().map(|_| now.clone()),
+                            custom_slug,
                             resolved_name_worker: name_trusted_worker,
                             resolved_kind_worker: kind_trusted_worker,
                             trusted_worker_seen_at,
@@ -1243,7 +1313,8 @@ impl AgentTaskRuntime {
                     if task.status == AgentTaskStatus::AwaitingApproval {
                         awaiting_approval += 1;
                     }
-                    if task.needs_local_attention() {
+                    if task.needs_local_attention() || task.queued_unclaimed_stale_at(now_ms / 1000)
+                    {
                         needs_attention += 1;
                     }
                 }
@@ -1343,6 +1414,20 @@ impl AgentTaskRuntime {
                 .then_with(|| a.name.cmp(&b.name))
         });
         let connected_mcp_workers = collect_connected_mcp_workers(&st.mcp_clients);
+        let discovered_mcp_clients = mcp_clients
+            .iter()
+            .filter_map(|client| {
+                let (slug, last_seen) = custom_identity(client)?;
+                Some(super::model::DiscoveredMcpClientView {
+                    slug: slug.to_owned(),
+                    client_name: client.name.clone(),
+                    version: client.version.clone(),
+                    last_seen_at: last_seen.to_owned(),
+                    request_count: client.request_count,
+                    exposed_to_muse: st.exposed_custom_mcp_workers.contains(slug),
+                })
+            })
+            .collect();
 
         let mut snapshot = AgentTasksSnapshot {
             enabled: st.enabled,
@@ -1354,6 +1439,7 @@ impl AgentTaskRuntime {
             mcp_last_seen_at: st.mcp_last_seen_at.clone(),
             mcp_last_auth_error_at: st.mcp_last_auth_error_at.clone(),
             mcp_clients,
+            discovered_mcp_clients,
             connected_mcp_workers,
             default_workspace_mode: st.default_workspace_mode,
             inbox_mode: st.inbox_mode,
@@ -2128,6 +2214,34 @@ impl AgentTaskRuntime {
     pub fn connected_mcp_workers(&self) -> Vec<TargetWorker> {
         let st = self.state.lock().unwrap();
         collect_active_mcp_workers(&st.mcp_clients, &st.tasks, chrono::Utc::now().timestamp())
+    }
+
+    pub fn set_exposed_custom_mcp_workers(&self, slugs: BTreeSet<String>) {
+        // Persisted settings are not a source of aliases. Accept canonical entries only.
+        let valid = slugs
+            .into_iter()
+            .filter(|s| normalize_custom_mcp_slug(s).as_ref() == Some(s))
+            .take(MAX_EXPOSED_CUSTOM_MCP_WORKERS)
+            .collect();
+        self.state.lock().unwrap().exposed_custom_mcp_workers = valid;
+    }
+
+    pub fn exposed_active_custom_mcp_workers(&self) -> Vec<String> {
+        let now = chrono::Utc::now().timestamp();
+        let st = self.state.lock().unwrap();
+        st.mcp_clients
+            .values()
+            .filter_map(custom_identity)
+            .filter(|(slug, seen)| {
+                st.exposed_custom_mcp_workers.contains(*slug)
+                    && chrono::DateTime::parse_from_rfc3339(seen).is_ok_and(|dt| {
+                        (0..=ACTIVE_MCP_CLIENT_TTL_SECS).contains(&(now - dt.timestamp()))
+                    })
+            })
+            .map(|(slug, _)| slug.to_owned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 
     pub fn override_task_worker(
@@ -7731,7 +7845,10 @@ impl AgentTaskRuntime {
         events: Vec<TaskEvent>,
     ) -> TaskDetailView {
         let policy = effective_policy_for_space(&self.state.lock().unwrap(), &record.space_id);
+        let now_sec = chrono::Utc::now().timestamp();
         TaskDetailView {
+            needs_attention: record.needs_attention_at(now_sec),
+            attention_reason: record.attention_reason_at(now_sec).map(str::to_owned),
             space_default_worker: record.space_default_worker,
             effective_acceptance_mode: policy.acceptance_mode,
             effective_require_plan_review: record.spec.require_plan_review
@@ -7937,6 +8054,8 @@ fn status_view_of(
         .as_ref()
         .filter(|_| record.direction == TaskDirection::AgentToMuse);
     AgentTaskStatusView {
+        needs_attention: record.needs_attention_at(now_ms / 1000),
+        attention_reason: record.attention_reason_at(now_ms / 1000).map(str::to_owned),
         target_worker: record.spec.target_worker,
         result_ack_required: record.result_ack_required,
         result_acked_at: record.result_acked_at.clone(),
@@ -9103,6 +9222,40 @@ mod tests {
         drop(cache);
 
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn phase4_07_custom_slug_rejects_builtins_and_probes() {
+        assert_eq!(
+            normalize_custom_mcp_slug("__Acme... Studio_v2--").as_deref(),
+            Some("acme-studio_v2")
+        );
+        assert_eq!(
+            normalize_custom_mcp_slug(&"a".repeat(32)).unwrap().len(),
+            32
+        );
+        for input in [
+            "",
+            "a",
+            "7zip",
+            "---",
+            "cursor",
+            "Codex",
+            "dsh",
+            "Claude Code",
+            "DeepSeek Harness",
+            "openai_codex",
+            "oh-my-pi",
+            "wget",
+            "health-check",
+            "My Probe",
+            "curl",
+            "test-client",
+            "Cursor/1.0.0",
+            &"a".repeat(33),
+        ] {
+            assert!(normalize_custom_mcp_slug(input).is_none(), "{input}");
+        }
     }
 
     #[test]

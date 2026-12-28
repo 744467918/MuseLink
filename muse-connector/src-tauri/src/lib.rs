@@ -291,6 +291,50 @@ async fn set_exec_enabled(enabled: bool, state: tauri::State<'_, Services>) -> R
     state.set_exec_enabled(enabled).await
 }
 #[tauri::command]
+async fn set_health_poll_interval(
+    interval_sec: Option<u64>,
+    state: tauri::State<'_, Services>,
+) -> Result<u64, String> {
+    let ctrl = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || ctrl.set_health_poll_interval(interval_sec))
+        .await
+        .map_err(|_| {
+            profile::msg(
+                "无法更新检查间隔",
+                "Could not update the check interval",
+                "チェック間隔を更新できませんでした",
+                "점검 간격을 변경할 수 없습니다",
+            )
+        })?
+}
+
+#[tauri::command]
+async fn set_custom_mcp_worker_exposed(
+    slug: String,
+    exposed: bool,
+    state: tauri::State<'_, Services>,
+) -> Result<Vec<String>, String> {
+    let ctrl = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || ctrl.set_custom_mcp_worker_exposed(slug, exposed))
+        .await
+        .map_err(|_| {
+            profile::msg(
+                "无法更新客户端公开设置",
+                "Could not update client sharing",
+                "クライアントの公開設定を更新できませんでした",
+                "클라이언트 공개 설정을 변경할 수 없습니다",
+            )
+        })?
+}
+
+#[tauri::command]
+async fn run_tailscale_mesh_audit(
+    state: tauri::State<'_, Services>,
+) -> Result<crate::tunnel::MeshAuditReport, String> {
+    Ok(state.run_tailscale_mesh_audit().await)
+}
+
+#[tauri::command]
 async fn set_agent_tasks_enabled(
     enabled: bool,
     state: tauri::State<'_, Services>,
@@ -3526,6 +3570,9 @@ pub fn run() {
             revoke_all_agent_tokens,
             recheck_sandbox,
             set_exec_enabled,
+            set_health_poll_interval,
+            set_custom_mcp_worker_exposed,
+            run_tailscale_mesh_audit,
             set_agent_tasks_enabled,
             set_agent_task_workspace_mode,
             set_agent_task_inbox_mode,
