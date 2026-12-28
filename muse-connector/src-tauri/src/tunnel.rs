@@ -500,6 +500,7 @@ async fn drain_cli_pipe(
     mut pipe: impl tokio::io::AsyncRead + Unpin,
     buf: Arc<Mutex<Vec<u8>>>,
     max_bytes: usize,
+    truncated: Arc<std::sync::atomic::AtomicBool>,
     approval_tx: Option<tokio::sync::mpsc::Sender<String>>,
 ) {
     use tokio::io::AsyncReadExt;
@@ -535,6 +536,11 @@ async fn drain_cli_pipe(
             if remaining > 0 {
                 let take = remaining.min(n);
                 guard.extend_from_slice(&chunk[..take]);
+                if take < n {
+                    truncated.store(true, std::sync::atomic::Ordering::Release);
+                }
+            } else {
+                truncated.store(true, std::sync::atomic::Ordering::Release);
             }
             if !notified && approval_tx.is_some() {
                 let text = String::from_utf8_lossy(&guard);
@@ -579,6 +585,17 @@ async fn run_cli_with_options(
     timeout: Duration,
     watch_approval: bool,
 ) -> Result<String, String> {
+    run_cli_with_truncation(exe, args, timeout, watch_approval)
+        .await
+        .map(|(stdout, _)| stdout)
+}
+
+async fn run_cli_with_truncation(
+    exe: &std::path::Path,
+    args: &[&str],
+    timeout: Duration,
+    watch_approval: bool,
+) -> Result<(String, bool), String> {
     let mut cmd = command(exe);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
@@ -597,12 +614,15 @@ async fn run_cli_with_options(
     let (approval_tx, mut approval_rx) = tokio::sync::mpsc::channel::<String>(2);
     let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stdout_truncated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stderr_truncated = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let stdout_task = child.stdout.take().map(|pipe| {
         tokio::spawn(drain_cli_pipe(
             pipe,
             stdout_buf.clone(),
             CLI_MAX_STDOUT_BYTES,
+            stdout_truncated.clone(),
             watch_approval.then(|| approval_tx.clone()),
         ))
     });
@@ -611,6 +631,7 @@ async fn run_cli_with_options(
             pipe,
             stderr_buf.clone(),
             CLI_MAX_STDERR_BYTES,
+            stderr_truncated.clone(),
             watch_approval.then(|| approval_tx.clone()),
         ))
     });
@@ -700,7 +721,10 @@ async fn run_cli_with_options(
                     ],
                 ));
             }
-            Ok(stdout.into_owned())
+            Ok((
+                stdout.into_owned(),
+                stdout_truncated.load(std::sync::atomic::Ordering::Acquire),
+            ))
         }
     }
 }
@@ -1882,15 +1906,20 @@ pub fn evaluate_mesh_audit(
 
 #[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
 fn combine_dual_stack_coverage<T>(
-    v4: Option<Vec<T>>,
-    v6: Option<Vec<T>>,
+    v4: Option<(Vec<T>, bool)>,
+    v6: Option<(Vec<T>, bool)>,
 ) -> (Vec<T>, PortScanCoverage) {
     match (v4, v6) {
-        (Some(mut a), Some(b)) => {
+        (Some((mut a, trunc_a)), Some((b, trunc_b))) => {
             a.extend(b);
-            (a, PortScanCoverage::Complete)
+            let cov = if trunc_a || trunc_b {
+                PortScanCoverage::Partial
+            } else {
+                PortScanCoverage::Complete
+            };
+            (a, cov)
         }
-        (Some(a), None) | (None, Some(a)) => (a, PortScanCoverage::Partial),
+        (Some((a, _)), None) | (None, Some((a, _))) => (a, PortScanCoverage::Partial),
         (None, None) => (Vec::new(), PortScanCoverage::Failed),
     }
 }
@@ -1905,14 +1934,15 @@ async fn mesh_listeners() -> (Vec<MeshAuditPortFinding>, PortScanCoverage) {
         let run_proto = |proto: &'static str| {
             let path = path.clone();
             async move {
-                let text = tokio::time::timeout(
+                let (text, truncated) = run_cli_with_truncation(
+                    &path,
+                    &["-ano", "-p", proto],
                     Duration::from_secs(3),
-                    run_cli(&path, &["-ano", "-p", proto]),
+                    false,
                 )
                 .await
-                .ok()?
                 .ok()?;
-                Some(parse_mesh_netstat(&text, false))
+                Some((parse_mesh_netstat(&text, false), truncated))
             }
         };
         let (v4, v6) = tokio::join!(run_proto("TCP"), run_proto("TCPv6"));
@@ -1921,15 +1951,18 @@ async fn mesh_listeners() -> (Vec<MeshAuditPortFinding>, PortScanCoverage) {
     #[cfg(target_os = "macos")]
     {
         let path = PathBuf::from("/usr/sbin/netstat");
-        match tokio::time::timeout(
-            Duration::from_secs(3),
-            run_cli(&path, &["-an", "-p", "tcp"]),
-        )
-        .await
-        .ok()
-        .and_then(|res| res.ok())
+        match run_cli_with_truncation(&path, &["-an", "-p", "tcp"], Duration::from_secs(3), false)
+            .await
+            .ok()
         {
-            Some(text) => (parse_mesh_netstat(&text, true), PortScanCoverage::Complete),
+            Some((text, truncated)) => (
+                parse_mesh_netstat(&text, true),
+                if truncated {
+                    PortScanCoverage::Partial
+                } else {
+                    PortScanCoverage::Complete
+                },
+            ),
             None => (Vec::new(), PortScanCoverage::Failed),
         }
     }
@@ -1940,13 +1973,13 @@ async fn mesh_listeners() -> (Vec<MeshAuditPortFinding>, PortScanCoverage) {
                 tokio::fs::read_to_string("/proc/net/tcp")
                     .await
                     .ok()
-                    .map(|text| parse_mesh_proc(&text))
+                    .map(|text| (parse_mesh_proc(&text), false))
             },
             async {
                 tokio::fs::read_to_string("/proc/net/tcp6")
                     .await
                     .ok()
-                    .map(|text| parse_mesh_proc(&text))
+                    .map(|text| (parse_mesh_proc(&text), false))
             },
         );
         combine_dual_stack_coverage(v4, v6)
@@ -2778,11 +2811,17 @@ tcp6 0 0 *.5900 *.* LISTEN",
             combine_dual_stack_coverage::<MeshAuditPortFinding>(None, None);
         assert!(none_found.is_empty() && none_cov == PortScanCoverage::Failed);
         let v6_only = parse_mesh_netstat("TCP [::]:445 [::]:0 LISTENING 21", false);
-        let (part_found, part_cov) = combine_dual_stack_coverage(None, Some(v6_only.clone()));
+        let (part_found, part_cov) =
+            combine_dual_stack_coverage(None, Some((v6_only.clone(), false)));
         assert_eq!(part_cov, PortScanCoverage::Partial);
         assert_eq!(part_found.len(), 1);
         assert_eq!(part_found[0].bind_summary, "[::]:445");
-        let (full_found, full_cov) = combine_dual_stack_coverage(Some(vec![]), Some(v6_only));
+        let (trunc_found, trunc_cov) =
+            combine_dual_stack_coverage(Some((vec![], true)), Some((v6_only.clone(), false)));
+        assert_eq!(trunc_cov, PortScanCoverage::Partial);
+        assert_eq!(trunc_found.len(), 1);
+        let (full_found, full_cov) =
+            combine_dual_stack_coverage(Some((vec![], false)), Some((v6_only, false)));
         assert_eq!(full_cov, PortScanCoverage::Complete);
         assert_eq!(full_found.len(), 1);
     }

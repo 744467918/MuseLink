@@ -129,6 +129,8 @@ export default function ScheduledGrantDialog({
   const lastInitKeyRef = useRef<string | null>(null);
   const initialDurationSecRef = useRef<number | null>(null);
   const initialDurationHoursRef = useRef<string | null>(null);
+  const initialOnceStartMsRef = useRef<number | null>(null);
+  const initialOnceDateStrRef = useRef<string | null>(null);
 
   const isEditing = Boolean(editingRule);
   const isEditingPaused = Boolean(editingRule && editingRule.status !== "enabled");
@@ -170,9 +172,14 @@ export default function ScheduledGrantDialog({
         setWeekdays([...editingRule.pattern.weekdays]);
         setTimeStr(minuteToTimeValue(editingRule.pattern.start_minute_of_day));
         setOnceDateStr(msToDatetimeLocal(Date.now() + 15 * 60 * 1000));
+        initialOnceStartMsRef.current = null;
+        initialOnceDateStrRef.current = null;
       } else {
         setKind("once");
-        setOnceDateStr(msToDatetimeLocal(editingRule.pattern.start_at_ms));
+        const formattedOnce = msToDatetimeLocal(editingRule.pattern.start_at_ms);
+        initialOnceStartMsRef.current = editingRule.pattern.start_at_ms;
+        initialOnceDateStrRef.current = formattedOnce;
+        setOnceDateStr(formattedOnce);
         setWeekdays([1, 2, 3, 4, 5, 6, 7]);
         setTimeStr("00:00");
       }
@@ -180,6 +187,8 @@ export default function ScheduledGrantDialog({
     }
     initialDurationSecRef.current = null;
     initialDurationHoursRef.current = null;
+    initialOnceStartMsRef.current = null;
+    initialOnceDateStrRef.current = null;
     setTokenId(tokens[0]?.id ?? "");
     setTier("sandbox");
     setKind("recurring");
@@ -263,7 +272,13 @@ export default function ScheduledGrantDialog({
         duration_sec: durationSec,
       };
     } else {
-      const startMs = new Date(onceDateStr).getTime();
+      const unchangedOnceStart =
+        initialOnceStartMsRef.current !== null &&
+        initialOnceDateStrRef.current !== null &&
+        onceDateStr === initialOnceDateStrRef.current;
+      const startMs = unchangedOnceStart
+        ? initialOnceStartMsRef.current!
+        : new Date(onceDateStr).getTime();
       if (!Number.isFinite(startMs) || (!isEditingPaused && startMs <= Date.now())) {
         setErrorMsg(t("预约开始时间必须晚于当前时间。"));
         return;
@@ -282,6 +297,7 @@ export default function ScheduledGrantDialog({
       tier,
       pattern,
       mute_pre_alert: mutePreAlert,
+      expected_revision: editingRule ? (editingRule.rule_revision ?? 0) : null,
       expected_updated_at_ms: editingRule ? editingRule.updated_at_ms : null,
     };
     setSubmitting(true);

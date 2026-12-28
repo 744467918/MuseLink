@@ -379,6 +379,8 @@ pub struct ScheduledGrantDraft {
     #[serde(default)]
     pub mute_pre_alert: bool,
     #[serde(default)]
+    pub expected_revision: Option<u64>,
+    #[serde(default)]
     pub expected_updated_at_ms: Option<i64>,
 }
 
@@ -391,6 +393,8 @@ pub struct ScheduledGrantView {
     pub tier: TimedGrantTier,
     pub pattern: SchedulePattern,
     pub status: ScheduleRuleStatus,
+    #[serde(default)]
+    pub rule_revision: u64,
     #[serde(default)]
     pub skip_next_start_ms: Option<i64>,
     #[serde(default)]
@@ -435,10 +439,20 @@ pub struct ScheduledGrantsSnapshot {
     pub storage_backend: String,
 }
 
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct FullUsageSpan {
+    rule_id: String,
+    start_at_ms: i64,
+    end_at_ms: i64,
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ScheduleStorePayload {
     rules: Vec<Rule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    full_usage_history: Vec<FullUsageSpan>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -607,47 +621,20 @@ fn exceeds_full_daily_limit_spans(mut spans: Vec<(i64, i64)>) -> bool {
     false
 }
 
-fn exceeds_full_daily_limit_at<Tz: chrono::TimeZone>(
-    rules: &[Rule],
-    recent_full: &[(String, i64, i64)],
-    token_id: &str,
+fn exceeds_full_daily_limit_for_candidate(
+    history: &[FullUsageSpan],
     start_ms: i64,
     duration_sec: u64,
-    tz: &Tz,
 ) -> bool {
     let duration_ms = duration_sec as i64 * 1000;
     let lo = start_ms - DAY;
     let hi = start_ms + duration_ms + DAY;
     let mut spans = vec![(start_ms, start_ms + duration_ms)];
-    for (tok, a, b) in recent_full {
-        if tok == token_id && *b > lo && *a < hi {
-            spans.push(((*a).max(lo), (*b).min(hi)));
-        }
-    }
-    for rule in rules {
-        let v = &rule.view;
-        if v.tier != TimedGrantTier::Full || v.token_id != token_id {
-            continue;
-        }
-        let len = v.pattern.duration() as i64 * 1000;
-        let mut cursor = lo - len;
-        while let Some(inst) = v.pattern.next_with_tz(cursor, tz).filter(|t| *t < hi) {
-            cursor = inst;
-            let end = inst + len;
-            if end <= lo {
-                continue;
-            }
-            if inst < start_ms {
-                // Only count past instances that could actually have activated (post-creation and observed).
-                if inst >= v.created_at_ms
-                    && v.last_activated_at_ms.is_some_and(|last| last == inst)
-                {
-                    spans.push((inst.max(lo), end.min(hi)));
-                }
-            } else if v.status == ScheduleRuleStatus::Enabled && v.skip_next_start_ms != Some(inst)
-            {
-                spans.push((inst.max(lo), end.min(hi)));
-            }
+    // Evaluate only real past/active Tier 3 usage plus this candidate window (never future plans).
+    // Usage is tracked globally across tokens and persists independently of rule deletion/edits.
+    for used in history {
+        if used.end_at_ms > lo && used.start_at_ms < hi {
+            spans.push((used.start_at_ms.max(lo), used.end_at_ms.min(hi)));
         }
     }
     exceeds_full_daily_limit_spans(spans)
@@ -688,11 +675,11 @@ impl Store {
         }
         Ok(())
     }
-    fn load(&mut self) -> Result<Vec<Rule>> {
+    fn load(&mut self) -> Result<ScheduleStorePayload> {
         let path = self.home.join(FILE);
         if !checked(&path)? {
             return if self.revision == 0 {
-                Ok(vec![])
+                Ok(ScheduleStorePayload::default())
             } else {
                 Err("schedule_missing")
             };
@@ -712,9 +699,14 @@ impl Store {
         self.revision = envelope.store_revision;
         self.key = Some(key);
         self.backend = backend;
-        Ok(envelope.payload.rules)
+        Ok(envelope.payload)
     }
-    fn save(&mut self, rules: &[Rule], reset: bool) -> Result<bool> {
+    fn save(
+        &mut self,
+        rules: &[Rule],
+        full_usage_history: &[FullUsageSpan],
+        reset: bool,
+    ) -> Result<bool> {
         let path = self.home.join(FILE);
         if reset {
             checked(&path)?;
@@ -737,6 +729,7 @@ impl Store {
             store_revision: revision,
             payload: ScheduleStorePayload {
                 rules: rules.to_vec(),
+                full_usage_history: full_usage_history.to_vec(),
             },
             hmac_hex: String::new(),
         };
@@ -761,6 +754,7 @@ pub(crate) struct ScheduledGrantRuntime {
     tx: mpsc::Sender<Work>,
     snapshot: RwLock<ScheduledGrantsSnapshot>,
     wake: Arc<tokio::sync::Notify>,
+    locked_offline: std::sync::atomic::AtomicBool,
     online_since: AtomicI64,
     exec_since: AtomicI64,
     exec: Arc<ExecRuntime>,
@@ -793,6 +787,7 @@ impl ScheduledGrantRuntime {
             snapshot: Default::default(),
             wake: Default::default(),
             alert: OnceLock::new(),
+            locked_offline: std::sync::atomic::AtomicBool::new(false),
             online_since: AtomicI64::new(i64::MAX),
             exec_since: AtomicI64::new(now_ms()),
         });
@@ -856,8 +851,20 @@ impl ScheduledGrantRuntime {
         });
         snap
     }
+    /// 退出或更新维护期的独占离线闩锁：一旦锁定，并发健康发布无法将调度器重新置为在线，且同步撤销全部活动预约。
+    pub(crate) fn set_lifecycle_offline(&self, locked: bool) {
+        self.locked_offline.store(locked, Ordering::Release);
+        if locked {
+            self.online_since.store(i64::MAX, Ordering::Release);
+            self.exec.revoke_scheduled(None, false);
+        }
+        self.wake.notify_one();
+    }
     pub(crate) fn connection(&self, online: bool) {
         if online {
+            if self.locked_offline.load(Ordering::Acquire) {
+                return;
+            }
             if self
                 .online_since
                 .compare_exchange(i64::MAX, now_ms(), Ordering::AcqRel, Ordering::Acquire)
@@ -876,7 +883,8 @@ impl ScheduledGrantRuntime {
         self.wake.notify_one();
     }
     pub(crate) fn allows(&self, start: i64) -> bool {
-        self.online_since.load(Ordering::Acquire) < start
+        !self.locked_offline.load(Ordering::Acquire)
+            && self.online_since.load(Ordering::Acquire) < start
             && self.exec_since.load(Ordering::Acquire) < start
     }
     pub(crate) fn on_window_finished(&self, id: String, count: u64, started: i64) {
@@ -936,6 +944,7 @@ impl ScheduledGrantRuntime {
             }
             v.skip_next_start_ms = Some(start);
             v.updated_at_ms = now;
+            v.rule_revision = v.rule_revision.saturating_add(1);
             let view = v.clone();
             e.commit(rt, rules, false)?;
             Ok(view)
@@ -949,6 +958,7 @@ impl ScheduledGrantRuntime {
             if rules.len() == e.rules.len() {
                 return Ok(false);
             }
+            e.live_window_gen.remove(&id);
             rt.exec.revoke_scheduled(Some(&id), false);
             e.commit(rt, rules, false)?;
             Ok(true)
@@ -972,6 +982,8 @@ impl ScheduledGrantRuntime {
                 if rule.view.status == ScheduleRuleStatus::Enabled {
                     rule.view.status = ScheduleRuleStatus::PausedUser;
                     rule.view.updated_at_ms = now_ms();
+                    rule.view.rule_revision = rule.view.rule_revision.saturating_add(1);
+                    e.live_window_gen.remove(&rule.view.id);
                     changed = true;
                 }
             }
@@ -995,10 +1007,11 @@ fn find<'a>(rules: &'a mut [Rule], id: &str) -> Result<&'a mut Rule> {
 struct Engine {
     store: Store,
     rules: Vec<Rule>,
+    full_usage_history: Vec<FullUsageSpan>,
+    live_window_gen: HashMap<String, (i64, u64)>,
     error: Option<String>,
     next: HashMap<String, i64>,
     alerted: HashSet<(String, i64)>,
-    recent_full_activations: Vec<(String, i64, i64)>,
     last: (Instant, i64),
 }
 
@@ -1010,15 +1023,22 @@ impl Engine {
         let mut engine = Self {
             store,
             rules: vec![],
+            full_usage_history: Vec::new(),
+            live_window_gen: HashMap::new(),
             error: None,
             next: HashMap::new(),
             alerted: HashSet::new(),
-            recent_full_activations: Vec::new(),
             last: (Instant::now(), now),
         };
         match loaded {
             Err(reason) => engine.disable(rt, reason),
-            Ok(mut rules) => {
+            Ok(payload) => {
+                let mut rules = payload.rules;
+                engine.full_usage_history = payload
+                    .full_usage_history
+                    .into_iter()
+                    .filter(|s| s.end_at_ms > now - DAY * 2 && s.end_at_ms > s.start_at_ms)
+                    .collect();
                 if engine.store.revision > floor && !(engine.store.anchor)(engine.store.revision) {
                     rt.exec.schedule_audit("schedule_anchor_write_failed", true);
                 }
@@ -1030,6 +1050,7 @@ impl Engine {
                     }
                     if v.skip_next_start_ms.is_some_and(|start| start <= now) {
                         v.skip_next_start_ms = None;
+                        v.rule_revision = v.rule_revision.saturating_add(1);
                         changed = true;
                     }
                     if matches!(v.pattern,SchedulePattern::Once{start_at_ms,..} if start_at_ms<=now)
@@ -1038,6 +1059,7 @@ impl Engine {
                         if v.last_activated_at_ms.is_none() {
                             v.last_skipped_reason = Some("restart".into());
                         }
+                        v.rule_revision = v.rule_revision.saturating_add(1);
                         changed = true;
                     }
                 }
@@ -1060,6 +1082,7 @@ impl Engine {
     fn disable(&mut self, rt: &ScheduledGrantRuntime, reason: &str) {
         self.rules.clear();
         self.next.clear();
+        self.live_window_gen.clear();
         rt.exec.revoke_scheduled(None, false);
         rt.exec.schedule_audit(reason, true);
         let alert = crate::profile::msg(
@@ -1080,13 +1103,17 @@ impl Engine {
         if self.error.is_none() {
             return Err("schedule_reset_not_required");
         }
+        self.full_usage_history.clear();
         self.commit(rt, vec![], true)?;
         self.error = None;
         rt.exec.schedule_audit("schedule_reset", false);
         Ok(())
     }
     fn commit(&mut self, rt: &ScheduledGrantRuntime, rules: Vec<Rule>, reset: bool) -> Result<()> {
-        match self.store.save(&rules, reset) {
+        let now = now_ms();
+        self.full_usage_history
+            .retain(|s| s.end_at_ms > now - DAY * 2 && s.end_at_ms > s.start_at_ms);
+        match self.store.save(&rules, &self.full_usage_history, reset) {
             Ok(false) => rt.exec.schedule_audit("schedule_anchor_write_failed", true),
             Ok(true) => {}
             Err(reason) => {
@@ -1122,8 +1149,11 @@ impl Engine {
         }
         if let Some(id) = input.id {
             let existing = find(&mut rules, &id)?;
-            if let Some(expected) = input.expected_updated_at_ms
-                && existing.view.updated_at_ms != expected
+            if input.expected_revision != Some(existing.view.rule_revision) {
+                return Err("schedule_conflict");
+            }
+            if let Some(expected_ts) = input.expected_updated_at_ms
+                && existing.view.updated_at_ms != expected_ts
             {
                 return Err("schedule_conflict");
             }
@@ -1131,13 +1161,22 @@ impl Engine {
                 || existing.view.tier != input.tier
                 || existing.view.pattern != input.pattern;
             if !scope_or_schedule_changed {
-                // Metadata-only edit preserves status, scope fingerprint, skip state and idle counters.
+                // Metadata-only edit preserves status, scope fingerprint, skip state, idle counters,
+                // and any active live window generation (only updates revision on metadata change).
+                let old_rev = existing.view.rule_revision;
+                let new_rev = old_rev.saturating_add(1);
                 existing.view.label = input.label;
                 existing.view.mute_pre_alert = input.mute_pre_alert;
                 existing.view.updated_at_ms = now;
+                existing.view.rule_revision = new_rev;
                 let view = existing.view.clone();
                 validate(&rules)?;
                 self.commit(rt, rules, false)?;
+                if let Some(entry) = self.live_window_gen.get_mut(&view.id)
+                    && entry.1 == old_rev
+                {
+                    entry.1 = new_rev;
+                }
                 return Ok(view);
             }
             let was_enabled = existing.view.status == ScheduleRuleStatus::Enabled;
@@ -1155,6 +1194,7 @@ impl Engine {
             existing.view.pattern = input.pattern;
             existing.view.mute_pre_alert = input.mute_pre_alert;
             existing.view.updated_at_ms = now;
+            existing.view.rule_revision = existing.view.rule_revision.saturating_add(1);
             if pattern_or_token_changed {
                 existing.view.skip_next_start_ms = None;
             }
@@ -1166,6 +1206,9 @@ impl Engine {
             } else {
                 None
             };
+            // Invalidate any live-window settlement token so queued finish callbacks from the
+            // old pattern/window can never settle or complete the edited rule (N-P1-01).
+            self.live_window_gen.remove(&view.id);
             if was_enabled {
                 rt.exec.revoke_scheduled(Some(&view.id), false);
             }
@@ -1187,6 +1230,7 @@ impl Engine {
             id,
             created_at_ms: now,
             updated_at_ms: now,
+            rule_revision: 1,
             label: input.label,
             token_id: input.token_id,
             tier: input.tier,
@@ -1237,8 +1281,10 @@ impl Engine {
                 return Ok(v.clone());
             }
             v.status = ScheduleRuleStatus::PausedUser;
+            self.live_window_gen.remove(id);
         }
         v.updated_at_ms = now;
+        v.rule_revision = v.rule_revision.saturating_add(1);
         let view = v.clone();
         if enabled {
             validate(&rules)?;
@@ -1324,9 +1370,8 @@ impl Engine {
                 return;
             }
             let mut rules = self.rules.clone();
-            self.recent_full_activations
-                .retain(|(_, _, end)| *end > now - DAY * 2);
-            let snapshot_rules = rules.clone();
+            self.full_usage_history
+                .retain(|s| s.end_at_ms > now - DAY * 2 && s.end_at_ms > s.start_at_ms);
             for r in &mut rules {
                 let v = &mut r.view;
                 let Some(start) = self.next.get(&v.id).copied().filter(|s| *s <= now) else {
@@ -1346,13 +1391,10 @@ impl Engine {
                 } else if skipped {
                     Err("skip_next")
                 } else if v.tier == TimedGrantTier::Full
-                    && exceeds_full_daily_limit_at(
-                        &snapshot_rules,
-                        &self.recent_full_activations,
-                        &v.token_id,
+                    && exceeds_full_daily_limit_for_candidate(
+                        &self.full_usage_history,
                         start,
                         v.pattern.duration(),
-                        &Local,
                     )
                 {
                     Err("full_daily_limit")
@@ -1367,16 +1409,19 @@ impl Engine {
                     )
                 };
                 v.updated_at_ms = now;
+                v.rule_revision = v.rule_revision.saturating_add(1);
                 match result {
                     Ok(()) => {
                         v.last_activated_at_ms = Some(start);
                         v.last_skipped_reason = None;
+                        self.live_window_gen
+                            .insert(v.id.clone(), (start, v.rule_revision));
                         if v.tier == TimedGrantTier::Full {
-                            self.recent_full_activations.push((
-                                v.token_id.clone(),
-                                start,
-                                start + v.pattern.duration() as i64 * 1000,
-                            ));
+                            self.full_usage_history.push(FullUsageSpan {
+                                rule_id: v.id.clone(),
+                                start_at_ms: start,
+                                end_at_ms: start + v.pattern.duration() as i64 * 1000,
+                            });
                         }
                         rt.exec
                             .schedule_audit(&format!("activated {}", v.id), false);
@@ -1404,35 +1449,56 @@ impl Engine {
     }
 
     fn finish(&mut self, rt: &ScheduledGrantRuntime, id: &str, count: u64, started: i64, end: i64) {
-        let mut rules = self.rules.clone();
-        let Ok(rule) = find(&mut rules, id) else {
-            return;
-        };
-        let v = &mut rule.view;
-        // A callback queued before an edit must not affect the new draft.
-        if v.status != ScheduleRuleStatus::Enabled || v.last_activated_at_ms != Some(started) {
-            return;
-        }
-        if matches!(v.pattern, SchedulePattern::Once { .. }) {
-            v.status = ScheduleRuleStatus::CompletedOnce;
-        } else if v.tier == TimedGrantTier::Full {
-            if count > 0 {
-                v.idle_windows_count = 0;
-                v.idle_since_ms = None;
-            } else {
-                v.idle_windows_count = v.idle_windows_count.saturating_add(1);
-                let since = *v.idle_since_ms.get_or_insert(end);
-                if v.idle_windows_count >= 6 && end - since >= 14 * DAY {
-                    v.status = ScheduleRuleStatus::PausedIdle;
-                    rt.exec.schedule_audit(&format!("paused_idle {id}"), false);
+        // Always reconcile real Full-tier usage end timestamp on early revoke/finish even if the
+        // rule was later edited, paused, or deleted (P0-02).
+        let mut usage_changed = false;
+        for span in &mut self.full_usage_history {
+            if span.rule_id == id && span.start_at_ms == started {
+                let clamped = end.clamp(started, span.end_at_ms);
+                if clamped != span.end_at_ms {
+                    span.end_at_ms = clamped;
+                    usage_changed = true;
                 }
             }
-        } else {
-            return;
         }
-        v.updated_at_ms = end;
-        let _ = self.commit(rt, rules, false);
-        self.publish(rt, now_ms());
+        let mut rules = self.rules.clone();
+        let mut rule_changed = false;
+        if let Ok(rule) = find(&mut rules, id) {
+            let v = &mut rule.view;
+            // Strictly match the live-window settlement token (started, rule_revision) so callbacks
+            // queued from a pre-edit window can never settle or complete an edited rule (N-P1-01).
+            if self.live_window_gen.get(id) == Some(&(started, v.rule_revision))
+                && v.status == ScheduleRuleStatus::Enabled
+                && v.last_activated_at_ms == Some(started)
+            {
+                self.live_window_gen.remove(id);
+                if matches!(v.pattern, SchedulePattern::Once { .. }) {
+                    v.status = ScheduleRuleStatus::CompletedOnce;
+                    rule_changed = true;
+                } else if v.tier == TimedGrantTier::Full {
+                    if count > 0 {
+                        v.idle_windows_count = 0;
+                        v.idle_since_ms = None;
+                    } else {
+                        v.idle_windows_count = v.idle_windows_count.saturating_add(1);
+                        let since = *v.idle_since_ms.get_or_insert(end);
+                        if v.idle_windows_count >= 6 && end - since >= 14 * DAY {
+                            v.status = ScheduleRuleStatus::PausedIdle;
+                            rt.exec.schedule_audit(&format!("paused_idle {id}"), false);
+                        }
+                    }
+                    rule_changed = true;
+                }
+                if rule_changed {
+                    v.updated_at_ms = end;
+                    v.rule_revision = v.rule_revision.saturating_add(1);
+                }
+            }
+        }
+        if rule_changed || usage_changed {
+            let _ = self.commit(rt, rules, false);
+            self.publish(rt, now_ms());
+        }
     }
 }
 
@@ -1513,6 +1579,7 @@ mod tests {
             tier,
             pattern,
             mute_pre_alert: false,
+            expected_revision: None,
             expected_updated_at_ms: None,
         }
     }
@@ -1661,7 +1728,7 @@ mod tests {
     async fn phase2_03_tampering_damage_rollback_fail_closed() {
         let f = Fixture::new();
         let mut store = f.store(0);
-        assert!(store.save(&[], false).unwrap());
+        assert!(store.save(&[], &[], false).unwrap());
         let bytes = fs::read(f.path()).unwrap();
         let mut bad: SignedScheduleStore = serde_json::from_slice(&bytes).unwrap();
         bad.hmac_hex = hex(&[0; 32]);
@@ -1695,7 +1762,7 @@ mod tests {
         assert!(f.rt.reset().await.unwrap().tampered_alert.is_none());
         let v = f.add(Sandbox, once(now_ms() + 900000, 60)).await;
         let mut store = f.store(2);
-        assert_eq!(store.load().unwrap()[0].view, v);
+        assert_eq!(store.load().unwrap().rules[0].view, v);
         assert!(f.rt.reset().await.is_err());
     }
 
@@ -1934,17 +2001,25 @@ mod tests {
             let start = v.last_activated_at_ms.unwrap();
             let end = v.idle_since_ms.unwrap();
             for day in [1, 2, 3, 14] {
+                let rev = e.rules[0].view.rule_revision;
+                e.live_window_gen.insert(id.clone(), (start, rev));
                 e.finish(rt, &id, 0, start, end + day * DAY);
             }
             assert_eq!(e.rules[0].view.status, Enabled);
             assert_eq!(e.rules[0].view.idle_windows_count, 5);
+            let rev = e.rules[0].view.rule_revision;
+            e.live_window_gen.insert(id.clone(), (start, rev));
             e.finish(rt, &id, 1, start, end + 15 * DAY);
             assert_eq!(e.rules[0].view.idle_windows_count, 0);
             assert!(e.rules[0].view.idle_since_ms.is_none());
             for day in 16..=21 {
+                let rev = e.rules[0].view.rule_revision;
+                e.live_window_gen.insert(id.clone(), (start, rev));
                 e.finish(rt, &id, 0, start, end + day * DAY);
             }
             assert_eq!(e.rules[0].view.status, Enabled);
+            let rev = e.rules[0].view.rule_revision;
+            e.live_window_gen.insert(id.clone(), (start, rev));
             e.finish(rt, &id, 0, start, end + 30 * DAY);
             assert_eq!(e.rules[0].view.status, PausedIdle);
             Ok(())
@@ -2277,9 +2352,26 @@ mod tests {
         let f = Fixture::new();
         let pattern = recurring(&[1, 2, 3, 4, 5], 60, 1800);
         let created = f.add(Full, pattern.clone()).await;
+        // Missing expected_revision on edit must be rejected.
+        assert_eq!(
+            f.rt.upsert(ScheduledGrantDraft {
+                id: Some(created.id.clone()),
+                label: Some("missing-rev".into()),
+                token_id: f.id.clone(),
+                tier: Full,
+                pattern: pattern.clone(),
+                mute_pre_alert: false,
+                expected_revision: None,
+                expected_updated_at_ms: None,
+            })
+            .await
+            .unwrap_err(),
+            "schedule_conflict"
+        );
         // Skip next window on enabled rule, then edit label only -> must keep skip_next_start_ms.
         let skipped = f.rt.skip_next(created.id.clone(), None).await.unwrap();
         assert!(skipped.skip_next_start_ms.is_some());
+        assert!(skipped.rule_revision > created.rule_revision);
         let renamed =
             f.rt.upsert(ScheduledGrantDraft {
                 id: Some(created.id.clone()),
@@ -2288,6 +2380,7 @@ mod tests {
                 tier: Full,
                 pattern: pattern.clone(),
                 mute_pre_alert: true,
+                expected_revision: Some(skipped.rule_revision),
                 expected_updated_at_ms: Some(skipped.updated_at_ms),
             })
             .await
@@ -2296,12 +2389,14 @@ mod tests {
         assert_eq!(renamed.skip_next_start_ms, skipped.skip_next_start_ms);
         assert_eq!(renamed.label.as_deref(), Some("renamed-only"));
 
-        // Emergency stop from phone while desktop edit dialog holds an older updated_at_ms.
+        // Emergency stop from phone (even within the same millisecond, no sleep) bumps rule_revision;
+        // desktop stale edit must be rejected with schedule_conflict.
+        let stale_rev = renamed.rule_revision;
         let stale_ts = renamed.updated_at_ms;
-        tokio::time::sleep(Duration::from_millis(5)).await;
         f.rt.emergency_stop(false).await.unwrap();
         let paused = f.rt.snapshot().rules[0].clone();
         assert_eq!(paused.status, PausedUser);
+        assert!(paused.rule_revision > stale_rev);
         let err =
             f.rt.upsert(ScheduledGrantDraft {
                 id: Some(created.id.clone()),
@@ -2310,6 +2405,7 @@ mod tests {
                 tier: Full,
                 pattern: pattern.clone(),
                 mute_pre_alert: false,
+                expected_revision: Some(stale_rev),
                 expected_updated_at_ms: Some(stale_ts),
             })
             .await
@@ -2326,6 +2422,7 @@ mod tests {
                 tier: Full,
                 pattern: recurring(&[1, 3, 5], 120, 1800),
                 mute_pre_alert: false,
+                expected_revision: Some(paused.rule_revision),
                 expected_updated_at_ms: Some(paused.updated_at_ms),
             })
             .await
@@ -2333,11 +2430,9 @@ mod tests {
         assert_eq!(edited_paused.status, PausedUser);
     }
 
-    #[test]
-    fn phase5_p0_02_dst_spring_forward_blocks_24h_full_exceed() {
+    #[tokio::test]
+    async fn phase5_p0_02_dst_spring_forward_blocks_24h_full_exceed() {
         use chrono::{FixedOffset, MappedLocalTime, NaiveDate, NaiveDateTime, TimeZone};
-        // Synthetic timezone that springs forward from UTC+0 to UTC+1 on 2026-03-29 02:00,
-        // and falls back from UTC+1 to UTC+0 on 2026-10-25 02:00.
         #[derive(Clone, Copy)]
         struct DstTz;
         impl DstTz {
@@ -2401,7 +2496,6 @@ mod tests {
             }
         }
 
-        let pattern = recurring(&[1, 2, 3, 4, 5, 6, 7], 240, 43200); // daily 04:00 for 12h
         let sat_start = DstTz
             .from_local_datetime(
                 &NaiveDate::from_ymd_opt(2026, 3, 28)
@@ -2424,82 +2518,139 @@ mod tests {
             .timestamp_millis();
         assert_eq!(sun_start - sat_start, 23 * 3600 * 1000);
 
-        let rule = Rule {
-            view: ScheduledGrantView {
-                id: "sch_dst_test".into(),
-                label: None,
-                token_id: "tok1".into(),
-                tier: Full,
-                pattern: pattern.clone(),
-                status: Enabled,
-                skip_next_start_ms: None,
-                mute_pre_alert: false,
-                idle_windows_count: 0,
-                idle_since_ms: None,
-                last_activated_at_ms: Some(sat_start),
-                last_skipped_reason: None,
-                created_at_ms: sat_start - DAY,
-                updated_at_ms: sat_start,
-            },
-            expected_scope_fingerprint: "fp".into(),
-        };
-        // Spring forward: Sat 04:00 (12h) + Sun 04:00 (23h later, 12h) => 13h in 24h -> must block!
-        assert!(exceeds_full_daily_limit_at(
-            std::slice::from_ref(&rule),
+        // 1. Saturday before DST has no past usage yet -> must NOT be blocked by future Sunday!
+        assert!(!exceeds_full_daily_limit_for_candidate(
             &[],
-            "tok1",
+            sat_start,
+            43200
+        ));
+
+        // 2. Sunday 23h later with full 12h Saturday usage -> 13h in 24h -> must block!
+        let sat_full = vec![FullUsageSpan {
+            rule_id: "sch_dst_test".into(),
+            start_at_ms: sat_start,
+            end_at_ms: sat_start + 12 * 3600 * 1000,
+        }];
+        assert!(exceeds_full_daily_limit_for_candidate(
+            &sat_full, sun_start, 43200
+        ));
+
+        // 3. If Saturday window was revoked early after 6h, Sunday is allowed (6h + 1h <= 12h).
+        let sat_early_revoked = vec![FullUsageSpan {
+            rule_id: "sch_dst_test".into(),
+            start_at_ms: sat_start,
+            end_at_ms: sat_start + 6 * 3600 * 1000,
+        }];
+        assert!(!exceeds_full_daily_limit_for_candidate(
+            &sat_early_revoked,
             sun_start,
-            43200,
-            &DstTz,
+            43200
         ));
-        // Fall back (25h gap) -> must allow!
-        let fall_sat = DstTz
-            .from_local_datetime(
-                &NaiveDate::from_ymd_opt(2026, 10, 24)
-                    .unwrap()
-                    .and_hms_opt(4, 0, 0)
-                    .unwrap(),
-            )
-            .single()
-            .unwrap()
-            .timestamp_millis();
-        let fall_sun = DstTz
-            .from_local_datetime(
-                &NaiveDate::from_ymd_opt(2026, 10, 25)
-                    .unwrap()
-                    .and_hms_opt(4, 0, 0)
-                    .unwrap(),
-            )
-            .single()
-            .unwrap()
-            .timestamp_millis();
-        assert_eq!(fall_sun - fall_sat, 25 * 3600 * 1000);
-        let mut fall_rule = rule.clone();
-        fall_rule.view.last_activated_at_ms = Some(fall_sat);
-        assert!(!exceeds_full_daily_limit_at(
-            &[fall_rule],
-            &[],
-            "tok1",
-            fall_sun,
-            43200,
-            &DstTz,
+
+        // 4. Fall-back 25h gap and non-DST 24h gap -> both allowed.
+        assert!(!exceeds_full_daily_limit_for_candidate(
+            &sat_full,
+            sat_start + 25 * 3600 * 1000,
+            43200
         ));
-        // Non-DST (UTC fixed) -> 24h exact gap -> must allow!
-        let utc_rule = Rule {
-            view: ScheduledGrantView {
-                last_activated_at_ms: Some(sat_start),
-                ..rule.view
-            },
-            expected_scope_fingerprint: "fp".into(),
-        };
-        assert!(!exceeds_full_daily_limit_at(
-            &[utc_rule],
-            &[],
-            "tok1",
+        assert!(!exceeds_full_daily_limit_for_candidate(
+            &sat_full,
             sat_start + DAY,
-            43200,
-            &chrono::Utc,
+            43200
         ));
+
+        // 5. Delete rule + restart persistence: past Full usage persists in signed store
+        //    so deleting a completed 12h Once rule and restarting cannot bypass 24h cap!
+        let f = Fixture::new();
+        let v1 = f.add(Full, once(now_ms() + 600_000, 43200)).await;
+        f.due(0, 0).await;
+        assert_eq!(f.rt.exec.active_timed_grants().len(), 1);
+        // Simulate window completed full 12h without early revoke, then rule deleted & store reloaded.
+        let v1_id = v1.id.clone();
+        f.rt.request(move |e, rt| {
+            e.rules.retain(|r| r.view.id != v1_id);
+            e.commit(rt, e.rules.clone(), false)
+        })
+        .await
+        .unwrap();
+        let store =
+            f.rt.request(|e, _| {
+                Ok(Store {
+                    keys: e.store.keys.clone(),
+                    home: e.store.home.clone(),
+                    revision: e.store.revision,
+                    key: None,
+                    backend: "unused",
+                    anchor: Box::new(|_| true),
+                })
+            })
+            .await
+            .unwrap();
+        let reloaded = Engine::load(store, &f.rt);
+        assert_eq!(reloaded.full_usage_history.len(), 1);
+        assert!(exceeds_full_daily_limit_for_candidate(
+            &reloaded.full_usage_history,
+            now_ms() + 10 * 60 * 1000,
+            43200
+        ));
+    }
+
+    #[tokio::test]
+    async fn phase5b_n_p1_01_pre_edit_finish_callback_never_completes_edited_once() {
+        let f = Fixture::new();
+        let v = f
+            .add(Sandbox, recurring(&[1, 2, 3, 4, 5, 6, 7], 0, 3600))
+            .await;
+        f.due(0, 0).await;
+        let started = f.rt.snapshot().rules[0].last_activated_at_ms.unwrap();
+        let cur = f.rt.snapshot().rules[0].clone();
+        // Edit live recurring rule into a future Once rule -> old window is revoked,
+        // queued finish callback from old window must NOT mark the new future Once CompletedOnce!
+        let edited =
+            f.rt.upsert(ScheduledGrantDraft {
+                id: Some(v.id.clone()),
+                label: Some("converted-once".into()),
+                token_id: f.id.clone(),
+                tier: Sandbox,
+                pattern: once(now_ms() + 3_600_000, 1800),
+                mute_pre_alert: false,
+                expected_revision: Some(cur.rule_revision),
+                expected_updated_at_ms: Some(cur.updated_at_ms),
+            })
+            .await
+            .unwrap();
+        assert_eq!(edited.status, Enabled);
+        // Simulate late queued finish callback from the pre-edit window.
+        let id_cb = v.id.clone();
+        f.rt.request(move |e, rt| {
+            e.finish(rt, &id_cb, 0, started, now_ms());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            f.rt.snapshot().rules[0].status,
+            Enabled,
+            "stale pre-edit finish callback must not complete edited future Once rule"
+        );
+    }
+
+    #[tokio::test]
+    async fn phase5b_p1_10_lifecycle_offline_lock_blocks_concurrent_online_publish() {
+        let f = Fixture::new();
+        f.add(Sandbox, recurring(&[1, 2, 3, 4, 5, 6, 7], 0, 3600))
+            .await;
+        f.due(0, 0).await;
+        assert_eq!(f.rt.exec.active_timed_grants().len(), 1);
+        // Lock offline (simulating shutdown / suspend_for_update before hook drain).
+        f.rt.set_lifecycle_offline(true);
+        assert!(f.rt.exec.active_timed_grants().is_empty());
+        // Concurrent health publisher tries to mark online -> must be ignored while locked.
+        f.rt.connection(true);
+        assert!(!f.rt.allows(now_ms() + 60_000));
+        f.rt.set_lifecycle_offline(false);
+        f.rt.connection(true);
+        assert!(f.rt.allows(now_ms() + 60_000));
     }
 
     #[tokio::test]

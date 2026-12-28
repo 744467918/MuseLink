@@ -2358,9 +2358,39 @@ impl CliRunner {
         if let Some(rt) = ledger.upgrade()
             && !rt.begin_managed_cli_launch(&task_id, tool.id(), run_seq)
         {
+            let err = "failed to persist managed CLI launch metadata".to_owned();
+            let mut failed_exec = execution;
+            failed_exec.finished_at = Some(now_iso());
+            failed_exec.outcome = "failed".into();
+            let _ = record_local_execution(&ledger, &inner, &task_id, failed_exec, None);
             let wake_slot = {
                 let mut guard = inner.lock().unwrap();
                 guard.active.remove(&task_id);
+                if let Some(change_seq) = auto_dispatch {
+                    guard.auto_dispatched.remove(&(task_id.clone(), change_seq));
+                    if guard.auto_preflight_failures.len() > 512 {
+                        guard.auto_preflight_failures.clear();
+                    }
+                    let count = guard
+                        .auto_preflight_failures
+                        .entry((task_id.clone(), change_seq))
+                        .or_insert(0);
+                    *count = count.saturating_add(1);
+                }
+                Self::insert_run_view(
+                    &mut guard,
+                    &task_id,
+                    CliRunView {
+                        task_id: task_id.clone(),
+                        tool,
+                        state: "failed",
+                        started_at: view.started_at.clone(),
+                        finished_at: Some(now_iso()),
+                        exit_code: None,
+                        output_tail: None,
+                        error: Some(err.clone()),
+                    },
+                );
                 std::mem::take(&mut guard.pending_slot_wakeup)
             };
             (on_change)();
@@ -2368,9 +2398,7 @@ impl CliRunner {
                 self.notify_reservation_released();
             }
             slot_guard.armed = false;
-            return Err(AutoStartError::Failed(
-                "failed to persist managed CLI launch metadata".to_owned(),
-            ));
+            return Err(AutoStartError::Failed(err));
         }
 
         let cancelled_before_spawn = {

@@ -259,7 +259,9 @@ export default function ScheduledGrantsSection({
                       {t("跳过下次")}
                     </Button>
                   ) : null}
-                  {rule.status !== "completed_once" ? (
+                  {rule.status !== "completed_once" ||
+                  rule.pattern.kind === "recurring" ||
+                  rule.pattern.start_at_ms > Date.now() ? (
                     <Button
                       type="button"
                       size="sm"

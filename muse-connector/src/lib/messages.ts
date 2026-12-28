@@ -2925,6 +2925,7 @@ export const english = {
   "部分协议族端口检查未能完成，以下列表可能不完整。": "Some protocol families could not be scanned; the list below may be incomplete.",
   "限定空间 ID 包含无效分隔符；若需匹配全部空间请留空。": "Space filter contains only separators. Leave it blank to match all spaces.",
   "限定目标工具包含无效分隔符；若需匹配全部工具请留空。": "Target worker filter contains only separators. Leave it blank to match all workers.",
+  "方案或结果版本未就绪，正在刷新最新状态…": "Review version is not ready yet. Refreshing the latest submission…",
 } as const;
 
 export const japanese: Record<keyof typeof english, string> = {
@@ -5854,6 +5855,7 @@ export const japanese: Record<keyof typeof english, string> = {
   "部分协议族端口检查未能完成，以下列表可能不完整。": "一部のプロトコルファミリの点検が完了していないため、一覧が不完全な可能性があります。",
   "限定空间 ID 包含无效分隔符；若需匹配全部空间请留空。": "スペース条件に区切り文字のみが含まれています。すべてに一致させる場合は空欄にしてください。",
   "限定目标工具包含无效分隔符；若需匹配全部工具请留空。": "対象ツール条件に区切り文字のみが含まれています。すべてに一致させる場合は空欄にしてください。",
+  "方案或结果版本未就绪，正在刷新最新状态…": "計画または成果物のバージョンが未同期のため、最新状態を再取得しています…",
 };
 
 export const korean: Record<keyof typeof english, string> = {
@@ -8783,4 +8785,5 @@ export const korean: Record<keyof typeof english, string> = {
   "部分协议族端口检查未能完成，以下列表可能不完整。": "일부 프로토콜 패밀리 점검을 완료하지 못해 아래 목록이 완전하지 않을 수 있습니다.",
   "限定空间 ID 包含无效分隔符；若需匹配全部空间请留空。": "스페이스 필터에 구분자만 입력되었습니다. 전체 스페이스에 일치시키려면 비워 두세요.",
   "限定目标工具包含无效分隔符；若需匹配全部工具请留空。": "대상 도구 필터에 구분자만 입력되었습니다. 전체 도구에 일치시키려면 비워 두세요.",
+  "方案或结果版本未就绪，正在刷新最新状态…": "검토 버전이 아직 동기화되지 않아 최신 상태를 새로 고치는 중입니다…",
 };

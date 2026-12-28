@@ -321,6 +321,7 @@ struct RuntimeState {
     committed_baselines: HashMap<String, GitBaseline>,
     committed_idempotency: HashMap<String, IdempotencyEntry>,
     committed_short_code_seq: u64,
+    expire_retry_after: Option<Instant>,
 }
 
 fn effective_policy_for_space(st: &RuntimeState, space_id: &str) -> EffectivePolicy {
@@ -870,6 +871,7 @@ impl AgentTaskRuntime {
                 committed_baselines,
                 committed_idempotency,
                 committed_short_code_seq,
+                expire_retry_after: None,
             }),
             metadata_idle: Condvar::new(),
             #[cfg(test)]
@@ -1620,12 +1622,9 @@ impl AgentTaskRuntime {
                 || s.starts_with('\\')
                 || s.starts_with('~')
                 || s.contains('\0')
-                || s.contains("://")
+                || s.contains(':')
+                || s.chars().any(|ch| ch.is_control())
             {
-                return false;
-            }
-            let bytes = s.as_bytes();
-            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
                 return false;
             }
             !s.split(['/', '\\']).any(|seg| seg == "..")
@@ -1931,7 +1930,7 @@ impl AgentTaskRuntime {
                     WorkspaceMode::ExternalWorktree => "external_worktree",
                 }
                 .to_owned(),
-                queued_seq: t.last_change_seq,
+                queued_seq: t.effective_queued_seq(),
             })
             .collect();
         drop(st);
@@ -1965,13 +1964,14 @@ impl AgentTaskRuntime {
                 let eff_plan = !plan_already_approved
                     && (t.spec.require_plan_review
                         || effective_policy_for_space(&st, &t.space_id).force_plan_review);
+                let queued_seq = t.effective_queued_seq();
                 (
-                    (t.created_at.clone(), t.last_change_seq, t.task_id.clone()),
+                    (t.created_at.clone(), queued_seq, t.task_id.clone()),
                     QueuedAutoDispatchCandidate {
                         target_worker: t.effective_target_worker(),
                         routing_generation: t.routing_generation,
                         task_id: t.task_id.clone(),
-                        last_change_seq: t.last_change_seq,
+                        last_change_seq: queued_seq,
                         title: t.spec.title.clone(),
                         cwd,
                         is_resume: t.previous_attempt.is_some() || t.auto_continue_pending,
@@ -3138,6 +3138,7 @@ impl AgentTaskRuntime {
             archived_at: None,
             require_human_confirmation: principal.require_task_approval,
             active_review_seq: 0,
+            queued_seq: 0,
             unclaimed_alerted_at: None,
             created_at: now.clone(),
             updated_at: now.clone(),
@@ -7496,9 +7497,14 @@ impl AgentTaskRuntime {
             .flatten()
             .min()
             .map(|ms| Duration::from_millis(ms.saturating_sub(now).max(0) as u64));
+        let retry_backoff = st
+            .expire_retry_after
+            .and_then(|until| until.checked_duration_since(Instant::now()));
+        let effective_timer =
+            until_next_timer.map(|t| retry_backoff.map_or(t, |backoff| t.max(backoff)));
         let (guard, _) = self
             .changed
-            .wait_timeout(st, remaining.min(until_next_timer.unwrap_or(remaining)))
+            .wait_timeout(st, remaining.min(effective_timer.unwrap_or(remaining)))
             .unwrap();
         self.expire_if_needed(
             self.metadata_idle
@@ -7511,6 +7517,12 @@ impl AgentTaskRuntime {
         &'a self,
         mut st: MutexGuard<'a, RuntimeState>,
     ) -> MutexGuard<'a, RuntimeState> {
+        if st
+            .expire_retry_after
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return st;
+        }
         let now_ms = chrono::Utc::now().timestamp_millis();
         let now_sec = now_ms / 1000;
         let mut changed = false;
@@ -7553,9 +7565,16 @@ impl AgentTaskRuntime {
             }
         }
         if changed {
-            let _ = self.finish(st);
-            return self.write_state();
+            let res = self.finish(st);
+            let mut st = self.write_state();
+            st.expire_retry_after = if res.is_err() {
+                Some(Instant::now() + Duration::from_secs(5))
+            } else {
+                None
+            };
+            return st;
         }
+        st.expire_retry_after = None;
         st
     }
 
@@ -7635,9 +7654,26 @@ impl AgentTaskRuntime {
             if task.status != AgentTaskStatus::Queued {
                 task.unclaimed_alerted_at = None;
             }
+            let prev_change_seq = task.last_change_seq;
             st.change_seq += 1;
             task.last_change_seq = st.change_seq;
             let events = std::mem::take(&mut task.pending_events);
+            let enters_or_refreshes_queue = task.status == AgentTaskStatus::Queued
+                && events.iter().any(|e| {
+                    e.status == Some(AgentTaskStatus::Queued)
+                        || matches!(
+                            e.kind.as_str(),
+                            "routing_overridden" | "space_restored" | "restored"
+                        )
+                });
+            if enters_or_refreshes_queue {
+                task.queued_seq = task.last_change_seq;
+            } else if task.status == AgentTaskStatus::Queued
+                && task.queued_seq == 0
+                && prev_change_seq > 0
+            {
+                task.queued_seq = prev_change_seq;
+            }
             if events
                 .iter()
                 .any(|e| matches!(e.kind.as_str(), "plan_submitted" | "result_submitted"))
@@ -14106,6 +14142,7 @@ mod tests {
                 archived_at: archived.then(|| created_iso.clone()),
                 require_human_confirmation: false,
                 active_review_seq: 0,
+                queued_seq: 0,
                 unclaimed_alerted_at: None,
                 created_at: created_iso.clone(),
                 updated_at: created_iso,
@@ -18452,6 +18489,70 @@ mod tests {
             )
             .unwrap();
         assert_eq!(feed3["has_updates"], serde_json::json!(false));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn phase5b_n_p1_02_unclaimed_timeout_never_bumps_queued_seq_or_retriggers_hook() {
+        let (base, _project_dir, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let req = sample_req("p5b-np102-queued-seq", Some(WorkspaceMode::Inplace));
+        let (_, view) = rt.submit_task(&p, req, "127.0.0.1").unwrap();
+
+        let hooks_before = rt.queued_hook_candidates();
+        assert_eq!(hooks_before.len(), 1);
+        let initial_queued_seq = hooks_before[0].queued_seq;
+        let auto_before = rt.list_queued_auto_dispatch_candidates();
+        assert_eq!(auto_before.len(), 1);
+        assert_eq!(auto_before[0].last_change_seq, initial_queued_seq);
+
+        // Age the task past the 180s unclaimed threshold and trigger queued_unclaimed_timeout.
+        {
+            let mut st = rt.write_state();
+            let rec = st.tasks.get_mut(&view.task_id).unwrap();
+            rec.updated_at = (chrono::Utc::now() - chrono::Duration::seconds(200)).to_rfc3339();
+        }
+        let feed = rt
+            .inspect_tasks(
+                &p.token_id,
+                &TaskQuery {
+                    decisions_only: true,
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            feed["items"][0]["attention_reason"],
+            serde_json::json!("queued_unclaimed_timeout")
+        );
+
+        // queued_unclaimed_timeout must NOT advance queued_seq for hooks or auto-dispatch.
+        let hooks_after_timeout = rt.queued_hook_candidates();
+        assert_eq!(hooks_after_timeout.len(), 1);
+        assert_eq!(hooks_after_timeout[0].queued_seq, initial_queued_seq);
+        let auto_after_timeout = rt.list_queued_auto_dispatch_candidates();
+        assert_eq!(auto_after_timeout.len(), 1);
+        assert_eq!(auto_after_timeout[0].last_change_seq, initial_queued_seq);
+
+        // An explicit routing override DOES refresh queued_seq so hooks/auto-dispatch see it.
+        let current_seq = rt.get_task_detail(&view.task_id).unwrap().last_change_seq;
+        rt.override_task_worker(
+            &view.task_id,
+            Some(TargetWorker::Codex),
+            current_seq,
+            "desktop:local",
+        )
+        .unwrap();
+        let hooks_after_override = rt.queued_hook_candidates();
+        assert_eq!(hooks_after_override.len(), 1);
+        assert!(hooks_after_override[0].queued_seq > initial_queued_seq);
+        let auto_after_override = rt.list_queued_auto_dispatch_candidates();
+        assert_eq!(auto_after_override.len(), 1);
+        assert_eq!(
+            auto_after_override[0].last_change_seq,
+            hooks_after_override[0].queued_seq
+        );
+
         let _ = std::fs::remove_dir_all(base);
     }
 }

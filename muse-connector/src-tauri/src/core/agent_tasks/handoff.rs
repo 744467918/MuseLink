@@ -408,6 +408,7 @@ impl AgentTaskRuntime {
             archived_at: None,
             require_human_confirmation: false,
             active_review_seq: 0,
+            queued_seq: 0,
             unclaimed_alerted_at: None,
             created_at: now.clone(),
             updated_at: now.clone(),

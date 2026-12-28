@@ -4476,6 +4476,18 @@ impl ServiceController {
         task_id: &str,
         req: AgentTaskReplyRequest,
     ) -> Result<AgentTaskStatusView, String> {
+        let is_review_action = matches!(
+            req.action,
+            crate::core::agent_tasks::model::AgentTaskReplyAction::ApprovePlan
+                | crate::core::agent_tasks::model::AgentTaskReplyAction::RejectPlan
+                | crate::core::agent_tasks::model::AgentTaskReplyAction::Accept
+                | crate::core::agent_tasks::model::AgentTaskReplyAction::RequestRevision
+        );
+        if is_review_action && req.expected_review_seq.is_none() {
+            return Err(
+                "review version is required; refresh to inspect the latest submission".to_owned(),
+            );
+        }
         let view = self
             .agent_tasks
             .reply_task(None, "desktop:local", task_id, req)
@@ -5531,7 +5543,7 @@ impl ServiceController {
 
     pub async fn shutdown(&self) {
         self.exiting.store(true, Ordering::Release);
-        self.schedules().connection(false);
+        self.schedules().set_lifecycle_offline(true);
         self.enqueue_hooks.cancel();
         self.enqueue_hooks.drain().await;
         self.connection_switch
@@ -5570,7 +5582,7 @@ impl ServiceController {
     }
     pub async fn suspend_for_update(&self) -> Result<(), String> {
         self.maintenance.store(true, Ordering::Release);
-        self.schedules().connection(false);
+        self.schedules().set_lifecycle_offline(true);
         self.exec.revoke_timed_grants(
             TimedRevokeTarget::All,
             false,
@@ -5584,7 +5596,10 @@ impl ServiceController {
         {
             let mut runtime = self.runtime.lock().await;
             if let Err(error) = self.stop_locked(&mut runtime).await {
-                self.maintenance.store(false, Ordering::Relaxed);
+                self.maintenance.store(false, Ordering::Release);
+                if !self.exiting.load(Ordering::Acquire) {
+                    self.schedules().set_lifecycle_offline(false);
+                }
                 return Err(error);
             }
         }
@@ -5612,7 +5627,10 @@ impl ServiceController {
     pub async fn resume_after_update_failure(&self) {
         {
             let mut runtime = self.runtime.lock().await;
-            self.maintenance.store(false, Ordering::Relaxed);
+            self.maintenance.store(false, Ordering::Release);
+            if !self.exiting.load(Ordering::Acquire) {
+                self.schedules().set_lifecycle_offline(false);
+            }
             if self.desktop.read().unwrap().desired_enabled {
                 let _ = self.start_locked(&mut runtime).await;
             }
@@ -8427,6 +8445,7 @@ mod tests {
                     duration_sec: 600,
                 },
                 mute_pre_alert: false,
+                expected_revision: None,
                 expected_updated_at_ms: None,
             })
             .await

@@ -896,6 +896,8 @@ fn task_approval_error(err: &TaskError) -> (StatusCode, &'static str) {
                 "task_approval_expired"
             } else if msg.contains("disabled") {
                 "agent_tasks_unavailable"
+            } else if msg.contains("review version changed") {
+                "review_version_changed"
             } else if msg.contains("archived") {
                 "task_or_space_archived"
             } else {
@@ -2188,6 +2190,7 @@ mod tests {
                         "src/b.rs".into(),
                         r"C:\Users\Alice\secret.txt".into(),
                         "/etc/passwd".into(),
+                        "file:/Users/demo/private.txt".into(),
                     ],
                     risks: vec![],
                 },
@@ -2205,8 +2208,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(r_stale.status(), StatusCode::CONFLICT);
+        let stale_body: Value =
+            serde_json::from_slice(&to_bytes(r_stale.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(stale_body["error"], "review_version_changed");
 
-        // Verify absolute paths in files_to_touch are redacted in remote state (P1-14).
+        // Verify absolute paths and single-slash file URIs in files_to_touch are redacted in remote state (P1-14).
         let r_state2 = call("GET", "/api/state", json!({})).await.unwrap();
         let st2: Value =
             serde_json::from_slice(&to_bytes(r_state2.into_body(), 1024 * 1024).await.unwrap())
@@ -2219,6 +2226,7 @@ mod tests {
         assert!(items_json.contains("src/b.rs"));
         assert!(!items_json.contains("Alice"));
         assert!(!items_json.contains("/etc/passwd"));
+        assert!(!items_json.contains("private.txt"));
 
         // 5. Disabling agent tasks rejects stale remote review decisions (P1-02).
         tasks.set_enabled(false);

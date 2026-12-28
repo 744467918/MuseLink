@@ -3452,6 +3452,7 @@ test("v0.8.0 Phase 5 QA: scheduled grant dialog preserves 0.5h precision and res
     tier: "sandbox",
     pattern: { kind: "recurring", weekdays: [1, 2, 3, 4, 5], start_minute_of_day: 60, duration_sec: 1800 },
     status: "paused_user",
+    rule_revision: 7,
     skip_next_start_ms: null,
     mute_pre_alert: false,
     idle_windows_count: 0,
@@ -3497,6 +3498,7 @@ test("v0.8.0 Phase 5 QA: scheduled grant dialog preserves 0.5h precision and res
   await page.waitForFunction(() => window.calls.some((c) => c.command === "upsert_scheduled_grant"));
   const upsert = (await calls()).find((c) => c.command === "upsert_scheduled_grant");
   assert.equal(upsert.args.input.pattern.duration_sec, 1800);
+  assert.equal(upsert.args.input.expected_revision, 7);
   assert.equal(upsert.args.input.expected_updated_at_ms, 1700000001234);
   assert.equal(upsert.args.input.label, "30m renamed");
 });

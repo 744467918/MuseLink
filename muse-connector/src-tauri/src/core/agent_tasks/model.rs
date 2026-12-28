@@ -1169,6 +1169,14 @@ impl TaskRecord {
         }
     }
 
+    pub fn effective_queued_seq(&self) -> u64 {
+        if self.queued_seq > 0 {
+            self.queued_seq
+        } else {
+            self.last_change_seq
+        }
+    }
+
     pub(crate) fn has_persisted_clean_exit_for_current_generation(&self) -> bool {
         let Some(run) = self
             .cli_executions
@@ -1436,6 +1444,8 @@ pub struct TaskRecord {
     pub require_human_confirmation: bool,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub active_review_seq: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub queued_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unclaimed_alerted_at: Option<String>,
     pub created_at: String,

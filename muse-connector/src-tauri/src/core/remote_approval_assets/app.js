@@ -1497,6 +1497,7 @@
       case "invalid_request":
         return d.errInvalidRequest;
       case "review_version_required":
+      case "review_version_changed":
       case "review version changed; refresh to inspect the latest submission":
         return d.errReviewVersionChanged;
       case "schedule_window_started":
@@ -1986,9 +1987,10 @@
     const nextKeys = new Set();
     const orderedCards = [];
 
+    const runId = (appState && appState.run_id != null) ? String(appState.run_id) : "";
     for (const item of list) {
       const reviewSeq = typeof item.review_seq === "number" ? item.review_seq : 0;
-      const reviewKey = `${item.task_id}:${reviewSeq}:${needsPin ? "pin" : "nopin"}:${lang}`;
+      const reviewKey = `${runId}:${item.task_id}:${reviewSeq}:${needsPin ? "pin" : "nopin"}:${lang}`;
       nextKeys.add(reviewKey);
       const reused = existingCards.get(reviewKey);
       if (reused) {

@@ -369,10 +369,19 @@ export default function TasksPage({
     };
   }, []);
 
+  const selectedActiveReviewSeq = useMemo(
+    () => allTasks.find((item) => item.task_id === selectedTaskId)?.active_review_seq ?? 0,
+    [allTasks, selectedTaskId],
+  );
+
   useEffect(() => {
     setReplyText("");
     setMessageText("");
   }, [selectedTaskId]);
+
+  useEffect(() => {
+    setReplyText("");
+  }, [selectedActiveReviewSeq]);
 
   useEffect(() => {
     setBriefNoticeDismissed(isCollabBriefSynced(profileKey));
@@ -1045,6 +1054,11 @@ export default function TasksPage({
     const expectedReviewSeq = isReviewAction
       ? (allTasks.find((item) => item.task_id === taskId)?.active_review_seq ?? null)
       : null;
+    if (isReviewAction && (expectedReviewSeq === null || expectedReviewSeq <= 0)) {
+      toast.warning(t("方案或结果版本未就绪，正在刷新最新状态…"));
+      void loadTasks();
+      return;
+    }
     void bridge
       .run(
         t("正在提交任务操作"),

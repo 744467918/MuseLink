@@ -796,6 +796,7 @@ export interface ScheduledGrantDraft {
   tier: TimedGrantTier;
   pattern: SchedulePattern;
   mute_pre_alert: boolean;
+  expected_revision?: number | null;
   expected_updated_at_ms?: number | null;
 }
 export interface ScheduledGrantView {
@@ -805,6 +806,7 @@ export interface ScheduledGrantView {
   tier: TimedGrantTier;
   pattern: SchedulePattern;
   status: ScheduleRuleStatus;
+  rule_revision?: number;
   skip_next_start_ms: number | null;
   mute_pre_alert: boolean;
   idle_windows_count: number;
