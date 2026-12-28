@@ -33,10 +33,11 @@ use tokio::sync::{Semaphore, broadcast};
 
 use super::access::{ERR_NOT_AUTHORIZED, ERR_PROTECTED, ERR_REPARSE, Operation};
 use super::access_runtime::{AccessRuntime, AgentSearchError};
+use super::agent_tasks::runtime::AgentTaskUnavailableReason;
 use super::agent_tasks::{
     AgentTaskReplyRequest, AgentTaskRuntime, AgentTaskSubmitRequest, MAX_TASK_WAIT_MS, TaskError,
 };
-use super::agent_tokens::{AgentPrincipal, IdentityUpdateError};
+use super::agent_tokens::{AgentPrincipal, AgentTaskRole, IdentityUpdateError};
 use super::audit::{
     AgentLogKind, Audit, AuditEntry, DEFAULT_AGENT_LOGS_LIMIT, MAX_AGENT_LOGS_LIMIT,
     RuntimeLogCategory, now_iso, query_agent_logs,
@@ -412,11 +413,17 @@ impl ApiState {
         &self,
         principal: &AgentPrincipal,
     ) -> Option<Arc<AgentTaskRuntime>> {
-        self.inner
-            .agent_tasks
-            .get()
-            .filter(|t| t.available_for(principal))
-            .cloned()
+        self.agent_tasks_check_for(principal).ok()
+    }
+    fn agent_tasks_check_for(
+        &self,
+        principal: &AgentPrincipal,
+    ) -> Result<Arc<AgentTaskRuntime>, AgentTaskUnavailableReason> {
+        let tasks = self
+            .agent_tasks()
+            .ok_or(AgentTaskUnavailableReason::Disabled)?;
+        tasks.agent_tasks_availability(principal)?;
+        Ok(tasks.clone())
     }
     pub(crate) fn remote_approval(&self) -> Option<&Arc<RemoteApprovalRuntime>> {
         self.inner.remote_approval.get()
@@ -1434,7 +1441,7 @@ async fn agent_connection_switch_status(
 
 async fn agent_roots(State(state): State<ApiState>, request: Request) -> Response {
     let exec = state.inner.exec.get().cloned();
-    let tasks = state.inner.agent_tasks.get().cloned();
+    let task_state = state.clone();
     agent_metadata(state, request, move |access, principal| {
         let aliases = |operation| {
             access
@@ -1444,7 +1451,7 @@ async fn agent_roots(State(state): State<ApiState>, request: Request) -> Respons
                 .collect::<Vec<_>>()
         };
         let (exec_cwd_required_roots, network_roots) = access.agent_root_hints_for(principal);
-        let tasks_available = tasks.as_ref().is_some_and(|t| t.available_for(principal));
+        let tasks_available = task_state.agent_tasks_for(principal).is_some();
         Some(json!({
             "exec": exec.as_ref().is_some_and(|e| e.available_for(principal)),
             "agent_tasks": tasks_available,
@@ -2429,6 +2436,44 @@ async fn agent_exec_cancel(
     .await
 }
 
+fn task_unavailable(reason: AgentTaskUnavailableReason) -> Value {
+    use AgentTaskUnavailableReason::*;
+    let (error, message) = match reason {
+        Disabled => ("agent_tasks_disabled", "agent tasks are disabled"),
+        Scope => (
+            "token_agent_tasks_scope_disabled",
+            "token does not have agent_tasks permission enabled",
+        ),
+        WritableRoot => (
+            "token_missing_writable_root",
+            "token requires at least one non-network local directory with both read and write permissions to create or manage tasks",
+        ),
+        ReadableRoot => (
+            "token_missing_readable_root",
+            "assistant_only token requires at least one readable non-network local directory",
+        ),
+    };
+    json!({"error":error,"message":message})
+}
+
+fn task_unavailable_response(
+    state: &ApiState,
+    parts: &axum::http::request::Parts,
+    id: Option<&str>,
+    reason: AgentTaskUnavailableReason,
+) -> Response {
+    respond(
+        state,
+        parts,
+        403,
+        task_unavailable(reason),
+        true,
+        None,
+        id,
+        None,
+    )
+}
+
 fn task_error_response(
     state: &ApiState,
     parts: &axum::http::request::Parts,
@@ -2436,10 +2481,7 @@ fn task_error_response(
     err: TaskError,
 ) -> Response {
     let (code, body) = match err {
-        TaskError::Disabled => (
-            403,
-            json!({"error": "agent_tasks_disabled", "message": "agent tasks are disabled"}),
-        ),
+        TaskError::Disabled => (403, task_unavailable(AgentTaskUnavailableReason::Disabled)),
         TaskError::Forbidden(m) => (403, json!({"error": m})),
         TaskError::Invalid(m) => (400, json!({"error": m})),
         TaskError::NotFound => (404, json!({"error": "task not found"})),
@@ -2472,13 +2514,8 @@ async fn agent_task_capabilities(State(state): State<ApiState>, request: Request
             };
         };
         state.hit(true);
-        if !principal.allows_agent_tasks()
-            || !state.agent_tasks().is_some_and(|tasks| tasks.is_enabled())
-        {
-            return exec_no_store_response(
-                403,
-                &json!({"error":"agent_tasks_disabled","message":"agent tasks are disabled"}),
-            );
+        if let Err(reason) = state.agent_tasks_check_for(&principal) {
+            return exec_no_store_response(403, &task_unavailable(reason));
         }
         let caps = state
             .inner
@@ -2552,9 +2589,22 @@ async fn inspect_agent_tasks(state: ApiState, request: Request, mode: TaskInspec
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
         };
-        let Some(tasks) = state.agent_tasks_for(&principal) else {
-            return task_error_response(&state, &parts, None, TaskError::Disabled);
+        let tasks = match state.agent_tasks_check_for(&principal) {
+            Ok(tasks) => tasks,
+            Err(reason) => {
+                return task_unavailable_response(&state, &parts, None, reason);
+            }
         };
+        if matches!(mode, TaskInspection::PendingResults)
+            && principal.agent_task_role == AgentTaskRole::AssistantOnly
+        {
+            return task_error_response(
+                &state,
+                &parts,
+                None,
+                TaskError::Forbidden("assistant_only cannot access pending results".into()),
+            );
+        }
         if matches!(mode, TaskInspection::Spaces) {
             return exec_no_store_response(200, &tasks.spaces_for(&principal.token_id));
         }
@@ -2585,16 +2635,24 @@ async fn inspect_agent_tasks(state: ApiState, request: Request, mode: TaskInspec
         } else {
             None
         };
-        drop(guard);
-        let result = tasks.inspect_tasks(&principal.token_id, &q, feed);
-        let _guard = state.access_guard();
-        if !state
-            .agent_principal(auth_header(&parts))
-            .is_some_and(|p| p.token_id == principal.token_id && tasks.available_for(&p))
-        {
-            return unauthorized_response(&state, &parts);
-        }
-        match result {
+        let mut q = q;
+        let _guard = if feed && q.wait_ms > 0 {
+            drop(guard);
+            // The poll is only a wake-up. Project again under the current grant, including narrowed roots.
+            let _ = tasks.inspect_tasks(&principal.token_id, &q, feed);
+            q.wait_ms = 0;
+            let current = state.access_guard();
+            if !state
+                .agent_principal(auth_header(&parts))
+                .is_some_and(|p| p.token_id == principal.token_id && tasks.available_for(&p))
+            {
+                return unauthorized_response(&state, &parts);
+            }
+            current
+        } else {
+            guard
+        };
+        match tasks.inspect_tasks(&principal.token_id, &q, feed) {
             Ok(view) => exec_no_store_response(200, &view),
             Err(e) => task_error_response(&state, &parts, None, e),
         }
@@ -2642,9 +2700,20 @@ async fn acknowledge_task(
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
         };
-        let Some(tasks) = state.agent_tasks_for(&principal) else {
-            return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
+        let tasks = match state.agent_tasks_check_for(&principal) {
+            Ok(tasks) => tasks,
+            Err(reason) => {
+                return task_unavailable_response(&state, &parts, Some(&task_id), reason);
+            }
         };
+        if principal.agent_task_role == AgentTaskRole::AssistantOnly {
+            return task_error_response(
+                &state,
+                &parts,
+                Some(&task_id),
+                TaskError::Forbidden("assistant_only cannot acknowledge tasks or results".into()),
+            );
+        }
         if result_ack {
             return match tasks.ack_result(&principal.token_id, &task_id, req.note.as_deref()) {
                 Ok(view) => exec_no_store_response(200, &view),
@@ -2688,9 +2757,20 @@ async fn agent_task_muse_result(
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
         };
-        let Some(tasks) = state.agent_tasks_for(&principal) else {
-            return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
+        let tasks = match state.agent_tasks_check_for(&principal) {
+            Ok(tasks) => tasks,
+            Err(reason) => {
+                return task_unavailable_response(&state, &parts, Some(&task_id), reason);
+            }
         };
+        if principal.agent_task_role == AgentTaskRole::AssistantOnly {
+            return task_error_response(
+                &state,
+                &parts,
+                Some(&task_id),
+                TaskError::Forbidden("assistant_only cannot submit results".into()),
+            );
+        }
         match tasks.submit_muse_result(&principal.token_id, &task_id, req.outcome, &req.summary) {
             Ok(view) => exec_no_store_response(200, &view),
             Err(e) => task_error_response(&state, &parts, Some(&task_id), e),
@@ -2714,8 +2794,11 @@ async fn agent_task_submit(State(state): State<ApiState>, request: Request) -> R
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
         };
-        let Some(tasks) = state.agent_tasks_for(&principal) else {
-            return task_error_response(&state, &parts, None, TaskError::Disabled);
+        let tasks = match state.agent_tasks_check_for(&principal) {
+            Ok(tasks) => tasks,
+            Err(reason) => {
+                return task_unavailable_response(&state, &parts, None, reason);
+            }
         };
         match tasks.submit_task(&principal, req, &client) {
             Ok((code, view)) => exec_no_store_response(code, &view),
@@ -2757,14 +2840,11 @@ async fn agent_task_status(
         let Some(principal) = init_state.agent_principal(auth_header(&init_parts)) else {
             return Err(unauthorized_response(&init_state, &init_parts));
         };
-        let Some(tasks) = init_state.agent_tasks_for(&principal) else {
-            return Err(task_error_response(
-                &init_state,
-                &init_parts,
-                Some(&init_id),
-                TaskError::Disabled,
-            ));
-        };
+        let tasks = init_state
+            .agent_tasks_check_for(&principal)
+            .map_err(|reason| {
+                task_unavailable_response(&init_state, &init_parts, Some(&init_id), reason)
+            })?;
         match tasks.get_status_for(&principal.token_id, &init_id) {
             Ok(view) => Ok((principal.token_id, tasks, view)),
             Err(err) => Err(task_error_response(
@@ -2791,7 +2871,7 @@ async fn agent_task_status(
     let post_parts = parts.clone();
     let waited_id = task_id.clone();
     match tokio::task::spawn_blocking(move || {
-        let wait_result = tasks.wait_for_change(Some(&token_id), &waited_id, since_event, wait_ms);
+        let _ = tasks.wait_for_change(Some(&token_id), &waited_id, since_event, wait_ms);
         // Re-verify token identity and collaboration scope under the access guard before
         // returning any waited payload so mid-poll revocation never leaks task content.
         let _guard = post_state.access_guard();
@@ -2801,7 +2881,7 @@ async fn agent_task_status(
         {
             return unauthorized_response(&post_state, &post_parts);
         }
-        match wait_result {
+        match tasks.wait_for_change(Some(&token_id), &waited_id, since_event, 0) {
             Ok(view) => exec_no_store_response(200, &view),
             Err(err) => task_error_response(&post_state, &post_parts, Some(&waited_id), err),
         }
@@ -2827,8 +2907,11 @@ async fn agent_task_result(
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
         };
-        let Some(tasks) = state.agent_tasks_for(&principal) else {
-            return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
+        let tasks = match state.agent_tasks_check_for(&principal) {
+            Ok(tasks) => tasks,
+            Err(reason) => {
+                return task_unavailable_response(&state, &parts, Some(&task_id), reason);
+            }
         };
         match tasks.get_result_for(&principal.token_id, &task_id) {
             Ok(result) => exec_no_store_response(200, &result),
@@ -2855,8 +2938,11 @@ async fn agent_task_handoff_read(
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
         };
-        let Some(tasks) = state.agent_tasks_for(&principal) else {
-            return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
+        let tasks = match state.agent_tasks_check_for(&principal) {
+            Ok(tasks) => tasks,
+            Err(reason) => {
+                return task_unavailable_response(&state, &parts, Some(&task_id), reason);
+            }
         };
         match tasks.read_handoff_file_for(&principal.token_id, &task_id, &rel_path) {
             Ok((bytes, sha256)) => {
@@ -2930,11 +3016,14 @@ async fn agent_task_reply(
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
         };
-        let Some(tasks) = state.agent_tasks_for(&principal) else {
-            return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
+        let tasks = match state.agent_tasks_check_for(&principal) {
+            Ok(tasks) => tasks,
+            Err(reason) => return task_unavailable_response(&state,&parts,Some(&task_id),reason),
         };
         use super::agent_tasks::model::AgentTaskReplyAction;
         match req.action {
+            AgentTaskReplyAction::EvaluateAdvice => return task_error_response(&state,&parts,Some(&task_id),
+                TaskError::Forbidden("evaluate_advice is restricted to human confirmation on desktop or /approval".into())),
             AgentTaskReplyAction::Advise | AgentTaskReplyAction::Comment => {}
             AgentTaskReplyAction::Answer | AgentTaskReplyAction::Requeue => {
                 if !principal.agent_task_role.allows_requeue_or_answer() {
@@ -2952,13 +3041,13 @@ async fn agent_task_reply(
             | AgentTaskReplyAction::RejectPlan
             | AgentTaskReplyAction::Accept
             | AgentTaskReplyAction::RequestRevision => {
-                if !principal.agent_task_role.allows_decisions() {
+                if principal.require_task_approval || !principal.agent_task_role.allows_decisions() {
                     return task_error_response(
                         &state,
                         &parts,
                         Some(&task_id),
                         TaskError::Forbidden(
-                            "token role does not permit plan or review decisions; confirm on desktop"
+                            "token role does not permit plan or review decisions; confirm via desktop or remote approval"
                                 .to_owned(),
                         ),
                     );
@@ -2993,8 +3082,11 @@ async fn agent_task_cancel(
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
             return unauthorized_response(&state, &parts);
         };
-        let Some(tasks) = state.agent_tasks_for(&principal) else {
-            return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
+        let tasks = match state.agent_tasks_check_for(&principal) {
+            Ok(tasks) => tasks,
+            Err(reason) => {
+                return task_unavailable_response(&state, &parts, Some(&task_id), reason);
+            }
         };
         if !principal.agent_task_role.allows_cancel() {
             return task_error_response(
@@ -8688,6 +8780,381 @@ mod tests {
 
         // Subsequent fresh request from the still-valid token without `agent_tasks` scope returns 403.
         e.http(&a, &format!("/{task_id}"), None, 403).await;
+    }
+
+    #[tokio::test]
+    async fn phase1_assistant_directory_visibility_and_authority() {
+        use crate::core::agent_tasks::model::SpacePolicy;
+        use crate::core::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+        let e = CollaborationEnv::new();
+        let access = e.env.state.access().unwrap();
+        let rt = e.env.state.agent_tasks().unwrap();
+        let assistant = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "read-only assistant".into(),
+                    agent_task_role: AgentTaskRole::AssistantOnly,
+                    scopes: AgentTokenScopes {
+                        read: true,
+                        write: false,
+                        exec: false,
+                        agent_tasks: true,
+                        ..Default::default()
+                    },
+                    roots: Some(["work/repo".to_string()].into()),
+                    ..Default::default()
+                },
+                false,
+                |_| {},
+            )
+            .unwrap()
+            .secret;
+        let a = &assistant;
+        std::fs::create_dir(e.env.root.join("repo-other")).unwrap();
+        let mut outside = p2_target_request("p1-out", "codex");
+        outside["cwd"] = json!("repo-other");
+        outside["space"] = json!("Hidden space");
+        let hidden = e.http(&e.a.secret, "", Some(outside), 202).await;
+        let hidden_id = hidden["task_id"].as_str().unwrap();
+        let handoff = e.handoff("p1-reverse").await;
+        let reverse = handoff["task_id"].as_str().unwrap();
+        e.http(&e.a.secret, &format!("/{reverse}"), None, 200).await;
+        for id in [hidden_id, reverse] {
+            for suffix in ["", "/result", "/handoff?path=report.md"] {
+                e.http(a, &format!("/{id}{suffix}"), None, 404).await;
+            }
+            for action in ["advise", "comment"] {
+                e.http(
+                    a,
+                    &format!("/{id}/reply"),
+                    Some(json!({"action":action,"message":"test"})),
+                    404,
+                )
+                .await;
+            }
+        }
+        let dependent = e.submit("p1-dep", json!([hidden_id])).await;
+        let dep_id = dependent["task_id"].as_str().unwrap();
+        let task = e.submit("p1-allowed", json!([])).await;
+        let id = task["task_id"].as_str().unwrap();
+        let space = task["space_id"].as_str().unwrap();
+        rt.set_space_policy(
+            space,
+            Some(SpacePolicy {
+                disable_auto_cli: Some(true),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert!(
+            !rt.list_queued_auto_dispatch_candidates()
+                .iter()
+                .any(|t| t.task_id == id)
+        );
+        let spaces = e.http(a, "/spaces", None, 200).await;
+        assert_eq!(spaces["spaces"].as_array().unwrap().len(), 1);
+        assert_eq!(spaces["spaces"][0]["space_id"], space);
+        assert_eq!(
+            spaces["spaces"][0]["effective_policy"]["disable_auto_cli"],
+            true
+        );
+        e.http(&e.b.secret, &format!("/{id}"), None, 404).await;
+        for path in [
+            String::new(),
+            "/feed".into(),
+            "/spaces".into(),
+            format!("/{dep_id}"),
+            format!("/{id}"),
+            format!("/{id}?wait_ms=1&since_event=999"),
+        ] {
+            let view = e.http(a, &path, None, 200).await;
+            let text = view.to_string();
+            assert!(text.contains(space));
+            if path.is_empty() || path == "/feed" {
+                let items = if path.is_empty() {
+                    &view["tasks"]
+                } else {
+                    &view["items"]
+                };
+                let task = items
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t["task_id"] == id)
+                    .unwrap();
+                assert_eq!(task["available_actions"], json!(["advise", "comment"]));
+                assert!(text.contains(id) && text.contains(dep_id));
+            }
+            for private in [
+                hidden_id,
+                reverse,
+                "Hidden space",
+                "Deliveries",
+                "source_cwd",
+                "effective_cwd",
+                "handoff_dir",
+                e.env.dir.file_name().unwrap().to_str().unwrap(),
+            ] {
+                assert!(!text.contains(private), "{path}: {text}");
+            }
+        }
+        for action in ["advise", "comment"] {
+            let resp = e
+                .http(
+                    a,
+                    &format!("/{dep_id}/reply"),
+                    Some(json!({"action":action,"message":"review"})),
+                    200,
+                )
+                .await;
+            assert_eq!(resp["depends_on"], json!([]));
+        }
+        e.http(
+            &e.a.secret,
+            &format!("/{hidden_id}/cancel"),
+            Some(json!({})),
+            200,
+        )
+        .await;
+        let blocked = e.http(a, &format!("/{dep_id}"), None, 200).await;
+        assert!(!blocked.to_string().contains(hidden_id));
+        e.http(a, "/pending-results", None, 403).await;
+        e.http(a, "", Some(p2_target_request("p1-reject", "codex")), 403)
+            .await;
+        for action in [
+            "answer",
+            "requeue",
+            "accept",
+            "approve_plan",
+            "reject_plan",
+            "request_revision",
+            "evaluate_advice",
+        ] {
+            e.http(
+                a,
+                &format!("/{id}/reply"),
+                Some(json!({"action":action,"message":"review"})),
+                403,
+            )
+            .await;
+        }
+        for verb in ["result-ack", "cancel"] {
+            e.http(a, &format!("/{id}/{verb}"), Some(json!({})), 403)
+                .await;
+        }
+        let claim = e
+            .rpc(
+                "muselink_claim_task",
+                json!({"task_id":id,"worker_kind":"codex","worker_id":"p1"}),
+                true,
+            )
+            .await;
+        std::fs::write(
+            std::path::Path::new(claim["handoff_dir"].as_str().unwrap()).join("check.md"),
+            "checked",
+        )
+        .unwrap();
+        e.rpc(
+            "muselink_submit_result",
+            json!({"task_id":id,"worker_id":"p1","summary":"ok"}),
+            true,
+        )
+        .await;
+        let result = e.http(a, &format!("/{id}/result"), None, 200).await;
+        assert_eq!(result["summary"], "ok");
+        assert!(result.get("worker").is_none() && result.get("full_log_rel_path").is_none());
+        assert_eq!(
+            e.http(a, &format!("/{id}/handoff?path=check.md"), None, 200)
+                .await["content"],
+            "checked"
+        );
+    }
+
+    #[tokio::test]
+    async fn phase1_availability_codes_match_capabilities_and_submit() {
+        use crate::core::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+        let e = CollaborationEnv::new();
+        let issue = |role, read| {
+            e.env
+                .state
+                .access()
+                .unwrap()
+                .create_agent_token(
+                    AgentTokenDraft {
+                        note: "diagnostic".into(),
+                        agent_task_role: role,
+                        scopes: AgentTokenScopes {
+                            read,
+                            write: false,
+                            exec: false,
+                            search: true,
+                            agent_tasks: true,
+                        },
+                        ..Default::default()
+                    },
+                    false,
+                    |_| {},
+                )
+                .unwrap()
+                .secret
+        };
+        let no_write = issue(AgentTaskRole::FullCollab, true);
+        let no_read = issue(AgentTaskRole::AssistantOnly, false);
+        for (secret, code, message) in [
+            (
+                &e.readonly.secret,
+                "token_agent_tasks_scope_disabled",
+                "token does not have agent_tasks permission enabled",
+            ),
+            (
+                &no_write,
+                "token_missing_writable_root",
+                "token requires at least one non-network local directory with both read and write permissions to create or manage tasks",
+            ),
+            (
+                &no_read,
+                "token_missing_readable_root",
+                "assistant_only token requires at least one readable non-network local directory",
+            ),
+            (
+                &e.a.secret,
+                "agent_tasks_disabled",
+                "agent tasks are disabled",
+            ),
+        ] {
+            if code == "agent_tasks_disabled" {
+                e.env.state.agent_tasks().unwrap().set_enabled(false);
+            }
+            for (path, body) in [
+                ("/capabilities", None),
+                ("", Some(p2_target_request("p1-code", "codex"))),
+            ] {
+                assert_eq!(
+                    e.http(secret, path, body, 403).await,
+                    json!({"error":code,"message":message})
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn phase1_cloud_decisions_require_human_confirmation() {
+        use crate::core::agent_tasks::{
+            PlanSubmitInput, ResultSubmitInput, model::AgentTaskReplyAction::*,
+        };
+        use crate::core::agent_tokens::AgentTokenDraft;
+        let e = CollaborationEnv::new();
+        let rt = e.env.state.agent_tasks().unwrap();
+        for (role, lock, key) in [
+            (AgentTaskRole::DispatchOnly, false, "p1-dispatch"),
+            (AgentTaskRole::FullCollab, true, "p1-lock"),
+        ] {
+            let secret = e
+                .env
+                .state
+                .access()
+                .unwrap()
+                .create_agent_token(
+                    AgentTokenDraft {
+                        note: key.into(),
+                        agent_task_role: role,
+                        require_task_approval: lock,
+                        ..Default::default()
+                    },
+                    false,
+                    |_| {},
+                )
+                .unwrap()
+                .secret;
+            let mut body = p2_target_request(key, "codex");
+            body["require_plan_review"] = json!(true);
+            let task = e.http(&secret, "", Some(body), 202).await;
+            let id = task["task_id"].as_str().unwrap();
+            if lock {
+                assert_eq!(task["status"], "awaiting_approval");
+                rt.decide_approval(id, true, "desktop", None).unwrap();
+            }
+            e.rpc(
+                "muselink_claim_task",
+                json!({"task_id":id,"worker_kind":"codex","worker_id":"w-p1"}),
+                true,
+            )
+            .await;
+            for action in [
+                "approve_plan",
+                "reject_plan",
+                "accept",
+                "request_revision",
+                "evaluate_advice",
+            ] {
+                let response = e
+                    .http(
+                        &secret,
+                        &format!("/{id}/reply"),
+                        Some(json!({"action":action,"message":"test"})),
+                        403,
+                    )
+                    .await;
+                assert!(response["error"].as_str().unwrap().contains(
+                    if action == "evaluate_advice" {
+                        "/approval"
+                    } else {
+                        "desktop or remote approval"
+                    }
+                ));
+            }
+            let human = |action| {
+                rt.reply_task(
+                    None,
+                    "human",
+                    id,
+                    AgentTaskReplyRequest {
+                        action,
+                        message: Some("check".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            };
+            for action in [RejectPlan, EvaluateAdvice, ApprovePlan] {
+                rt.submit_plan(
+                    id,
+                    "w-p1",
+                    PlanSubmitInput {
+                        summary: "plan".into(),
+                        files_to_touch: vec![],
+                        risks: vec![],
+                    },
+                )
+                .unwrap();
+                human(action);
+            }
+            for action in [EvaluateAdvice, RequestRevision, Accept] {
+                rt.submit_result(
+                    id,
+                    "w-p1",
+                    ResultSubmitInput {
+                        summary: "result".into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                human(action);
+            }
+            assert_eq!(
+                e.http(&secret, &format!("/{id}"), None, 200).await["status"],
+                "completed"
+            );
+        }
+        let normal = e.submit("p1-normal", json!([])).await;
+        let id = normal["task_id"].as_str().unwrap();
+        e.http(
+            &e.a.secret,
+            &format!("/{id}/reply"),
+            Some(json!({"action":"evaluate_advice"})),
+            403,
+        )
+        .await;
     }
 
     #[tokio::test]

@@ -38,7 +38,8 @@ pub const MAX_ACTIVE_SUBTASKS_PER_PARENT: usize = 4;
 pub const MAX_ASSISTANT_ADVICES: usize = 8;
 pub const MAX_ADVICE_SUMMARY_CHARS: usize = 2000;
 pub const MAX_ADVICE_OPTIONS: usize = 4;
-pub const MAX_AUTO_CONTINUES: u32 = 3;
+pub const MAX_AUTO_CONTINUES: u32 = 10;
+pub const MAX_ADVICE_EVALS: u32 = 6;
 pub const MAX_FAILED_ATTEMPTS: usize = 10;
 pub const MAX_SIDE_EFFECTS: usize = 12;
 pub const MAX_UNVERIFIED_ITEMS: usize = 8;
@@ -74,6 +75,8 @@ pub struct SpacePolicy {
     pub acceptance_mode: Option<AcceptanceMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force_plan_review: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_auto_cli: Option<bool>,
 }
 
 impl SpacePolicy {
@@ -90,6 +93,8 @@ pub struct EffectivePolicy {
     pub default_worker: Option<TargetWorker>,
     pub acceptance_mode: AcceptanceMode,
     pub force_plan_review: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_auto_cli: bool,
 }
 
 impl EffectivePolicy {
@@ -105,6 +110,7 @@ impl EffectivePolicy {
             default_worker: policy.default_worker,
             acceptance_mode: policy.acceptance_mode.unwrap_or_default(),
             force_plan_review: policy.force_plan_review.unwrap_or_default(),
+            disable_auto_cli: policy.disable_auto_cli.unwrap_or(false),
         }
     }
 }
@@ -716,6 +722,10 @@ pub struct GitBaseline {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GitEvidence {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_uncommitted_changes: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub server_finalized_commit: bool,
     pub git_available: bool,
     pub workspace_mode: WorkspaceMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1171,6 +1181,7 @@ pub(crate) fn is_decision_event(kind: &str) -> bool {
             | "plan_submitted"
             | "plan_approved"
             | "plan_rejected"
+            | "advice_forwarded"
             | "clarification_asked"
             | "clarification_answered"
             | "result_submitted"
@@ -1321,6 +1332,8 @@ pub struct TaskRecord {
     pub inherited_out_of_scope: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub auto_continue_count: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub advice_eval_count: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub managed_cli_session: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1358,6 +1371,7 @@ pub enum AgentTaskReplyAction {
     #[default]
     Comment,
     Advise,
+    EvaluateAdvice,
     Answer,
     ApprovePlan,
     RejectPlan,
@@ -1593,6 +1607,8 @@ pub struct TaskDetailView {
     pub latest_result: Option<TaskResult>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub auto_continue_count: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub advice_eval_count: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_continue_pending: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

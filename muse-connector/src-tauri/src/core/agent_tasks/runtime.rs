@@ -1,7 +1,7 @@
 //! Agent 任务总线运行时：状态机、CAS 认领锁、Plan-First 门控、澄清挂起、3 轮返工熔断、
 //! Git Worktree 生命周期、空间管理与令牌紧急停用原子联动。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -50,10 +50,10 @@ use super::model::{
     CLAIM_UPSTREAM_TOTAL_SUMMARY_MAX_BYTES, ChecklistItem, ChecklistStatus, ClarificationQuestion,
     ConnectedMcpClient, DEFAULT_APPROVAL_TTL_SECS, DEFAULT_MAX_ACTIVE_TASKS, DEFAULT_SPACE_ID,
     EffectivePolicy, GitBaseline, HandoffFilePreview, MAX_ACTIVE_SUBTASKS_PER_PARENT,
-    MAX_ADVICE_OPTIONS, MAX_ADVICE_SUMMARY_CHARS, MAX_ALLOWED_HANDOFFS, MAX_ALLOWED_REVISIONS,
-    MAX_ASSISTANT_ADVICES, MAX_AUTO_CONTINUES, MAX_CONTEXT_REF_HASH_BYTES, MAX_PLAN_FILES,
-    MAX_QUESTION_OPTIONS, MAX_SPACE_GUARDRAIL_CHARS, MAX_SPACE_GUARDRAILS, MAX_SUBTASK_DEPTH,
-    MAX_SUMMARY_BYTES, MAX_TIMEOUT_SEC, MCP_SECTION_EVENTS_CAP, MIN_TIMEOUT_SEC,
+    MAX_ADVICE_EVALS, MAX_ADVICE_OPTIONS, MAX_ADVICE_SUMMARY_CHARS, MAX_ALLOWED_HANDOFFS,
+    MAX_ALLOWED_REVISIONS, MAX_ASSISTANT_ADVICES, MAX_AUTO_CONTINUES, MAX_CONTEXT_REF_HASH_BYTES,
+    MAX_PLAN_FILES, MAX_QUESTION_OPTIONS, MAX_SPACE_GUARDRAIL_CHARS, MAX_SPACE_GUARDRAILS,
+    MAX_SUBTASK_DEPTH, MAX_SUMMARY_BYTES, MAX_TIMEOUT_SEC, MCP_SECTION_EVENTS_CAP, MIN_TIMEOUT_SEC,
     ManagedWorktreeState, PurgeArchivedOutcome, RevisionFeedback, SpaceGovernanceInput,
     SpacePolicy, TaskApprovalHint, TaskApprovalView, TaskDeleteOutcome, TaskDetailView, TaskEvent,
     TaskFileDiff, TaskPlan, TaskRecord, TaskResult, TaskSpace, TaskSpaceSummary, VerificationRun,
@@ -64,6 +64,50 @@ use super::store::{EventsUndo, IdempotencyEntry, PendingTaskRevocation, TaskStor
 use super::trash;
 
 pub const MAX_TASK_WAIT_MS: u64 = 25_000;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AgentTaskUnavailableReason {
+    Disabled,
+    Scope,
+    WritableRoot,
+    ReadableRoot,
+}
+
+// Immutable per-request projection. No access locks or path resolution under the task lock.
+struct TaskVisibility<'a> {
+    token: &'a str,
+    assistant: bool,
+    readable: BTreeSet<PathBuf>,
+}
+
+impl TaskVisibility<'_> {
+    fn allows(&self, task: &TaskRecord) -> bool {
+        task.visible_for(self.token)
+            || (self.assistant
+                && task.visible_to_muse()
+                && task.direction == TaskDirection::MuseToAgent
+                && self.readable.contains(&task.source_cwd))
+    }
+
+    fn filter_status(&self, view: &mut AgentTaskStatusView, st: &RuntimeState) {
+        if !self.assistant {
+            return;
+        }
+        let visible = |id: &String| st.tasks.get(id).is_some_and(|t| self.allows(t));
+        let count = view.depends_on.len();
+        view.depends_on.retain(visible);
+        if view.depends_on.len() < count && view.status == AgentTaskStatus::BlockedByDependency {
+            // The stored reason may name a dependency outside this assistant's scope.
+            view.terminal_reason = Some("upstream dependency failed or unavailable".into());
+        }
+        view.inherited_from_task_id = view.inherited_from_task_id.take().filter(visible);
+        view.approval_hint = None;
+        view.worker = None;
+        if let Some(previous) = &mut view.previous_attempt {
+            previous.worker = None;
+        }
+    }
+}
 
 pub trait TaskAuditSink: Send + Sync {
     fn record_task_audit(&self, entry: AuditEntry);
@@ -300,6 +344,9 @@ fn evaluate_auto_accept_gate(
     if git.evidence_complete != Some(true) {
         reasons.push("evidence_incomplete");
     }
+    if git.has_uncommitted_changes {
+        reasons.push("uncommitted_changes_pending_finalization");
+    }
     if !git.preexisting_dirty_files.is_empty() {
         reasons.push("preexisting_dirty_baseline");
     }
@@ -349,6 +396,11 @@ fn mark_run_delivered(record: &mut TaskRecord, worker_id: &str) {
 }
 
 impl RuntimeState {
+    fn allows_auto_dispatch(&self, task: &TaskRecord) -> bool {
+        task.auto_dispatch_eligible()
+            && !effective_policy_for_space(self, &task.space_id).disable_auto_cli
+    }
+
     // Resolve ownership before exposing any reservation state to a caller.
     fn check_visible(&self, id: &str, token: Option<&str>) -> Result<(), TaskError> {
         let task = self.tasks.get(id).ok_or(TaskError::NotFound)?;
@@ -1083,28 +1135,88 @@ impl AgentTaskRuntime {
     }
 
     pub(crate) fn available_for(&self, principal: &AgentPrincipal) -> bool {
-        if !self.state.lock().unwrap().enabled || !principal.allows_agent_tasks() {
-            return false;
-        }
-        let read_roots = self
-            .access
+        self.agent_tasks_availability(principal).is_ok()
+    }
+
+    fn local_read_roots(&self, principal: &AgentPrincipal) -> BTreeMap<String, PathBuf> {
+        self.access
             .agent_roots_for(principal, Operation::Read)
-            .unwrap_or_default();
-        if principal.agent_task_role == AgentTaskRole::AssistantOnly {
-            return read_roots.iter().any(|(alias, path)| {
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(alias, path)| {
                 !self.access.is_network_root_alias(alias)
                     && !super::super::access::is_network_path(path)
-            });
+            })
+            .collect()
+    }
+
+    pub(crate) fn agent_tasks_availability(
+        &self,
+        principal: &AgentPrincipal,
+    ) -> Result<(), AgentTaskUnavailableReason> {
+        use AgentTaskUnavailableReason::*;
+        if !self.is_enabled() {
+            return Err(Disabled);
         }
-        let write_roots = self
-            .access
+        if !principal.allows_agent_tasks() {
+            return Err(Scope);
+        }
+        let read = self.local_read_roots(principal);
+        if principal.agent_task_role == AgentTaskRole::AssistantOnly {
+            return (!read.is_empty()).then_some(()).ok_or(ReadableRoot);
+        }
+        self.access
             .agent_roots_for(principal, Operation::Write)
-            .unwrap_or_default();
-        write_roots.iter().any(|(alias, path)| {
-            !self.access.is_network_root_alias(alias)
-                && !super::super::access::is_network_path(path)
-                && read_roots.get(alias) == Some(path)
-        })
+            .unwrap_or_default()
+            .iter()
+            .any(|(alias, path)| read.get(alias) == Some(path))
+            .then_some(())
+            .ok_or(WritableRoot)
+    }
+
+    fn visibility_for<'a>(&self, token: &'a str) -> TaskVisibility<'a> {
+        use super::super::access::{canonicalize_direct, is_network_path, within};
+        let mut viewer = TaskVisibility {
+            token,
+            assistant: false,
+            readable: BTreeSet::new(),
+        };
+        let Some(p) = self.access.principal_by_id(token).filter(|p| {
+            p.allows_agent_tasks() && p.agent_task_role == AgentTaskRole::AssistantOnly
+        }) else {
+            return viewer;
+        };
+        viewer.assistant = true;
+        let roots: Vec<_> = self
+            .local_read_roots(&p)
+            .into_values()
+            .filter_map(|path| canonicalize_direct(&path))
+            .collect();
+        // Snapshot unique source paths, then verify direct canonical paths outside the mutex.
+        let candidates: BTreeSet<_> = self
+            .state
+            .lock()
+            .unwrap()
+            .tasks
+            .values()
+            .filter(|t| {
+                t.direction == TaskDirection::MuseToAgent
+                    && t.token_id != token
+                    && t.source_cwd.is_absolute()
+                    && roots.iter().any(|root| within(&t.source_cwd, root))
+            })
+            .map(|t| t.source_cwd.clone())
+            .collect();
+        viewer.readable = candidates
+            .into_iter()
+            .filter(|cwd| {
+                !is_network_path(cwd)
+                    && canonicalize_direct(cwd).is_some_and(|path| {
+                        !is_network_path(&path) && roots.iter().any(|root| within(&path, root))
+                    })
+            })
+            .collect();
+        viewer
     }
 
     pub fn snapshot(&self) -> AgentTasksSnapshot {
@@ -1577,7 +1689,7 @@ impl AgentTaskRuntime {
                 st.mcp_visible(t)
                     && t.direction != TaskDirection::AgentToMuse
                     && t.status == AgentTaskStatus::Queued
-                    && t.auto_dispatch_eligible()
+                    && st.allows_auto_dispatch(t)
             })
             .map(|t| {
                 let cwd = if !t.effective_cwd.as_os_str().is_empty() {
@@ -1619,6 +1731,7 @@ impl AgentTaskRuntime {
                 t.status,
                 AgentTaskStatus::Running | AgentTaskStatus::Planning
             )
+            && !effective_policy_for_space(st, &t.space_id).disable_auto_cli
             && t.auto_continue_count < MAX_AUTO_CONTINUES
             && matches!(
                 t.last_status_event_kind.as_deref(),
@@ -1627,6 +1740,7 @@ impl AgentTaskRuntime {
                         | "plan_rejected"
                         | "clarification_answered"
                         | "revision_requested"
+                        | "advice_forwarded"
                 )
             )
     }
@@ -2007,7 +2121,7 @@ impl AgentTaskRuntime {
             || record.routing_generation != generation
             || record.effective_target_worker() != target
             || record.last_change_seq != seq
-            || (automatic && !record.auto_dispatch_eligible())
+            || (automatic && !st.allows_auto_dispatch(record))
         {
             return Err(AutoStartError::RouteChanged);
         }
@@ -2732,6 +2846,7 @@ impl AgentTaskRuntime {
             clarifications: Vec::new(),
             assistant_advices: Vec::new(),
             inherited_out_of_scope,
+            advice_eval_count: 0,
             auto_continue_count: 0,
             managed_cli_session: false,
             managed_cli_tool: None,
@@ -2802,16 +2917,15 @@ impl AgentTaskRuntime {
         token_id: &str,
         task_id: &str,
     ) -> Result<AgentTaskStatusView, TaskError> {
+        let viewer = self.visibility_for(token_id);
         let st = self.current_state();
         let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
-        if !record.visible_for(token_id) {
+        if !viewer.allows(record) {
             return Err(TaskError::NotFound);
         }
-        Ok(status_view_of(
-            record,
-            &st.tasks,
-            chrono::Utc::now().timestamp_millis(),
-        ))
+        let mut view = status_view_of(record, &st.tasks, chrono::Utc::now().timestamp_millis());
+        viewer.filter_status(&mut view, &st);
+        Ok(view)
     }
 
     pub fn wait_for_change(
@@ -2821,14 +2935,13 @@ impl AgentTaskRuntime {
         since_event: u64,
         wait_ms: u64,
     ) -> Result<AgentTaskStatusView, TaskError> {
+        let viewer = token_id.map(|id| self.visibility_for(id));
         let capped = wait_ms.min(MAX_TASK_WAIT_MS);
         let deadline = Instant::now() + Duration::from_millis(capped);
         let mut st = self.current_state();
         loop {
             let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
-            if let Some(tid) = token_id
-                && !record.visible_for(tid)
-            {
+            if viewer.as_ref().is_some_and(|v| !v.allows(record)) {
                 return Err(TaskError::NotFound);
             }
             if token_id.is_none() && !st.mcp_visible(record) {
@@ -2849,7 +2962,9 @@ impl AgentTaskRuntime {
                     view.messages.retain(|m| m.seq > since_event);
                 }
                 // respond_hint 是写给 Muse 的操作提示，不返回给本机 Agent（MCP）。
-                if token_id.is_none() {
+                if let Some(v) = &viewer {
+                    v.filter_status(&mut view, &st);
+                } else {
                     view.respond_hint = None;
                 }
                 return Ok(view);
@@ -2862,7 +2977,9 @@ impl AgentTaskRuntime {
                     view.messages.retain(|m| m.seq > since_event);
                 }
                 // respond_hint 是写给 Muse 的操作提示，不返回给本机 Agent（MCP）。
-                if token_id.is_none() {
+                if let Some(v) = &viewer {
+                    v.filter_status(&mut view, &st);
+                } else {
                     view.respond_hint = None;
                 }
                 return Ok(view);
@@ -2877,9 +2994,10 @@ impl AgentTaskRuntime {
     }
 
     pub fn get_result_for(&self, token_id: &str, task_id: &str) -> Result<TaskResult, TaskError> {
+        let viewer = self.visibility_for(token_id);
         let st = self.current_state();
         let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
-        if !record.visible_for(token_id) {
+        if !viewer.allows(record) {
             return Err(TaskError::NotFound);
         }
         let mut result = record
@@ -2888,6 +3006,10 @@ impl AgentTaskRuntime {
             .ok_or_else(|| TaskError::Conflict("task result is not available yet".to_owned()))?;
         result.self_reported_usage =
             crate::core::cli_model::sanitize_public_usage(result.self_reported_usage);
+        if viewer.assistant {
+            result.worker = None;
+            result.full_log_rel_path = None;
+        }
         Ok(result)
     }
 
@@ -3010,8 +3132,31 @@ impl AgentTaskRuntime {
         task_id: &str,
         req: AgentTaskReplyRequest,
     ) -> Result<AgentTaskStatusView, TaskError> {
+        if token_id.is_some() && req.action == AgentTaskReplyAction::EvaluateAdvice {
+            return Err(TaskError::Forbidden(
+                "evaluate_advice is restricted to human confirmation on desktop or /approval"
+                    .into(),
+            ));
+        }
+        let viewer = token_id.map(|id| self.visibility_for(id));
         let mut st = self.current_state();
-        st.check_visible(task_id, token_id)?;
+        if let Some(v) = &viewer {
+            if v.assistant
+                && !matches!(
+                    req.action,
+                    AgentTaskReplyAction::Advise | AgentTaskReplyAction::Comment
+                )
+            {
+                return Err(TaskError::Forbidden(
+                    "assistant_only cannot modify task workflow".into(),
+                ));
+            }
+            if !st.tasks.get(task_id).is_some_and(|t| v.allows(t)) {
+                return Err(TaskError::NotFound);
+            }
+        } else {
+            st.check_visible(task_id, None)?;
+        }
         if st.deleting.contains(task_id) {
             return Err(TaskError::Conflict("task is being deleted".to_owned()));
         }
@@ -3019,7 +3164,7 @@ impl AgentTaskRuntime {
             .tasks
             .get(task_id)
             .is_some_and(|t| st.is_effectively_archived(t));
-        let desktop_only = token_id.is_some()
+        let human_only = token_id.is_some()
             && req.action == AgentTaskReplyAction::Accept
             && effective_policy_for_space(&st, &st.tasks[task_id].space_id).acceptance_mode
                 == AcceptanceMode::User;
@@ -3230,6 +3375,63 @@ impl AgentTaskRuntime {
                     Some(detail),
                 );
             }
+            AgentTaskReplyAction::EvaluateAdvice => {
+                let next = match record.status {
+                    AgentTaskStatus::AwaitingPlanReview => AgentTaskStatus::Planning,
+                    AgentTaskStatus::AwaitingReview => AgentTaskStatus::Running,
+                    _ => {
+                        return Err(TaskError::Conflict(
+                            "task is not awaiting plan or result review".into(),
+                        ));
+                    }
+                };
+                if record.advice_eval_count >= MAX_ADVICE_EVALS {
+                    return Err(TaskError::Conflict("max advice evaluation forwards reached; decide directly or request revision".into()));
+                }
+                let advice = message
+                    .or_else(|| {
+                        record
+                            .assistant_advices
+                            .last()
+                            .map(|a| sanitize_multiline(&a.summary, 4000))
+                            .filter(|s| !s.is_empty())
+                    })
+                    .ok_or_else(|| {
+                        TaskError::Invalid("message or assistant advice is required".into())
+                    })?;
+                let request = crate::profile::msg(
+                    "请结合当前工作区代码与任务现状独立核实以下远端助理参考意见。若认同，请据此修订方案或代码。若认为是误报，请给出代码证据后再提交。",
+                    "Independently check the assistant's advice against the current code and task. If it is valid, revise the plan or code. If it is a false alarm, cite code evidence when resubmitting.",
+                    "現在のコードとタスクの状況に照らして、次のアシスタントの提案を独自に検証してください。妥当なら計画またはコードを修正し、誤報ならコード上の根拠を示して再提出してください。",
+                    "현재 코드와 작업 상태를 바탕으로 다음 어시스턴트 의견을 독립적으로 검토하세요. 타당하면 계획이나 코드를 수정하고, 오탐이면 코드 근거를 제시하여 다시 제출하세요.",
+                );
+                let instruction = format!("[Assistant Advice Review Request]\n{request}\n{advice}");
+                self.message(
+                    record,
+                    MessageSenderRole::User,
+                    actor_label,
+                    TaskMessageKind::Steer,
+                    instruction,
+                )?;
+                if next == AgentTaskStatus::Planning
+                    && let Some(plan) = record.plan.as_mut()
+                {
+                    plan.approved = Some(false);
+                    plan.reviewed_at = Some(now.clone());
+                    plan.reviewed_by = Some(actor_label.to_owned());
+                    plan.review_note = Some(advice.clone());
+                }
+                record.advice_eval_count = record.advice_eval_count.saturating_add(1);
+                record.status = next;
+                record.updated_at = now;
+                self.push_event(
+                    record,
+                    "advice_forwarded",
+                    actor_label,
+                    Some(next),
+                    Some(sanitize_single_line(&advice, 240)),
+                );
+            }
             AgentTaskReplyAction::ApprovePlan => {
                 if record.status != AgentTaskStatus::AwaitingPlanReview {
                     return Err(TaskError::Conflict(
@@ -3283,7 +3485,7 @@ impl AgentTaskRuntime {
                         "task is not awaiting review".to_owned(),
                     ));
                 }
-                if desktop_only {
+                if human_only {
                     return Err(TaskError::Conflict(
                         "space policy requires desktop user acceptance".into(),
                     ));
@@ -3353,7 +3555,7 @@ impl AgentTaskRuntime {
             }
         }
 
-        self.finish_view(st, task_id)
+        self.finish_view_for(st, task_id, viewer.as_ref())
     }
 
     pub fn cancel_task(
@@ -4435,7 +4637,7 @@ impl AgentTaskRuntime {
                 .collect();
             let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
             if auto_seq.is_some_and(|seq| {
-                seq != record.last_change_seq || !record.auto_dispatch_eligible()
+                seq != record.last_change_seq || !st.allows_auto_dispatch(record)
             }) {
                 return Err(TaskError::Conflict(
                     "auto-dispatch candidate changed".into(),
@@ -4688,7 +4890,7 @@ impl AgentTaskRuntime {
         if let Some(generation) = auto_generation {
             if task.status != AgentTaskStatus::Queued
                 || task.routing_generation != generation
-                || !task.auto_dispatch_eligible()
+                || !st.allows_auto_dispatch(task)
             {
                 return Err(format!("task_id={id} run_id={run_id} auto_route_changed"));
             }
@@ -5614,6 +5816,30 @@ impl AgentTaskRuntime {
         worker_id: &str,
         input: ResultSubmitInput,
     ) -> Result<TaskResult, TaskError> {
+        let (summary, summary_truncated) =
+            truncate_utf8_bytes(input.summary.trim(), MAX_SUMMARY_BYTES);
+        if summary.is_empty() {
+            return Err(TaskError::Invalid("result summary is required".to_owned()));
+        }
+
+        let check_plan = |record: &TaskRecord, policy: &EffectivePolicy| {
+            let auto = record.direction == TaskDirection::MuseToAgent
+                && policy.acceptance_mode == AcceptanceMode::AutoWhenClean;
+            // Preserve the existing manual-review submission path. A forced plan or
+            // automatic completion cannot skip a required review, even after a move.
+            if (policy.force_plan_review || (auto && record.spec.require_plan_review))
+                && !record
+                    .plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.approved == Some(true))
+            {
+                return Err(TaskError::Conflict(
+                    "plan approval required before result submission".into(),
+                ));
+            }
+
+            Ok(())
+        };
         let (
             source_cwd,
             effective_cwd,
@@ -5624,6 +5850,8 @@ impl AgentTaskRuntime {
             enforce_cwd_boundary,
             revision,
             version,
+            managed_wt,
+            task_title,
         ) = {
             let st = self.current_state();
             if st.deleting.contains(task_id) {
@@ -5640,6 +5868,7 @@ impl AgentTaskRuntime {
                     record.status
                 )));
             }
+            check_plan(record, &effective_policy_for_space(&st, &record.space_id))?;
             let baseline = st.baselines.get(task_id).cloned().unwrap_or_default();
             let effective_out_of_scope = st.effective_out_of_scope_for(record);
             (
@@ -5652,37 +5881,84 @@ impl AgentTaskRuntime {
                 record.spec.parent_task_id.is_some(),
                 record.revision,
                 record.last_change_seq,
+                record.managed_worktree.clone(),
+                record.spec.title.clone(),
             )
         };
 
         // Independently inspect git changes and handoff files outside the state mutex.
-        let mut git_evidence = git_ops::collect_git_evidence_with_boundary(
-            &effective_cwd,
-            workspace_mode,
-            &baseline,
-            &scope_paths,
-            &out_of_scope,
-            enforce_cwd_boundary,
-        );
-        git_ops::check_managed_source_repo_drift(&mut git_evidence, &source_cwd, &baseline);
-        let handoff_files = self.store.scan_handoff_files(task_id);
-
-        let (summary, summary_truncated) =
-            truncate_utf8_bytes(input.summary.trim(), MAX_SUMMARY_BYTES);
-        if summary.is_empty() {
-            return Err(TaskError::Invalid("result summary is required".to_owned()));
+        let inspect = || {
+            let mut git_evidence = git_ops::collect_git_evidence_with_boundary(
+                &effective_cwd,
+                workspace_mode,
+                &baseline,
+                &scope_paths,
+                &out_of_scope,
+                enforce_cwd_boundary,
+            );
+            git_ops::check_managed_source_repo_drift(&mut git_evidence, &source_cwd, &baseline);
+            git_evidence
+        };
+        let mut git_evidence = inspect();
+        let mut worktree_guard = None;
+        if workspace_mode == WorkspaceMode::ManagedWorktree
+            && let Some(wt) = managed_wt.as_ref()
+            && wt.worktree_dir == self.store.worktree_path_for(task_id)
+            && wt.effective_cwd == effective_cwd
+            && wt.branch == format!("muselink/{task_id}")
+            && git_evidence.has_uncommitted_changes
+            && git_evidence.git_available
+            && git_evidence.evidence_complete == Some(true)
+            && git_evidence.sensitive_paths_touched.is_empty()
+            && git_evidence.out_of_scope_paths_touched.is_empty()
+            && git_evidence.drift_warnings.is_empty()
+        {
+            {
+                let mut st = self.current_state();
+                if st.deleting.contains(task_id)
+                    || !st
+                        .tasks
+                        .get(task_id)
+                        .is_some_and(|t| t.last_change_seq == version)
+                    || !st.worktree_ops.insert(task_id.to_owned())
+                {
+                    return Err(TaskError::Conflict(
+                        "task changed before worktree finalization".into(),
+                    ));
+                }
+                worktree_guard = Some(TaskWorktreeOpGuard {
+                    runtime: self,
+                    task_id: task_id.to_owned(),
+                });
+            }
+            self.invalidate_worktree_unmerged_cache(task_id);
+            if let Ok(true) = git_ops::commit_managed_worktree_changes(
+                git_ops::GitDeadline::after(60),
+                wt,
+                Some(&task_title),
+                Some(&git_evidence),
+            ) {
+                git_evidence = inspect();
+                git_evidence.server_finalized_commit = true;
+            }
+            self.invalidate_worktree_unmerged_cache(task_id);
         }
+        let _worktree_guard = worktree_guard;
+        let handoff_files = self.store.scan_handoff_files(task_id);
 
         let mut st = self.current_state();
         if st.deleting.contains(task_id) {
             return Err(TaskError::Conflict("task is being deleted".to_owned()));
         }
-        let task = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
+        let task = st
+            .tasks
+            .get(task_id)
+            .filter(|t| t.last_change_seq == version)
+            .ok_or_else(|| TaskError::Conflict("task changed before result submission".into()))?;
         let policy = effective_policy_for_space(&st, &task.space_id);
         let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
         ensure_worker_owner(record, worker_id)?;
-        if record.last_change_seq != version
-            || record.revision != revision
+        if record.revision != revision
             || !matches!(
                 record.status,
                 AgentTaskStatus::Running | AgentTaskStatus::Planning
@@ -5695,17 +5971,15 @@ impl AgentTaskRuntime {
 
         let auto = record.direction == TaskDirection::MuseToAgent
             && policy.acceptance_mode == AcceptanceMode::AutoWhenClean;
-        // Preserve the existing manual-review submission path. A forced plan or
-        // automatic completion cannot skip a required review, even after a move.
-        if (policy.force_plan_review || (auto && record.spec.require_plan_review))
-            && !record
-                .plan
-                .as_ref()
-                .is_some_and(|plan| plan.approved == Some(true))
-        {
-            return Err(TaskError::Conflict(
-                "plan approval required before result submission".into(),
-            ));
+        check_plan(record, &policy)?;
+        if git_evidence.server_finalized_commit {
+            self.push_event(
+                record,
+                "worktree_server_committed",
+                "system:worktree_finalize",
+                None,
+                git_evidence.head_commit.clone(),
+            );
         }
 
         if let Some(ext) = input.external_ref
@@ -6101,10 +6375,11 @@ impl AgentTaskRuntime {
         task_id: &str,
         rel_path: &str,
     ) -> Result<(Vec<u8>, String), TaskError> {
+        let viewer = self.visibility_for(token_id);
         {
             let st = self.state.lock().unwrap();
             let record = st.tasks.get(task_id).ok_or(TaskError::NotFound)?;
-            if !record.visible_for(token_id) {
+            if !viewer.allows(record) {
                 return Err(TaskError::NotFound);
             }
         }
@@ -7052,15 +7327,27 @@ impl AgentTaskRuntime {
 
     fn finish_view(
         &self,
-        mut st: MutexGuard<'_, RuntimeState>,
+        st: MutexGuard<'_, RuntimeState>,
         id: &str,
     ) -> Result<AgentTaskStatusView, TaskError> {
+        self.finish_view_for(st, id, None)
+    }
+
+    fn finish_view_for(
+        &self,
+        mut st: MutexGuard<'_, RuntimeState>,
+        id: &str,
+        viewer: Option<&TaskVisibility<'_>>,
+    ) -> Result<AgentTaskStatusView, TaskError> {
         self.bump_locked(&mut st);
-        let view = status_view_of(
+        let mut view = status_view_of(
             &st.tasks[id],
             &st.tasks,
             chrono::Utc::now().timestamp_millis(),
         );
+        if let Some(v) = viewer {
+            v.filter_status(&mut view, &st);
+        }
         self.flush(st)?;
         Ok(view)
     }
@@ -7414,6 +7701,7 @@ impl AgentTaskRuntime {
                     crate::core::cli_model::sanitize_public_usage(res.self_reported_usage);
                 res
             }),
+            advice_eval_count: record.advice_eval_count,
             auto_continue_count: record.auto_continue_count,
             auto_continue_pending: record.auto_continue_pending,
             last_claim_drift_notices: record.last_claim_drift_notices.clone(),
@@ -8046,6 +8334,7 @@ mod tests {
             default_worker: Some(Claude),
             acceptance_mode: Some(AcceptanceMode::User),
             force_plan_review: Some(true),
+            disable_auto_cli: None,
         };
         assert!(matches!(
             rt.set_space_policy("missing", None),
@@ -13418,6 +13707,7 @@ mod tests {
                 clarifications: Vec::new(),
                 assistant_advices: Vec::new(),
                 inherited_out_of_scope: Vec::new(),
+                advice_eval_count: 0,
                 auto_continue_count: 0,
                 managed_cli_session: false,
                 managed_cli_tool: None,
@@ -14898,6 +15188,272 @@ mod tests {
     }
 
     #[test]
+    fn phase1_advice_forwarding_has_independent_budget() {
+        use AgentTaskReplyAction::*;
+        use AgentTaskStatus::*;
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let mut req = v075_request("p1-eval");
+        req.workspace_mode = Some(WorkspaceMode::Inplace);
+        req.max_revisions = Some(1);
+        let id = rt.submit_task(&p, req, "local").unwrap().1.task_id;
+        let forward = || AgentTaskReplyRequest {
+            action: EvaluateAdvice,
+            ..Default::default()
+        };
+        assert!(matches!(
+            rt.reply_task(None, "user", &id, forward()),
+            Err(TaskError::Conflict(_))
+        ));
+        rt.claim_task(&id, worker(), None).unwrap();
+        rt.submit_plan(
+            &id,
+            "worker-1",
+            PlanSubmitInput {
+                summary: "plan".into(),
+                files_to_touch: vec![],
+                risks: vec![],
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            rt.reply_task(Some(&p.token_id), "muse", &id, forward()),
+            Err(TaskError::Forbidden(_))
+        ));
+        assert!(matches!(
+            rt.reply_task(None, "user", &id, forward()),
+            Err(TaskError::Invalid(_))
+        ));
+        rt.reply_task(Some(&p.token_id), "muse", &id, reply(Advise))
+            .unwrap();
+        let plan = rt.reply_task(None, "user", &id, forward()).unwrap();
+        assert_eq!(plan.status, Planning);
+        let old = plan.submitted_plan.unwrap();
+        assert_eq!(old.approved, Some(false));
+        assert_eq!(old.reviewed_by.as_deref(), Some("user"));
+        assert!(old.reviewed_at.is_some() && old.review_note.is_some());
+        assert!(plan.messages.last().unwrap().body.contains("Review note"));
+        assert_eq!(MAX_ADVICE_EVALS, 6);
+        for count in 2..=6 {
+            rt.submit_result(&id, "worker-1", result_input()).unwrap();
+            let mut req = forward();
+            req.message = Some(" Custom review ".into());
+            let view = rt.reply_task(None, "user", &id, req).unwrap();
+            assert_eq!(view.status, Running);
+            assert_eq!(view.revision, 1);
+            assert!(
+                view.messages
+                    .last()
+                    .unwrap()
+                    .body
+                    .ends_with("Custom review")
+            );
+            let detail = rt.get_task_detail(&id).unwrap();
+            assert_eq!(detail.advice_eval_count, count);
+            assert!(detail.revisions.is_empty());
+        }
+        rt.submit_result(&id, "worker-1", result_input()).unwrap();
+        assert!(
+            matches!(rt.reply_task(None,"user",&id,forward()),Err(TaskError::Conflict(reason)) if reason=="max advice evaluation forwards reached; decide directly or request revision")
+        );
+        let detail = rt.get_task_detail(&id).unwrap();
+        assert_eq!(detail.status, AwaitingReview);
+        assert_eq!((detail.revision, detail.advice_eval_count), (1, 6));
+        assert_eq!(
+            rt.reply_task(None, "user", &id, reply(Accept))
+                .unwrap()
+                .status,
+            Completed
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn phase1_claim_only_space_and_legacy_defaults() {
+        let (base, _, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let legacy: SpacePolicy = serde_json::from_str("{}").unwrap();
+        assert!(legacy.is_empty() && legacy.disable_auto_cli.is_none());
+        assert!(
+            !EffectivePolicy::resolve(
+                AgentTaskInboxMode::NotifyDirect,
+                WorkspaceMode::Inplace,
+                Some(&legacy)
+            )
+            .disable_auto_cli
+        );
+        let ev: super::super::model::GitEvidence =
+            serde_json::from_str(r#"{"git_available":true,"workspace_mode":"inplace"}"#).unwrap();
+        assert!(!ev.has_uncommitted_changes && !ev.server_finalized_commit);
+        let id = rt
+            .submit_task(&p, v075_request("p1-pool"), "local")
+            .unwrap()
+            .1
+            .task_id;
+        let json = serde_json::to_value(&rt.current_state().tasks[&id]).unwrap();
+        assert!(json.get("advice_eval_count").is_none());
+        assert_eq!(
+            serde_json::from_value::<TaskRecord>(json)
+                .unwrap()
+                .advice_eval_count,
+            0
+        );
+        let candidates = rt.list_queued_auto_dispatch_candidates();
+        assert_eq!(candidates.len(), 1);
+        rt.set_space_policy(
+            DEFAULT_SPACE_ID,
+            Some(SpacePolicy {
+                disable_auto_cli: Some(true),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert!(rt.list_queued_auto_dispatch_candidates().is_empty());
+        assert!(matches!(
+            rt.prepare_cli_workspace(&id, Some(candidates[0].last_change_seq)),
+            Err(TaskError::Conflict(_))
+        ));
+        assert_eq!(
+            rt.spaces_for(&p.token_id)["spaces"][0]["effective_policy"]["disable_auto_cli"],
+            true
+        );
+        assert_eq!(
+            rt.get_task_detail(&id).unwrap().status,
+            AgentTaskStatus::Queued
+        );
+        rt.claim_task(&id, worker(), None).unwrap();
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn phase1_worktree_finalizes_only_safe_task_changes() {
+        let (base, repo, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        rt.set_space_policy(
+            DEFAULT_SPACE_ID,
+            Some(v075_policy(AcceptanceMode::AutoWhenClean)),
+        )
+        .unwrap();
+        let main_head = git_ops::current_head_commit(&repo).unwrap();
+        for (key, rel, safe) in [
+            ("p1-safe", "src/ready.rs", true),
+            ("p1-sensitive", "src/.env", false),
+            ("p1-outside", "outside.txt", false),
+            ("p1-locked", "src/locked.rs", false),
+        ] {
+            let mut req = v075_request(key);
+            req.workspace_mode = Some(WorkspaceMode::ManagedWorktree);
+            let id = rt.submit_task(&p, req, "local").unwrap().1.task_id;
+            let claim = rt.claim_task(&id, worker(), None).unwrap();
+            let dir = Path::new(&claim.effective_cwd);
+            std::fs::write(dir.join(rel), "fixture\n").unwrap();
+            if key == "p1-locked" {
+                let linked = std::fs::read_to_string(dir.join(".git")).unwrap();
+                let admin = dir.join(linked.trim().strip_prefix("gitdir: ").unwrap());
+                assert!(
+                    admin
+                        .canonicalize()
+                        .unwrap()
+                        .starts_with(base.canonicalize().unwrap())
+                );
+                std::fs::write(admin.join("index.lock"), "fixture").unwrap();
+            }
+            let result = rt.submit_result(&id, "worker-1", result_input()).unwrap();
+            let ev = &result.git_evidence;
+            let events = rt.store.read_events(&id);
+            assert_eq!(ev.server_finalized_commit, safe, "{ev:?}");
+            assert_ne!(ev.has_uncommitted_changes, safe);
+            assert_eq!(
+                events.iter().any(|e| e.kind == "worktree_server_committed"
+                    && e.actor == "system:worktree_finalize"),
+                safe
+            );
+            assert_eq!(
+                git_ops::current_head_commit(&repo).as_ref(),
+                Some(&main_head)
+            );
+            assert!(git_ops::capture_dirty_files(&repo).unwrap().is_empty());
+            assert!(!repo.join(rel).exists());
+            assert_eq!(git_ops::current_head_commit(dir), ev.head_commit);
+            assert_eq!(ev.branch, Some(format!("muselink/{id}")));
+            assert_eq!(ev.head_commit.as_ref() != Some(&main_head), safe);
+            if safe {
+                assert_eq!(result.status, AgentTaskStatus::Completed);
+                assert!(git_ops::capture_dirty_files(dir).unwrap().is_empty());
+            } else {
+                assert_eq!(result.status, AgentTaskStatus::AwaitingReview);
+                assert!(
+                    events
+                        .last()
+                        .unwrap()
+                        .detail
+                        .as_deref()
+                        .unwrap()
+                        .contains("uncommitted_changes_pending_finalization")
+                );
+                assert!(dir.join(rel).exists());
+                match key {
+                    "p1-sensitive" => assert!(!ev.sensitive_paths_touched.is_empty()),
+                    "p1-outside" => assert!(!ev.out_of_scope_paths_touched.is_empty()),
+                    "p1-locked" => {
+                        assert!(ev.drift_warnings.is_empty() && ev.evidence_complete == Some(true))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn phase1_merge_rejects_sensitive_then_commits_accepted_changes() {
+        let (base, repo, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let mut req = v075_request("p1-merge");
+        req.workspace_mode = Some(WorkspaceMode::ManagedWorktree);
+        let id = rt.submit_task(&p, req, "local").unwrap().1.task_id;
+        let claim = rt.claim_task(&id, worker(), None).unwrap();
+        let dir = Path::new(&claim.effective_cwd);
+        let wt = rt.current_state().tasks[&id]
+            .managed_worktree
+            .clone()
+            .unwrap();
+        let before = git_ops::current_head_commit(&repo).unwrap();
+        assert!(
+            !git_ops::commit_managed_worktree_changes(
+                git_ops::GitDeadline::after(60),
+                &wt,
+                None,
+                None
+            )
+            .unwrap()
+        );
+        std::fs::write(dir.join(".env"), "private").unwrap();
+        assert!(
+            git_ops::merge_managed_worktree_with_title(&wt, None)
+                .unwrap_err()
+                .contains("sensitive")
+        );
+        assert_eq!(git_ops::current_head_commit(dir).as_ref(), Some(&before));
+        std::fs::remove_file(dir.join(".env")).unwrap();
+        std::fs::write(dir.join("src/accepted.rs"), "ok").unwrap();
+        let mut wrong = wt.clone();
+        wrong.branch = "muselink/unrelated".into();
+        assert!(
+            git_ops::commit_managed_worktree_changes(
+                git_ops::GitDeadline::after(60),
+                &wrong,
+                None,
+                None
+            )
+            .is_err()
+        );
+        git_ops::merge_managed_worktree_with_title(&wt, Some("approved")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("src/accepted.rs")).unwrap(),
+            "ok"
+        );
+        assert_ne!(git_ops::current_head_commit(&repo).unwrap(), before);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn stage3_m6_bounded_auto_continue_and_review_visibility() {
         let (base, project_dir, rt, principal) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
 
@@ -15041,13 +15597,49 @@ mod tests {
             rt.get_task_detail(&submitted.task_id)
                 .unwrap()
                 .auto_continue_count,
+            3
+        );
+        assert_eq!(MAX_AUTO_CONTINUES, 10);
+        let id = &submitted.task_id;
+        for round in 4..=10 {
+            if round == 4 {
+                rt.submit_result(id, &w.worker_id, result_input()).unwrap();
+                rt.reply_task(
+                    None,
+                    "desktop",
+                    id,
+                    reply(AgentTaskReplyAction::EvaluateAdvice),
+                )
+                .unwrap();
+                assert_eq!(
+                    rt.current_state().tasks[id]
+                        .last_status_event_kind
+                        .as_deref(),
+                    Some("advice_forwarded")
+                );
+            } else {
+                rt.ask_clarification(id, &w.worker_id, "Proceed?", vec![], None)
+                    .unwrap();
+                rt.reply_task(None, "desktop", id, reply(AgentTaskReplyAction::Answer))
+                    .unwrap();
+            }
+            assert!(rt.prepare_auto_continue_if_eligible(id).unwrap());
+            assert!(rt.begin_managed_cli_launch(id, "claude", u64::from(round + 1)));
+            w.worker_id = format!("w-m6-{}", round + 1);
+            rt.claim_task(id, w.clone(), None).unwrap();
+            assert_eq!(rt.get_task_detail(id).unwrap().auto_continue_count, round);
+        }
+        assert_eq!(
+            rt.get_task_detail(&submitted.task_id)
+                .unwrap()
+                .auto_continue_count,
             MAX_AUTO_CONTINUES
         );
 
-        // 5. Round 4 blocked by MAX_AUTO_CONTINUES = 3 cap.
+        // 5. Round 11 must still be blocked after all ten successful continuations.
         rt.ask_clarification(
             &submitted.task_id,
-            "w-m6-4",
+            &w.worker_id,
             "One more?",
             vec!["No".into()],
             Some(0),

@@ -1019,6 +1019,7 @@ mod tests {
             assistant_advices: vec![],
             revisions: vec![],
             latest_result: None,
+            advice_eval_count: 0,
             auto_continue_count: 0,
             auto_continue_pending: false,
             last_claim_drift_notices: vec![],

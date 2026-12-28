@@ -3469,6 +3469,7 @@ impl ServiceController {
                     .into(),
             );
         }
+        lines.push("- If a managed worktree blocks git commit (index.lock), keep verified edits and call muselink_submit_result without releasing the task. MuseLink independently checks Git evidence and commits locally on the task branch if safe, without merge or push.".into());
         lines.join("\n")
     }
 
@@ -5664,6 +5665,9 @@ mod tests {
                 let other = prompt(tool);
                 assert!(!other.contains("non-interactive agy run"));
                 assert!(other.contains("muselink_claim_task"));
+                assert!(
+                    other.contains("index.lock") && other.contains("without releasing the task")
+                );
             }
         }
     }

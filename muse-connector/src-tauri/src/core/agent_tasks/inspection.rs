@@ -1,4 +1,4 @@
-//! Token-scoped summaries are built from memory only; never inspect Git or files on a poll.
+//! Build summaries in memory after resolving the caller’s directory visibility outside the state lock.
 use super::*;
 use serde::Serialize;
 use serde_json::json;
@@ -61,7 +61,7 @@ struct AgentTaskListItem<'a> {
 }
 
 impl TaskRecord {
-    fn list_item(&self, st: &RuntimeState) -> AgentTaskListItem<'_> {
+    fn list_item(&self, st: &RuntimeState, viewer: &TaskVisibility<'_>) -> AgentTaskListItem<'_> {
         let mut available_actions = self.status.available_actions();
         if self.status == AgentTaskStatus::AwaitingReview
             && effective_policy_for_space(st, &self.space_id).acceptance_mode
@@ -89,6 +89,16 @@ impl TaskRecord {
             && self.muse_result.is_none()
         {
             available_actions.push("submit_result");
+        }
+        if viewer.assistant {
+            available_actions.clear();
+            if self.direction == TaskDirection::MuseToAgent && !st.is_effectively_archived(self) {
+                if self.status.is_active() && self.status != AgentTaskStatus::AwaitingApproval {
+                    available_actions.extend(["advise", "comment"]);
+                } else if self.status == AgentTaskStatus::EscalatedToUser {
+                    available_actions.push("advise");
+                }
+            }
         }
         let handoff = self
             .latest_result
@@ -145,11 +155,7 @@ impl TaskRecord {
                 .spec
                 .depends_on
                 .iter()
-                .filter(|id| {
-                    st.tasks
-                        .get(*id)
-                        .is_some_and(|t| t.visible_for(&self.token_id))
-                })
+                .filter(|id| st.tasks.get(*id).is_some_and(|t| viewer.allows(t)))
                 .map(String::as_str)
                 .collect(),
             updated_at: &self.updated_at,
@@ -157,8 +163,8 @@ impl TaskRecord {
         }
     }
 
-    fn feed_item(&self, st: &RuntimeState) -> Value {
-        let mut item = json!(self.list_item(st));
+    fn feed_item(&self, st: &RuntimeState, viewer: &TaskVisibility<'_>) -> Value {
+        let mut item = json!(self.list_item(st, viewer));
         // Feed 已在 `result_summary` 中给出完整正文，不重复附带列表用的截断副本。
         if let Some(obj) = item.as_object_mut() {
             obj.remove("summary");
@@ -166,6 +172,9 @@ impl TaskRecord {
         }
         if let Some(previous) = &self.previous_attempt {
             item["previous_attempt"] = json!(previous);
+            if viewer.assistant {
+                item["previous_attempt"]["worker"] = Value::Null;
+            }
         }
         if let Some(advice) = self.assistant_advices.last() {
             item["latest_advice"] = json!(advice);
@@ -245,6 +254,7 @@ impl AgentTaskRuntime {
     }
 
     pub fn spaces_for(&self, token: &str) -> Value {
+        let viewer = self.visibility_for(token);
         let st = self.current_state();
         let spaces: Vec<_> = st
             .spaces
@@ -255,7 +265,7 @@ impl AgentTaskRuntime {
                 let (mut total, mut active, mut attention, mut ack) = (0, 0, 0, 0);
                 for t in st.tasks.values().filter(|t| t.space_id == space.space_id) {
                     any = true;
-                    if !t.visible_for(token) {
+                    if !viewer.allows(t) {
                         continue;
                     }
                     own = true;
@@ -267,7 +277,10 @@ impl AgentTaskRuntime {
                     attention += usize::from(t.needs_attention());
                     ack += usize::from(t.status == AgentTaskStatus::AwaitingMuseAck);
                 }
-                if space.space_id != DEFAULT_SPACE_ID && !own && (space.archived || any) {
+                if !own
+                    && (viewer.assistant
+                        || (space.space_id != DEFAULT_SPACE_ID && (space.archived || any)))
+                {
                     return None;
                 }
                 Some(json!({
@@ -308,6 +321,7 @@ impl AgentTaskRuntime {
                 0
             });
         let limit = q.limit.unwrap_or(if feed { 30 } else { 50 }).clamp(1, 100);
+        let viewer = self.visibility_for(token);
         let mut st = self.current_state();
         loop {
             if !st.enabled {
@@ -318,7 +332,7 @@ impl AgentTaskRuntime {
             let mut attention = 0usize;
             let mut matches = Vec::new();
             for t in st.tasks.values() {
-                if !t.visible_for(token)
+                if !viewer.allows(t)
                     || q.space_id.as_ref().is_some_and(|id| *id != t.space_id)
                     || ((feed || !q.include_archived)
                         && (t.archived
@@ -364,7 +378,7 @@ impl AgentTaskRuntime {
                 let items: Vec<_> = matches
                     .into_iter()
                     .take(limit)
-                    .map(|t| t.list_item(&st))
+                    .map(|t| t.list_item(&st, &viewer))
                     .collect();
                 return Ok(
                     json!({"cursor":cursor,"total":total,"needs_attention_count":attention,"tasks":items}),
@@ -382,7 +396,7 @@ impl AgentTaskRuntime {
                 let items: Vec<_> = matches
                     .iter()
                     .take(limit)
-                    .map(|t| t.feed_item(&st))
+                    .map(|t| t.feed_item(&st, &viewer))
                     .collect();
                 let mut response = json!({"cursor":cursor,"has_updates":!items.is_empty(),"needs_attention_count":attention,"items":items});
                 if reset {

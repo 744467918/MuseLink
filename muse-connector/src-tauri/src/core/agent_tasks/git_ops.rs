@@ -56,10 +56,10 @@ fn mark_evidence_incomplete(evidence: &mut GitEvidence) {
 }
 
 #[derive(Clone, Copy)]
-struct GitDeadline(Instant);
+pub(super) struct GitDeadline(Instant);
 
 impl GitDeadline {
-    fn after(seconds: u64) -> Self {
+    pub(super) fn after(seconds: u64) -> Self {
         Self(Instant::now() + Duration::from_secs(seconds))
     }
 
@@ -354,6 +354,7 @@ fn parse_porcelain_paths_checked(output: &[u8]) -> (BTreeSet<String>, bool) {
     (files, had_non_utf8)
 }
 
+#[cfg(test)]
 fn parse_porcelain_paths(output: &[u8]) -> BTreeSet<String> {
     parse_porcelain_paths_checked(output).0
 }
@@ -1365,9 +1366,11 @@ pub fn collect_git_evidence_with_boundary(
     }
 
     // Separate task changes from preexisting dirty files.
+    let mut has_uncommitted_changes = false;
     let mut task_changed_set = committed_files;
     for path in &current_dirty {
         if !preexisting_set.contains(path) {
+            has_uncommitted_changes = true;
             task_changed_set.insert(path.clone());
         }
     }
@@ -1413,6 +1416,8 @@ pub fn collect_git_evidence_with_boundary(
 
     GitEvidence {
         git_available: true,
+        has_uncommitted_changes,
+        server_finalized_commit: false,
         workspace_mode,
         branch,
         base_commit: baseline.base_commit.clone(),
@@ -1497,6 +1502,173 @@ pub fn check_managed_source_repo_drift(
     }
 }
 
+/// Only stage in a registered linked checkout. For automatic delivery, bind the operation
+/// to the branch tip and path set that passed the task's scope and drift checks.
+pub(super) fn commit_managed_worktree_changes(
+    deadline: GitDeadline,
+    wt: &ManagedWorktreeState,
+    task_title: Option<&str>,
+    inspected: Option<&GitEvidence>,
+) -> Result<bool, String> {
+    let dir = &wt.worktree_dir;
+    // Inherited repository/index overrides could redirect staging away from the linked checkout.
+    if [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some())
+    {
+        return Err("cannot verify worktree with inherited Git overrides".into());
+    }
+    let checked_dirty = || -> Result<BTreeSet<String>, String> {
+        let out = deadline
+            .cmd(
+                dir,
+                &["status", "--porcelain=v1", "-z", "-uall", "--no-renames"],
+            )
+            .map_err(|e| format!("failed to inspect worktree status: {e}"))?;
+        let (paths, invalid) = parse_porcelain_paths_checked(&out.stdout);
+        if !out.status.success() || invalid || (!out.stdout.is_empty() && paths.is_empty()) {
+            return Err("failed to inspect worktree status".into());
+        }
+        for path in &paths {
+            if !is_safe_repo_rel_path(path) || is_sensitive_repo_path(path) {
+                return Err(format!(
+                    "refusing to auto-commit sensitive paths in worktree: {path}"
+                ));
+            }
+            if inspected.is_some_and(|ev| ev.task_changed_files.binary_search(path).is_err()) {
+                return Err("worktree paths changed after inspection".into());
+            }
+        }
+        Ok(paths)
+    };
+    let dirty_paths = checked_dirty()?;
+    if dirty_paths.is_empty() {
+        return Ok(false);
+    }
+    let verify_identity = || -> Result<(), String> {
+        let fail = "unsafe managed worktree directory or branch";
+        let canonical = |path: &Path| std::fs::canonicalize(path).map_err(|_| fail);
+        let git_path = |cwd: &Path, flag: &str| {
+            let raw = deadline
+                .text(cwd, &["rev-parse", "--path-format=absolute", flag])
+                .ok_or(fail)?;
+            canonical(Path::new(&raw))
+        };
+        if wt.cleaned
+            || !wt.branch.starts_with("muselink/")
+            || wt.target_branch.as_ref() == Some(&wt.branch)
+            || !dir.is_absolute()
+            || !wt.effective_cwd.starts_with(dir)
+            || reject_reparse_ancestors(dir).is_err()
+            || !dir.join(".git").is_file()
+            || canonical(dir)? == canonical(&wt.repo_root)?
+            || git_path(dir, "--show-toplevel")? != canonical(dir)?
+            || git_path(&wt.effective_cwd, "--show-toplevel")? != canonical(dir)?
+            || repo_has_in_progress_git_op(deadline, dir) != Some(false)
+        {
+            return Err(fail.into());
+        }
+        let primary = deadline
+            .cmd(&wt.repo_root, &["symbolic-ref", "-q", "HEAD"])
+            .map_err(|_| fail)?;
+        match primary.status.code() {
+            Some(0)
+                if String::from_utf8_lossy(&primary.stdout).trim()
+                    != format!("refs/heads/{}", wt.branch) => {}
+            Some(1) => {} // detached primary checkout
+            _ => return Err(fail.into()),
+        }
+        let common = git_path(&wt.repo_root, "--git-common-dir")?;
+        let admin = git_path(dir, "--git-dir")?;
+        if admin.parent() != Some(common.join("worktrees").as_path())
+            || git_path(dir, "--git-common-dir")? != common
+            || git_path(&wt.repo_root, "--git-dir")? == admin
+        {
+            return Err(fail.into());
+        }
+        let backref = std::fs::read_to_string(admin.join("gitdir")).map_err(|_| fail)?;
+        if canonical(&admin.join(backref.trim_end()))? != canonical(&dir.join(".git"))? {
+            return Err(fail.into());
+        }
+        verify_worktree_head_matches_branch(wt, deadline).map_err(|_| fail)?;
+        if let Some(ev) = inspected {
+            let head = deadline
+                .text(dir, &["rev-parse", "--short=12", "HEAD"])
+                .ok_or(fail)?;
+            if ev.branch.as_ref() != Some(&wt.branch) || ev.head_commit.as_ref() != Some(&head) {
+                return Err(fail.into());
+            }
+        }
+        Ok(())
+    };
+    verify_identity()?;
+    let add_out = deadline
+        .cmd(&wt.worktree_dir, &["add", "-A"])
+        .map_err(|e| format!("failed to stage worktree changes: {e}"))?;
+    if !add_out.status.success() {
+        let stderr = String::from_utf8_lossy(&add_out.stderr).trim().to_owned();
+        return Err(format!("failed to stage worktree changes: {stderr}"));
+    }
+
+    // Include both sides of renames and reject paths introduced between inspection and staging.
+    if checked_dirty()? != dirty_paths {
+        return Err("worktree changed during staging".into());
+    }
+    verify_identity()?;
+    let clean_title = task_title
+        .map(|t| {
+            t.replace(['\r', '\n'], " ")
+                .trim()
+                .chars()
+                .take(72)
+                .collect::<String>()
+        })
+        .filter(|t| !t.is_empty());
+    let commit_msg = match clean_title {
+        Some(title) => format!("chore(muselink): {title}"),
+        None => "chore(muselink): commit accepted task changes".to_owned(),
+    };
+    let commit_out = deadline
+        .cmd(
+            &wt.worktree_dir,
+            &[
+                "-c",
+                "user.name=MuseLink",
+                "-c",
+                "user.email=muselink@local",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--no-verify",
+                "-m",
+                &commit_msg,
+            ],
+        )
+        .map_err(|e| format!("failed to commit worktree changes: {e}"))?;
+    if !commit_out.status.success() {
+        let stderr = String::from_utf8_lossy(&commit_out.stderr)
+            .trim()
+            .to_owned();
+        let stdout = String::from_utf8_lossy(&commit_out.stdout)
+            .trim()
+            .to_owned();
+        return Err(
+            format!("failed to auto-commit worktree changes: {stderr} {stdout}")
+                .trim()
+                .to_owned(),
+        );
+    }
+    Ok(true)
+}
+
 /// 将受管 Worktree 的提交合并回原仓库目标分支。
 /// - 修改任何工作树之前，先核验主仓库无进行中的 Git 操作（merge/rebase/cherry-pick/revert）、
 ///   未处于 detached HEAD、工作区干净，且当前分支与记录的 `target_branch` 一致；
@@ -1558,82 +1730,7 @@ pub fn merge_managed_worktree_with_title(
         );
     }
 
-    // If worktree still has uncommitted changes from an accepted task, auto-commit them safely inside the worktree.
-    let wt_dirty = deadline
-        .cmd(
-            &wt.worktree_dir,
-            &["status", "--porcelain=v1", "-z", "-uall"],
-        )
-        .map_err(|e| format!("failed to inspect worktree status: {e}"))?;
-    if !wt_dirty.status.success() {
-        return Err("failed to inspect worktree status".to_owned());
-    }
-    if !wt_dirty.stdout.is_empty() {
-        let dirty_paths = parse_porcelain_paths(&wt_dirty.stdout);
-        let sensitive: Vec<String> = dirty_paths
-            .iter()
-            .filter(|p| is_sensitive_repo_path(p))
-            .cloned()
-            .collect();
-        if !sensitive.is_empty() {
-            return Err(format!(
-                "refusing to auto-commit sensitive paths in worktree: {}",
-                sensitive.join(", ")
-            ));
-        }
-
-        let add_out = deadline
-            .cmd(&wt.worktree_dir, &["add", "-A"])
-            .map_err(|e| format!("failed to stage worktree changes: {e}"))?;
-        if !add_out.status.success() {
-            let stderr = String::from_utf8_lossy(&add_out.stderr).trim().to_owned();
-            return Err(format!("failed to stage worktree changes: {stderr}"));
-        }
-
-        let clean_title = task_title
-            .map(|t| {
-                t.replace(['\r', '\n'], " ")
-                    .trim()
-                    .chars()
-                    .take(72)
-                    .collect::<String>()
-            })
-            .filter(|t| !t.is_empty());
-        let commit_msg = match clean_title {
-            Some(title) => format!("chore(muselink): {title}"),
-            None => "chore(muselink): commit accepted task changes".to_owned(),
-        };
-        let commit_out = deadline
-            .cmd(
-                &wt.worktree_dir,
-                &[
-                    "-c",
-                    "user.name=MuseLink",
-                    "-c",
-                    "user.email=muselink@local",
-                    "-c",
-                    "commit.gpgsign=false",
-                    "commit",
-                    "--no-verify",
-                    "-m",
-                    &commit_msg,
-                ],
-            )
-            .map_err(|e| format!("failed to commit worktree changes: {e}"))?;
-        if !commit_out.status.success() {
-            let stderr = String::from_utf8_lossy(&commit_out.stderr)
-                .trim()
-                .to_owned();
-            let stdout = String::from_utf8_lossy(&commit_out.stdout)
-                .trim()
-                .to_owned();
-            return Err(
-                format!("failed to auto-commit worktree changes: {stderr} {stdout}")
-                    .trim()
-                    .to_owned(),
-            );
-        }
-    }
+    commit_managed_worktree_changes(deadline, wt, task_title, None)?;
 
     let branch_ref = format!("refs/heads/{}", wt.branch);
     let task_tip_oid = deadline

@@ -470,10 +470,59 @@ pub(crate) fn diagnose_unclaimed_zero_exit(
     )
 }
 
+fn looks_like_codex_windows_provisioning_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("app runtime provisioning service is unavailable")
+        || lower.contains("refusing helper fallback")
+}
+
+fn looks_like_linked_worktree_git_lock_denied(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.to_ascii_lowercase().replace('\\', "/");
+        line.contains(".git/worktrees/")
+            && line.contains("/index.lock")
+            && [
+                "permission denied",
+                "access is denied",
+                "unable to create",
+                "拒绝访问", // i18n-allow: literal Windows stderr pattern
+            ]
+            .iter()
+            .any(|s| line.contains(s))
+    })
+}
+
+fn codex_sandbox_diagnosis(tool: LocalCliTool, tail: Option<&str>) -> Option<String> {
+    if tool != LocalCliTool::Codex {
+        return None;
+    }
+    let text = tail?;
+    if looks_like_codex_windows_provisioning_error(text) {
+        Some(msg(
+            "Windows 上的 Codex 沙箱运行时服务不可用。请升级 Codex 或检查其 Windows 沙箱配置（如 prefer_mxc）。无需更改 MuseLink 目录权限。",
+            "The Codex sandbox runtime service is unavailable on Windows. Update Codex or check its Windows sandbox settings (prefer_mxc). MuseLink folder permissions do not need to change.",
+            "Windows の Codex サンドボックスのランタイムサービスが利用できません。Codex を更新するか、Windows サンドボックス設定（prefer_mxc など）を確認してください。MuseLink のフォルダー権限の変更は不要です。",
+            "Windows에서 Codex 샌드박스 런타임 서비스를 사용할 수 없습니다. Codex를 업데이트하거나 Windows 샌드박스 설정(prefer_mxc 등)을 확인하세요. MuseLink 폴더 권한은 변경할 필요가 없습니다.",
+        ))
+    } else if looks_like_linked_worktree_git_lock_denied(text) {
+        Some(msg(
+            "受限沙箱阻止了对主仓 .git/worktrees/ 元数据的写入，代码修改仍可保留。请勿放宽 .git 权限或释放任务。保留已验证的修改，直接调用 muselink_submit_result。MuseLink 会独立采集证据，校验通过后在任务分支本地提交。",
+            "The sandbox blocked writes to the main repository’s .git/worktrees/ metadata. Keep verified edits and call muselink_submit_result without releasing the task or changing .git permissions. MuseLink independently checks the evidence and commits locally on the task branch if safe.",
+            "サンドボックスがメインリポジトリの .git/worktrees/ メタデータへの書き込みを拒否しました。権限を広げたりタスクを解放したりせず、検証済みの変更を残して muselink_submit_result を呼び出してください。MuseLink が独自に検証し、安全な場合にタスクブランチにローカルコミットします。",
+            "샌드박스가 기본 저장소의 .git/worktrees/ 메타데이터 쓰기를 차단했습니다. 권한을 확대하거나 작업을 해제하지 말고 검증된 변경 사항을 유지한 채 muselink_submit_result를 호출하세요. MuseLink가 독립적으로 검증한 후 안전하면 작업 브랜치에 로컬 커밋합니다.",
+        ))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn diagnose_claimed_stalled_zero_exit(
     tool: LocalCliTool,
     output_tail: Option<&str>,
 ) -> Option<String> {
+    if let Some(reason) = codex_sandbox_diagnosis(tool, output_tail) {
+        return Some(reason);
+    }
     if tool == LocalCliTool::Antigravity && looks_like_agy_headless_soft_deny(output_tail) {
         return Some(diagnose_agy_soft_deny(output_tail));
     }
@@ -487,6 +536,11 @@ pub(crate) fn diagnose_cli_exit_error(
     output_tail: Option<&str>,
     stderr_tail: Option<&str>,
 ) -> String {
+    if let Some(reason) = codex_sandbox_diagnosis(tool, stderr_tail)
+        .or_else(|| codex_sandbox_diagnosis(tool, output_tail))
+    {
+        return reason;
+    }
     if tool == LocalCliTool::Antigravity {
         if looks_like_agy_auth_required(stderr_tail) {
             return agy_auth_required_message();
@@ -1039,6 +1093,58 @@ pub(crate) fn resolve_claude_plugin_env(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase1_codex_windows_sandbox_diagnostics() {
+        use crate::profile::{Language::*, current_language, set_current_language};
+        let original = current_language();
+        for (input, marker) in [
+            (
+                "app runtime provisioning service is unavailable",
+                "prefer_mxc",
+            ),
+            ("refusing helper fallback", "prefer_mxc"),
+            (
+                r"fatal: Unable to create 'D:\repo\.git\worktrees\t1\index.lock': Permission denied",
+                "muselink_submit_result",
+            ),
+            (
+                ".git/worktrees/t1/index.lock: Permission denied",
+                "muselink_submit_result",
+            ),
+        ] {
+            let mut translations = HashSet::new();
+            for lang in [Chinese, English, Japanese, Korean] {
+                set_current_language(lang);
+                let diagnostic = diagnose_cli_exit_error(
+                    LocalCliTool::Codex,
+                    Some(1),
+                    Duration::ZERO,
+                    None,
+                    Some(input),
+                );
+                assert!(diagnostic.contains(marker));
+                translations.insert(diagnostic.clone());
+                assert_eq!(
+                    diagnose_claimed_stalled_zero_exit(LocalCliTool::Codex, Some(input)),
+                    Some(diagnostic)
+                );
+                assert_eq!(
+                    diagnose_claimed_stalled_zero_exit(LocalCliTool::Claude, Some(input)),
+                    None
+                );
+            }
+            assert_eq!(translations.len(), 4);
+        }
+        set_current_language(original);
+        for ordinary in [
+            ".git/index.lock: Permission denied",
+            ".git/worktrees/foo/index.lock",
+            "unable to create src/index.lock",
+        ] {
+            assert!(!looks_like_linked_worktree_git_lock_denied(ordinary));
+        }
+    }
 
     #[test]
     fn strip_jsonc_preserves_strings_and_removes_comments_and_trailing_commas() {

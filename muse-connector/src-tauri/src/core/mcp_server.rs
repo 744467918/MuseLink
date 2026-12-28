@@ -1153,7 +1153,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "muselink_submit_result",
-            "description": "Submit structured work results, verification command exit codes, and checklist statuses. Commit code changes inside effective_cwd before submitting when using a managed worktree. MuseLink independently computes Git diff evidence and drift warnings.",
+            "description": "Submit structured work results, verification command exit codes, and checklist statuses. If a managed worktree sandbox blocks git commit (.git/worktrees/.../index.lock), do not release the task. Keep verified uncommitted changes and call muselink_submit_result directly. MuseLink independently collects Git evidence and checks scope, sensitive paths and drift before committing locally on the task branch when safe. No merge or push.",
             "inputSchema": {
                 "type": "object",
                 "required": ["task_id", "worker_id", "summary"],
@@ -1698,6 +1698,29 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase1_submit_result_contract_and_tool_count() {
+        let defs = tool_definitions();
+        let tools = defs.as_array().unwrap();
+        assert_eq!(tools.len(), 11);
+        let desc = tools
+            .iter()
+            .find(|t| t["name"] == "muselink_submit_result")
+            .unwrap()["description"]
+            .as_str()
+            .unwrap();
+        for phrase in [
+            "managed worktree",
+            "index.lock",
+            "do not release",
+            "uncommitted changes",
+            "task branch",
+            "No merge or push",
+        ] {
+            assert!(desc.contains(phrase));
+        }
     }
 
     #[test]

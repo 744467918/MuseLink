@@ -391,6 +391,7 @@ impl AgentTaskRuntime {
             clarifications: vec![],
             assistant_advices: vec![],
             inherited_out_of_scope: vec![],
+            advice_eval_count: 0,
             auto_continue_count: 0,
             managed_cli_session: false,
             managed_cli_tool: None,
