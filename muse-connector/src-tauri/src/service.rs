@@ -30,6 +30,9 @@ use crate::core::{
     remote_approval::{
         IssuedPairingCode, RemoteApprovalMode, RemoteApprovalRuntime, RemoteApprovalSnapshot,
     },
+    scheduled_grants::{
+        ScheduledGrantDraft, ScheduledGrantRuntime, ScheduledGrantView, ScheduledGrantsSnapshot,
+    },
     search::{SearchRequest, SearchResponse},
     token,
     tunnel_switch::{
@@ -127,6 +130,7 @@ pub struct Snapshot {
     pub pending_connection_switch: Option<ConnectionSwitchView>,
     pub exec_sessions: Vec<SessionGrantView>,
     pub timed_grants: Vec<TimedGrantView>,
+    pub scheduled_grants: ScheduledGrantsSnapshot,
     pub recent_execs: Vec<RecentExecView>,
     pub agent_tasks: AgentTasksSnapshot,
     pub cli_runner: CliRunnerSnapshot,
@@ -200,6 +204,7 @@ pub struct ServiceController {
     pub logs: Arc<Audit>,
     access: Arc<AccessRuntime>,
     exec: Arc<ExecRuntime>,
+    schedules: std::sync::OnceLock<Arc<ScheduledGrantRuntime>>,
     agent_tasks: Arc<AgentTaskRuntime>,
     cli_runner: Arc<CliRunner>,
     local_mcp: LocalMcpState,
@@ -501,6 +506,7 @@ impl ServiceController {
             logs,
             access,
             exec,
+            schedules: Default::default(),
             agent_tasks,
             cli_runner,
             local_mcp,
@@ -541,6 +547,35 @@ impl ServiceController {
             auto_dispatch_running: AtomicBool::new(false),
             auto_dispatch_dirty: AtomicBool::new(false),
         });
+        let weak = Arc::downgrade(&controller);
+        let schedules = ScheduledGrantRuntime::open(
+            &controller.profile.home,
+            controller.desktop_state().scheduled_grants_min_revision,
+            controller.exec.clone(),
+            Box::new(move |revision| {
+                let Some(ctrl) = weak.upgrade() else {
+                    return false;
+                };
+                let saved = ctrl
+                    .update_desktop(|state| {
+                        if state.scheduled_grants_min_revision >= revision {
+                            return Ok(false);
+                        }
+                        state.scheduled_grants_min_revision = revision;
+                        Ok(true)
+                    })
+                    .is_ok();
+                if !saved {
+                    ctrl.logs
+                        .runtime_entry("warning", "schedule_anchor_write_failed");
+                }
+                saved
+            }),
+        );
+        if let Some(alert) = &schedules.snapshot().tampered_alert {
+            controller.logs.runtime_entry("warning", alert);
+        }
+        let _ = controller.schedules.set(schedules);
         controller
             .api
             .attach_device_names(Arc::downgrade(&controller));
@@ -683,6 +718,36 @@ impl ServiceController {
                 }));
         }
         controller
+    }
+    pub(crate) fn schedules(&self) -> &ScheduledGrantRuntime {
+        self.schedules.get().expect("schedules initialized")
+    }
+    pub(crate) async fn upsert_scheduled_grant(
+        &self,
+        input: ScheduledGrantDraft,
+    ) -> Result<ScheduledGrantView, String> {
+        self.schedules().upsert(input).await
+    }
+    pub(crate) async fn set_scheduled_grant_status(
+        &self,
+        rule_id: String,
+        enabled: bool,
+    ) -> Result<ScheduledGrantView, String> {
+        self.schedules().status(rule_id, enabled).await
+    }
+    pub(crate) async fn skip_next_scheduled_grant(
+        &self,
+        rule_id: String,
+    ) -> Result<ScheduledGrantView, String> {
+        self.schedules().skip_next(rule_id).await
+    }
+    pub(crate) async fn delete_scheduled_grant(&self, rule_id: String) -> Result<bool, String> {
+        self.schedules().delete(rule_id).await
+    }
+    pub(crate) async fn reset_tampered_scheduled_grants(
+        &self,
+    ) -> Result<ScheduledGrantsSnapshot, String> {
+        self.schedules().reset().await
     }
     pub fn snapshot(&self) -> Snapshot {
         // Gather slow/external diagnostics (SCM, disk stats, PATH tool checks)
@@ -855,6 +920,7 @@ impl ServiceController {
             pending_connection_switch,
             exec_sessions: views.sessions,
             timed_grants: views.timed_grants,
+            scheduled_grants: self.schedules().snapshot(),
             recent_execs: views.recent_execs,
             agent_tasks: self.agent_tasks.snapshot(),
             cli_runner: CliRunnerSnapshot {
@@ -2190,6 +2256,13 @@ impl ServiceController {
             effective_https_port: observation.effective_https_port,
             relocated_from: observation.relocated_from,
         };
+        self.schedules().connection(
+            next.enabled
+                && api_up
+                && matches!(next.health, Health::Up | Health::Degraded)
+                && !self.maintenance.load(Ordering::Acquire)
+                && !self.exiting.load(Ordering::Acquire),
+        );
         let mut log_note = None;
         let mut sync_warn = None;
         self.status.send_modify(|previous| {
@@ -2630,6 +2703,7 @@ impl ServiceController {
         }
     }
     async fn stop_api(&self, runtime: &mut Runtime) {
+        self.schedules().connection(false);
         if let Some(tx) = runtime.shutdown.take() {
             let _ = tx.send(true);
         }
@@ -2644,6 +2718,7 @@ impl ServiceController {
         }
     }
     async fn stop_locked(&self, runtime: &mut Runtime) -> Result<(), String> {
+        self.schedules().connection(false);
         self.access.cancel_search();
         self.exec.abort_all(&msg(
             "连接已暂停",
@@ -2733,6 +2808,7 @@ impl ServiceController {
             self.start_locked(&mut runtime).await?;
         } else {
             // 即便磁盘失败也先停止服务，界面明确提示暂停偏好未保存。
+            self.schedules().connection(false);
             let save = {
                 let _writer = self.desktop_save_lock.lock().unwrap();
                 let mut next = self.desktop_state();
@@ -4667,6 +4743,9 @@ impl ServiceController {
             }
             Ok(true)
         })?;
+        if should_pause {
+            self.schedules().connection(false);
+        }
         self.api.set_legacy_api_enabled(false);
         self.logs.runtime_entry(
             "info",
@@ -5171,6 +5250,7 @@ impl ServiceController {
     }
 
     pub async fn shutdown(&self) {
+        self.schedules().connection(false);
         self.connection_switch
             .abort_pending("service shutting down");
         self.stop_local_mcp().await;
@@ -5206,11 +5286,18 @@ impl ServiceController {
         tauri::async_runtime::spawn_blocking(move || access.prewarm_search());
     }
     pub async fn suspend_for_update(&self) -> Result<(), String> {
+        self.maintenance.store(true, Ordering::Release);
+        self.schedules().connection(false);
+        self.exec.revoke_timed_grants(
+            TimedRevokeTarget::All,
+            false,
+            false,
+            ApprovalActor::LocalDesktop,
+        );
         self.connection_switch.abort_pending("suspended for update");
         self.stop_local_mcp().await;
         {
             let mut runtime = self.runtime.lock().await;
-            self.maintenance.store(true, Ordering::Relaxed);
             if let Err(error) = self.stop_locked(&mut runtime).await {
                 self.maintenance.store(false, Ordering::Relaxed);
                 return Err(error);
@@ -7184,6 +7271,104 @@ mod tests {
         drop(controller);
         std::fs::remove_dir_all(clean_home).unwrap();
     }
+    #[tokio::test]
+    async fn phase2_10_stop_maintenance_exec_off_revoke_and_preserve_rules() {
+        use crate::core::{agent_tokens::AgentTokenScopes, scheduled_grants::SchedulePattern};
+        let profile = profile();
+        profile.initialize_development().unwrap();
+        let home = profile.home.clone();
+        let controller = ServiceController::open_inner(profile.clone(), Some(0));
+        controller
+            .save_file_access(AccessPolicy {
+                mode: ScopeMode::Folders,
+                roots: [("work".into(), home.join("files"))].into(),
+                read: GrantScope::Folders,
+                write: GrantScope::Folders,
+                search: GrantScope::Folders,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        controller.set_exec_enabled(true).await.unwrap();
+        let id = controller
+            .create_agent_token(AgentTokenDraft {
+                note: "scheduled".into(),
+                scopes: AgentTokenScopes {
+                    search: true,
+                    read: true,
+                    write: true,
+                    exec: true,
+                    agent_tasks: false,
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .token
+            .id;
+        let v = controller
+            .upsert_scheduled_grant(ScheduledGrantDraft {
+                id: None,
+                label: None,
+                token_id: id.clone(),
+                tier: TimedGrantTier::Sandbox,
+                pattern: SchedulePattern::Once {
+                    start_at_ms: chrono::Utc::now().timestamp_millis() + 600000,
+                    duration_sec: 600,
+                },
+                mute_pre_alert: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            profile
+                .load_desktop()
+                .unwrap()
+                .scheduled_grants_min_revision,
+            1
+        );
+        let activate = || {
+            controller.exec.activate_scheduled_grant(
+                &v.id,
+                &id,
+                v.tier,
+                600,
+                &controller.exec.schedule_scope(&id).unwrap(),
+                chrono::Utc::now().timestamp_millis(),
+            )
+        };
+        assert!(activate().is_err());
+        controller.toggle(true).await.unwrap();
+        for step in 0..3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            activate().unwrap();
+            assert_eq!(controller.exec.active_timed_grants().len(), 1);
+            match step {
+                0 => {
+                    controller.toggle(false).await.unwrap();
+                }
+                1 => controller.suspend_for_update().await.unwrap(),
+                _ => controller.set_exec_enabled(false).await.unwrap(),
+            }
+            assert!(controller.exec.active_timed_grants().is_empty());
+            assert!(activate().is_err());
+            assert_eq!(
+                controller.snapshot().scheduled_grants.rules,
+                vec![v.clone()]
+            );
+            match step {
+                0 => {
+                    controller.toggle(true).await.unwrap();
+                }
+                1 => controller.resume_after_update_failure().await,
+                _ => {}
+            }
+        }
+        controller.shutdown().await;
+        drop(controller);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     #[tokio::test]
     async fn failed_installer_can_restore_the_persisted_connection_intent() {
         let profile = profile();

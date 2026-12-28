@@ -23,6 +23,7 @@ pub mod path_guard;
 pub(crate) mod remote_approval;
 pub(crate) mod remote_approval_api;
 pub(crate) mod sandbox;
+pub(crate) mod scheduled_grants;
 pub mod search;
 #[cfg(target_os = "macos")]
 mod spotlight;

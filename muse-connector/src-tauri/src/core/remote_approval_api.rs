@@ -55,6 +55,15 @@ pub(crate) fn router(state: ApiState) -> Router {
             "/api/task-approvals/{id}/decide",
             post(api_decide_task_approval),
         )
+        .route(
+            "/api/scheduled-grants/{id}/skip-next",
+            post(api_schedule_skip),
+        )
+        .route("/api/scheduled-grants/{id}/pause", post(api_schedule_pause))
+        .route(
+            "/api/scheduled-grants/emergency-stop",
+            post(api_schedule_stop),
+        )
         .route("/api/timed-grants", post(api_grant_timed))
         .route("/api/timed-grants/revoke", post(api_revoke_timed))
         .route("/api/sessions/revoke", post(api_revoke_sessions))
@@ -309,6 +318,7 @@ fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice
         exposure_channel,
         exec_enabled,
         views,
+        scheduled,
         tokens,
     ) = {
         let mut rev_guard = state
@@ -383,6 +393,11 @@ fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice
             exposure_channel,
             exec_enabled,
             views,
+            state
+                .exec()
+                .and_then(|e| e.scheduled_grants())
+                .map(|rt| rt.snapshot())
+                .unwrap_or_default(),
             tokens,
         )
     };
@@ -417,6 +432,8 @@ fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice
         "awaiting_muse_handoffs": awaiting_muse_handoffs,
         "recent_muse_results": recent_muse_results,
         "timed_grants": views.timed_grants,
+        "scheduled_grants":scheduled.rules,
+        "upcoming_alerts":scheduled.upcoming_alerts,
         "sessions": views.sessions,
         "tokens": tokens,
         "recent_execs": views.recent_execs,
@@ -986,6 +1003,88 @@ struct TimedGrantRequest {
     confirmed: bool,
     #[serde(default)]
     pin: Option<String>,
+}
+
+// Only loss-of-authority operations are representable on this surface.
+enum ScheduleStop {
+    Skip(String),
+    Pause(String),
+    All,
+}
+async fn api_schedule_skip(
+    State(state): State<ApiState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    schedule_stop(state, req, ScheduleStop::Skip(id)).await
+}
+async fn api_schedule_pause(
+    State(state): State<ApiState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    schedule_stop(state, req, ScheduleStop::Pause(id)).await
+}
+async fn api_schedule_stop(State(state): State<ApiState>, req: Request) -> Response {
+    schedule_stop(state, req, ScheduleStop::All).await
+}
+async fn schedule_stop(state: ApiState, req: Request, action: ScheduleStop) -> Response {
+    let (parts, body) = req.into_parts();
+    let device = match authenticate_mutation(&state, &parts.headers) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    let Some(rt) = state.exec().and_then(|e| e.scheduled_grants()) else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error":"schedule_unavailable"}),
+        );
+    };
+    let result = match action {
+        ScheduleStop::Skip(id) => rt.skip_next(id).await.map(|v| json!({"ok":true,"rule":v})),
+        ScheduleStop::Pause(id) => rt
+            .status(id, false)
+            .await
+            .map(|v| json!({"ok":true,"rule":v})),
+        ScheduleStop::All => {
+            #[derive(Default, Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Emergency {
+                #[serde(default)]
+                abort_running: bool,
+            }
+            let Ok(bytes) = to_bytes(body, MAX_JSON_BODY).await else {
+                return json_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({"error":"payload_too_large"}),
+                );
+            };
+            let payload = if bytes.is_empty() {
+                Emergency::default()
+            } else if let Ok(p) = serde_json::from_slice(&bytes) {
+                p
+            } else {
+                return json_response(StatusCode::BAD_REQUEST, json!({"error":"invalid_json"}));
+            };
+            rt.emergency_stop(payload.abort_running)
+                .await
+                .map(|_| json!({"ok":true}))
+        }
+    };
+    let (status, response) = match result {
+        Ok(v) => (StatusCode::OK, v),
+        Err(reason) => (StatusCode::CONFLICT, json!({"error":reason})),
+    };
+    record_audit(
+        &state,
+        "POST",
+        "/approval/api/scheduled-grants",
+        true,
+        Some(parts.uri.path().to_owned()),
+        status.as_u16(),
+        Some(format!("remote_web:{}:{}", device.device_id, device.label)),
+    );
+    json_response(status, response)
 }
 
 async fn api_grant_timed(State(state): State<ApiState>, req: Request) -> Response {

@@ -373,6 +373,48 @@ fn focus_main_window(app: &AppHandle) {
     }
 }
 
+pub(crate) const SCHEDULE_NOTIFICATION_ID: i32 = 2005;
+pub(crate) fn send_schedule_alert(
+    app: &AppHandle,
+    alert: &crate::core::scheduled_grants::UpcomingAlert,
+) {
+    let title = crate::profile::msg(
+        "预约放行即将开始",
+        "Scheduled grant starting soon",
+        "予約許可がまもなく開始されます",
+        "예약 허용이 곧 시작됩니다",
+    );
+    let body = if alert.starts_in_sec >= 60 {
+        let mins = alert.starts_in_sec.div_ceil(60);
+        crate::profile::msgf(
+            "{} 将在约 {} 分钟后自动放行",
+            "Automatic approval for {} starts in about {} min",
+            "{} の自動許可は約 {} 分後に開始します",
+            "{} 자동 허용이 약 {}분 후 시작됩니다",
+            &[&alert.token_label, &mins],
+        )
+    } else {
+        crate::profile::msgf(
+            "{} 将在 {} 秒后自动放行",
+            "Automatic approval for {} starts in {} seconds",
+            "{} の自動許可は {} 秒後に開始します",
+            "{} 자동 허용이 {}초 후 시작됩니다",
+            &[&alert.token_label, &alert.starts_in_sec],
+        )
+    };
+    send(
+        app,
+        NotificationPayload {
+            id: SCHEDULE_NOTIFICATION_ID,
+            title,
+            body,
+            avatar: NotificationAvatar::MuseLink,
+            long_duration: false,
+            action: NotificationAction::FocusMain,
+        },
+    );
+}
+
 pub(crate) fn send(app: &AppHandle, payload: NotificationPayload) {
     #[cfg(windows)]
     {

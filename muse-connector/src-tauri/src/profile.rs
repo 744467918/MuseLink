@@ -452,6 +452,8 @@ pub struct SearchBackendSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopState {
+    #[serde(default)]
+    pub scheduled_grants_min_revision: u64,
     pub schema_version: u32,
     pub desired_enabled: bool,
     pub provider: ProviderSettings,
@@ -517,6 +519,7 @@ impl DesktopState {
 impl Default for DesktopState {
     fn default() -> Self {
         Self {
+            scheduled_grants_min_revision: 0,
             schema_version: 1,
             desired_enabled: false,
             provider: ProviderSettings::default(),

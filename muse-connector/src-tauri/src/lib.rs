@@ -880,6 +880,41 @@ fn clear_remote_approval_pin(state: tauri::State<'_, Services>) -> Result<(), St
     state.clear_remote_approval_pin()
 }
 #[tauri::command]
+async fn upsert_scheduled_grant(
+    input: core::scheduled_grants::ScheduledGrantDraft,
+    state: tauri::State<'_, Services>,
+) -> Result<core::scheduled_grants::ScheduledGrantView, String> {
+    state.upsert_scheduled_grant(input).await
+}
+#[tauri::command]
+async fn set_scheduled_grant_status(
+    rule_id: String,
+    enabled: bool,
+    state: tauri::State<'_, Services>,
+) -> Result<core::scheduled_grants::ScheduledGrantView, String> {
+    state.set_scheduled_grant_status(rule_id, enabled).await
+}
+#[tauri::command]
+async fn skip_next_scheduled_grant(
+    rule_id: String,
+    state: tauri::State<'_, Services>,
+) -> Result<core::scheduled_grants::ScheduledGrantView, String> {
+    state.skip_next_scheduled_grant(rule_id).await
+}
+#[tauri::command]
+async fn delete_scheduled_grant(
+    rule_id: String,
+    state: tauri::State<'_, Services>,
+) -> Result<bool, String> {
+    state.delete_scheduled_grant(rule_id).await
+}
+#[tauri::command]
+async fn reset_tampered_scheduled_grants(
+    state: tauri::State<'_, Services>,
+) -> Result<core::scheduled_grants::ScheduledGrantsSnapshot, String> {
+    state.reset_tampered_scheduled_grants().await
+}
+#[tauri::command]
 async fn grant_timed_auto_approve(
     expected: core::exec_runtime::GrantExpectation,
     token_id: String,
@@ -3097,6 +3132,10 @@ pub fn run() {
         })
         .setup(move |app| {
             notifications::init(&startup.profile);
+            let handle = app.handle().clone();
+            startup.schedules().attach_alert(Box::new(move |alert| {
+                notifications::send_schedule_alert(&handle, alert);
+            }));
             app.manage(startup.clone());
             app.manage(updater::UpdaterRuntime::default());
             let last_notified_task_id: Arc<std::sync::Mutex<Option<String>>> =
@@ -3113,7 +3152,11 @@ pub fn run() {
                     let notif_id = performed.notification().map(|n| n.id());
                     if matches!(
                         notif_id,
-                        Some(APPROVAL_NOTIFICATION_ID | SWITCH_NOTIFICATION_ID)
+                        Some(
+                            APPROVAL_NOTIFICATION_ID
+                                | SWITCH_NOTIFICATION_ID
+                                | notifications::SCHEDULE_NOTIFICATION_ID
+                        )
                     ) {
                         notifications::dispatch_action(
                             &handle,
@@ -3538,6 +3581,11 @@ pub fn run() {
             revoke_all_remote_approval_devices,
             set_remote_approval_pin,
             clear_remote_approval_pin,
+            upsert_scheduled_grant,
+            set_scheduled_grant_status,
+            skip_next_scheduled_grant,
+            delete_scheduled_grant,
+            reset_tampered_scheduled_grants,
             grant_timed_auto_approve,
             grant_timed_auto_approve_batch,
             revoke_timed_auto_approve,

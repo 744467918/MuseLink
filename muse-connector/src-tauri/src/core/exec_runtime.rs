@@ -21,6 +21,7 @@ use super::exec_policy::{
     evaluate_in_workspace, validate_request,
 };
 use super::sandbox::{self, SandboxBackend};
+use super::scheduled_grants::ScheduledGrantRuntime;
 use super::token;
 
 const MAX_PENDING_APPROVALS: usize = 24;
@@ -286,6 +287,8 @@ pub struct RunningJobView {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct TimedGrantView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule_rule_id: Option<String>,
     pub grant_id: String,
     pub token_id: String,
     pub token_label: String,
@@ -452,6 +455,9 @@ struct SessionEntry {
 }
 
 struct TimedGrantEntry {
+    schedule_rule_id: Option<String>,
+    executed_job_count: u64,
+    scheduled_start_ms: i64,
     grant_id: String,
     token_id: String,
     token_label: String,
@@ -490,6 +496,9 @@ impl TimedGrantEntry {
 }
 
 struct ExpiredTimedGrantAudit {
+    schedule_rule_id: Option<String>,
+    executed_job_count: u64,
+    scheduled_start_ms: i64,
     grant_id: String,
     token_id: String,
     token_label: String,
@@ -661,6 +670,9 @@ impl State {
             if let Some(entry) = self.timed_grants.remove(&key) {
                 changed = true;
                 expired_timed_grants.push(ExpiredTimedGrantAudit {
+                    schedule_rule_id: entry.schedule_rule_id,
+                    executed_job_count: entry.executed_job_count,
+                    scheduled_start_ms: entry.scheduled_start_ms,
                     grant_id: entry.grant_id,
                     token_id: entry.token_id,
                     token_label: entry.token_label,
@@ -755,6 +767,7 @@ struct CapabilityState {
 }
 
 pub(crate) struct ExecRuntime {
+    schedules: OnceLock<Weak<ScheduledGrantRuntime>>,
     // Serialize desktop PIN changes with the mandatory check for extended
     // remote Full grants. Never take this gate from inside the job state lock.
     pub(crate) remote_pin_gate: Mutex<()>,
@@ -865,6 +878,7 @@ impl ExecRuntime {
         // 保留用户已保存的开启偏好：沙箱不可用时 effective_enabled 严格返回 false（fail-closed），
         // 待重新检测或重启沙箱可用后按原设置平滑恢复，不中断用户体验。
         Arc::new(Self {
+            schedules: OnceLock::new(),
             run_id: token::generate(),
             remote_pin_gate: Mutex::new(()),
             access,
@@ -886,6 +900,154 @@ impl ExecRuntime {
             events_tx,
             expiry_watcher: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn attach_schedules(&self, rt: Weak<ScheduledGrantRuntime>) {
+        let _ = self.schedules.set(rt);
+    }
+
+    pub(crate) fn scheduled_grants(&self) -> Option<Arc<ScheduledGrantRuntime>> {
+        self.schedules.get().and_then(Weak::upgrade)
+    }
+
+    pub(crate) fn schedule_scope(&self, id: &str) -> Option<String> {
+        self.access.exec_scope_fingerprint(id)
+    }
+
+    pub(crate) fn schedule_label(&self, id: &str) -> String {
+        self.access
+            .principal_by_id(id)
+            .map(|p| p.display_label())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn schedule_audit(&self, summary: &str, warning: bool) {
+        self.audit_exec(
+            "system",
+            "/internal/scheduled-grants",
+            "",
+            "",
+            summary,
+            if warning { 409 } else { 200 },
+            None,
+            None,
+            Some(if warning { "warning" } else { "scheduler" }),
+        );
+    }
+
+    fn window_finished(&self, entry: &TimedGrantEntry) {
+        if let Some(id) = &entry.schedule_rule_id
+            && let Some(rt) = self.scheduled_grants()
+        {
+            rt.on_window_finished(
+                id.clone(),
+                entry.executed_job_count,
+                entry.scheduled_start_ms,
+            );
+        }
+    }
+
+    pub(crate) fn prune_scheduled(&self, instant: Instant, wall: i64) {
+        let outcome = {
+            let mut state = self.state.lock().unwrap();
+            if !state
+                .timed_grants
+                .values()
+                .any(|g| g.schedule_rule_id.is_some())
+            {
+                return;
+            }
+            state.prune_at(instant, wall.max(0) as u64)
+        };
+        self.finish_prune(outcome);
+    }
+
+    pub(crate) fn revoke_scheduled(self: &Arc<Self>, rule: Option<&str>, abort: bool) {
+        let ids = self
+            .state
+            .lock()
+            .unwrap()
+            .timed_grants
+            .values()
+            .filter(|g| {
+                g.schedule_rule_id
+                    .as_deref()
+                    .is_some_and(|id| rule.is_none_or(|target| target == id))
+            })
+            .map(|g| g.grant_id.clone())
+            .collect::<Vec<_>>();
+        if !ids.is_empty() {
+            self.revoke_timed_grants(
+                TimedRevokeTarget::Selected(&ids),
+                abort,
+                false,
+                ApprovalActor::LocalDesktop,
+            );
+        }
+    }
+
+    pub(crate) fn activate_scheduled_grant(
+        self: &Arc<Self>,
+        rule_id: &str,
+        token_id: &str,
+        tier: TimedGrantTier,
+        duration_sec: u64,
+        expected: &str,
+        start_ms: i64,
+    ) -> Result<(), &'static str> {
+        let rt = self.scheduled_grants().ok_or("offline")?;
+        let guard = self.access.legacy_requests.read().unwrap();
+        if self.schedule_scope(token_id).as_deref() != Some(expected) {
+            return Err("scope_changed");
+        }
+        let token_label = self.schedule_label(token_id);
+        let grant_id = format!("tmg_{}", &token::generate()[..16]);
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        let wall = now_epoch_ms();
+        let end = start_ms as u64 + duration_sec * 1000;
+        let outcome = state.prune_at(now, wall);
+        let result = if !self.is_enabled() || !rt.allows(start_ms) {
+            Err("offline")
+        } else if wall < start_ms as u64 || wall >= end || wall - start_ms as u64 > 60000 {
+            Err("late")
+        } else if state.timed_grants.contains_key(token_id)
+            || (tier == TimedGrantTier::Full
+                && state
+                    .timed_grants
+                    .values()
+                    .any(|g| g.tier == TimedGrantTier::Full))
+        {
+            Err("active_grant_conflict")
+        } else {
+            state.timed_grants.insert(
+                token_id.to_owned(),
+                TimedGrantEntry {
+                    grant_id,
+                    token_id: token_id.to_owned(),
+                    token_label,
+                    scope_fingerprint: expected.to_owned(),
+                    tier,
+                    duration_sec,
+                    created_at: now_iso(),
+                    expires_at: now + Duration::from_millis(end - wall),
+                    expires_at_ms: end,
+                    granted_by: format!("scheduled:{rule_id}"),
+                    schedule_rule_id: Some(rule_id.to_owned()),
+                    executed_job_count: 0,
+                    scheduled_start_ms: start_ms,
+                },
+            );
+            Ok(())
+        };
+        drop(state);
+        drop(guard);
+        self.finish_prune(outcome);
+        if result.is_ok() {
+            self.schedule_expiry();
+            self.notify(ApprovalEvent::Updated);
+        }
+        result
     }
 
     fn clear_expiry_watcher(&self) {
@@ -1134,6 +1296,9 @@ impl ExecRuntime {
             prev
         };
         if backend != previous {
+            if let Some(rt) = self.scheduled_grants() {
+                rt.exec_changed();
+            }
             if backend == SandboxBackend::Unsupported {
                 self.abort_all("sandbox unavailable");
             } else {
@@ -1185,6 +1350,9 @@ impl ExecRuntime {
 
     pub(crate) fn set_enabled(&self, enabled: bool) {
         self.capability.write().unwrap().preferred_enabled = enabled;
+        if let Some(rt) = self.scheduled_grants() {
+            rt.exec_changed();
+        }
         if enabled {
             self.bump_external_event();
         } else {
@@ -1213,6 +1381,11 @@ impl ExecRuntime {
 
     fn record_expired_timed_grant_audits(&self, expired: Vec<ExpiredTimedGrantAudit>) {
         for item in expired {
+            if let Some(id) = item.schedule_rule_id
+                && let Some(rt) = self.scheduled_grants()
+            {
+                rt.on_window_finished(id, item.executed_job_count, item.scheduled_start_ms);
+            }
             self.audit_exec(
                 "system",
                 "/internal/timed-grant-expired",
@@ -1424,6 +1597,7 @@ impl ExecRuntime {
             .timed_grants
             .values()
             .map(|g| TimedGrantView {
+                schedule_rule_id: g.schedule_rule_id.clone(),
                 grant_id: g.grant_id.clone(),
                 token_id: g.token_id.clone(),
                 token_label: self
@@ -1599,26 +1773,27 @@ impl ExecRuntime {
                     .values()
                     .filter(|s| s.token_id == principal.token_id)
                     .count();
-                let old_grant_id = state
-                    .timed_grants
-                    .insert(
-                        principal.token_id.clone(),
-                        TimedGrantEntry {
-                            grant_id: grant_id.clone(),
-                            token_id: principal.token_id.clone(),
-                            token_label: token_label.clone(),
-                            scope_fingerprint: scope_fingerprint.clone(),
-                            tier,
-                            duration_sec,
-                            created_at: created_at.clone(),
-                            expires_at,
-                            expires_at_ms,
-                            granted_by: granted_by.clone(),
-                        },
-                    )
-                    .map(|old| old.grant_id);
+                let old_grant_id = state.timed_grants.insert(
+                    principal.token_id.clone(),
+                    TimedGrantEntry {
+                        schedule_rule_id: None,
+                        executed_job_count: 0,
+                        scheduled_start_ms: 0,
+                        grant_id: grant_id.clone(),
+                        token_id: principal.token_id.clone(),
+                        token_label: token_label.clone(),
+                        scope_fingerprint: scope_fingerprint.clone(),
+                        tier,
+                        duration_sec,
+                        created_at: created_at.clone(),
+                        expires_at,
+                        expires_at_ms,
+                        granted_by: granted_by.clone(),
+                    },
+                );
                 replacements.push(old_grant_id);
                 views.push(TimedGrantView {
+                    schedule_rule_id: None,
                     grant_id,
                     token_id: principal.token_id.clone(),
                     token_label,
@@ -1640,7 +1815,10 @@ impl ExecRuntime {
         self.record_expired_audits(outcome.expired_approvals);
         self.record_expired_timed_grant_audits(outcome.expired_timed_grants);
         for (view, replaced) in views.iter().zip(replacements) {
-            let summary = match replaced {
+            let summary = match replaced.map(|old| {
+                self.window_finished(&old);
+                old.grant_id
+            }) {
                 Some(old_id) => format!(
                     "timed_grant_enabled ({}, {}s, grant={}, replaced_grant={old_id})",
                     tier.as_str(),
@@ -1761,6 +1939,7 @@ impl ExecRuntime {
         self.record_expired_timed_grant_audits(outcome.expired_timed_grants);
         let actor_label = actor.audit_label();
         for entry in &removed {
+            self.window_finished(entry);
             let token_aborted = per_token_aborted.get(&entry.token_id).copied().unwrap_or(0);
             let token_sessions = per_token_sessions
                 .get(&entry.token_id)
@@ -1937,25 +2116,76 @@ impl ExecRuntime {
             authorized_workspace_for(&self.access, &principal, root, cwd)
                 .is_ok_and(|(path, _)| normalize_workspace_key(&path) == key)
         };
+        // Access writers hold legacy_requests exclusively. Snapshot identities
+        // before filesystem validation and only revoke the observed instances.
+        let (sessions, grants, jobs) = {
+            let state = self.state.lock().unwrap();
+            let sessions = state
+                .sessions
+                .iter()
+                .map(|(key, v)| (key.clone(), v.root.clone(), v.cwd.clone(), v.expires_at))
+                .collect::<Vec<_>>();
+            let grants = state
+                .timed_grants
+                .values()
+                .map(|g| {
+                    (
+                        g.token_id.clone(),
+                        g.grant_id.clone(),
+                        g.scope_fingerprint.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let jobs = state
+                .jobs
+                .values()
+                .filter(|j| !j.status.is_terminal())
+                .map(|j| {
+                    (
+                        j.id.clone(),
+                        j.token_id.clone(),
+                        j.root.clone(),
+                        j.cwd_rel.clone(),
+                        j.workspace_key.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            (sessions, grants, jobs)
+        };
+        let invalid_sessions = sessions
+            .into_iter()
+            .filter(|((tid, key), root, cwd, _)| !valid(tid, root, cwd, key))
+            .collect::<Vec<_>>();
+        let invalid_grants = grants
+            .into_iter()
+            .filter(|(tid, _, fp)| self.access.exec_scope_fingerprint(tid).as_ref() != Some(fp))
+            .collect::<Vec<_>>();
+        let invalid_jobs = jobs
+            .into_iter()
+            .filter(|(_, tid, root, cwd, key)| !valid(tid, root, cwd, key))
+            .map(|j| j.0)
+            .collect::<HashSet<_>>();
         let mut state = self.state.lock().unwrap();
         let had_approvals = !state.approvals.is_empty();
         let count = state.sessions.len();
-        state
-            .sessions
-            .retain(|(token_id, key), session| valid(token_id, &session.root, &session.cwd, key));
+        for (key, _, _, expiry) in invalid_sessions {
+            if state
+                .sessions
+                .get(&key)
+                .is_some_and(|s| s.expires_at == expiry)
+            {
+                state.sessions.remove(&key);
+            }
+        }
         let sessions_changed = count != state.sessions.len();
-        let invalid_grant_ids: Vec<String> = state
-            .timed_grants
-            .iter()
-            .filter(|(token_id, entry)| {
-                self.access.exec_scope_fingerprint(token_id).as_deref()
-                    != Some(entry.scope_fingerprint.as_str())
-            })
-            .map(|(token_id, _)| token_id.clone())
-            .collect();
         let mut revoked_grants = Vec::new();
-        for tid in invalid_grant_ids {
-            if let Some(entry) = state.timed_grants.remove(&tid) {
+        for (tid, id, _) in invalid_grants {
+            if state
+                .timed_grants
+                .get(&tid)
+                .is_some_and(|g| g.grant_id == id)
+                && let Some(entry) = state.timed_grants.remove(&tid)
+            {
                 revoked_grants.push(entry);
             }
         }
@@ -1967,7 +2197,7 @@ impl ExecRuntime {
             .values_mut()
             .filter(|job| !job.status.is_terminal())
         {
-            if valid(&job.token_id, &job.root, &job.cwd_rel, &job.workspace_key) {
+            if !invalid_jobs.contains(&job.id) {
                 continue;
             }
             job.cancel_flag.store(true, Ordering::Release);
@@ -2009,6 +2239,7 @@ impl ExecRuntime {
         }
         let local_actor = ApprovalActor::LocalDesktop.audit_label();
         for entry in revoked_grants {
+            self.window_finished(&entry);
             self.audit_exec(
                 "system",
                 "/internal/timed-grant",
@@ -2051,7 +2282,8 @@ impl ExecRuntime {
             .retain(|(_, s)| s.token_id != token_id);
         let sessions_changed = state.sessions.len() != sessions_before
             || state.recent_expired_sessions.len() != expired_sessions_before;
-        let grants_changed = state.timed_grants.remove(token_id).is_some();
+        let removed = state.timed_grants.remove(token_id);
+        let grants_changed = removed.is_some();
         state.approvals.retain(|_, a| a.token_id != token_id);
         let now = Instant::now();
         let mut aborted_any = false;
@@ -2075,6 +2307,9 @@ impl ExecRuntime {
         let drained = had_approvals && state.approvals.is_empty();
         let has_remaining_grants = !state.timed_grants.is_empty();
         drop(state);
+        if let Some(entry) = removed {
+            self.window_finished(&entry);
+        }
         if !has_remaining_grants {
             self.clear_expiry_watcher();
         }
@@ -2091,7 +2326,7 @@ impl ExecRuntime {
         state.approvals.clear();
         state.sessions.clear();
         state.recent_expired_sessions.clear();
-        state.timed_grants.clear();
+        let removed = std::mem::take(&mut state.timed_grants);
         let now = Instant::now();
         for job in state.jobs.values_mut() {
             if !job.status.is_terminal() {
@@ -2108,6 +2343,9 @@ impl ExecRuntime {
             }
         }
         drop(state);
+        for entry in removed.values() {
+            self.window_finished(entry);
+        }
         self.clear_expiry_watcher();
         if had_approvals {
             self.notify(ApprovalEvent::Drained);
@@ -2401,6 +2639,11 @@ impl ExecRuntime {
             expired_at: None,
             updated_at: ts,
         });
+        if auto_actor.is_some()
+            && let Some(grant) = state.timed_grants.get_mut(&principal.token_id)
+        {
+            grant.executed_job_count = grant.executed_job_count.saturating_add(1);
+        }
         let has_timed_grant = !state.timed_grants.is_empty();
         drop(state);
         self.spawn_worker(
