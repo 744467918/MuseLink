@@ -128,21 +128,24 @@ pub struct AuthorizedFolderNode {
 
 #[derive(Default)]
 struct DynamicWriteProtected {
+    enqueue_hooks: Vec<PathBuf>,
     search: Vec<PathBuf>,
     cli: Vec<PathBuf>,
 }
 
 impl DynamicWriteProtected {
     fn is_empty(&self) -> bool {
-        self.search.is_empty() && self.cli.is_empty()
+        self.search.is_empty() && self.cli.is_empty() && self.enqueue_hooks.is_empty()
     }
 
     fn len(&self) -> usize {
-        self.search.len() + self.cli.len()
+        self.search.len() + self.cli.len() + self.enqueue_hooks.len()
     }
 
     fn contains(&self, path: &Path) -> bool {
-        protected_path(path, &self.search) || protected_path(path, &self.cli)
+        protected_path(path, &self.search)
+            || protected_path(path, &self.cli)
+            || protected_path(path, &self.enqueue_hooks)
     }
 }
 
@@ -1587,6 +1590,7 @@ impl AccessRuntime {
         combined.extend(self.write_protected.iter().cloned());
         combined.extend(extra.search.iter().cloned());
         combined.extend(extra.cli.iter().cloned());
+        combined.extend(extra.enqueue_hooks.iter().cloned());
         combined
     }
 
@@ -2010,6 +2014,10 @@ impl AccessRuntime {
         }
         let extra = self.dynamic_write_protected.read().unwrap();
         extra.contains(path)
+    }
+
+    pub(crate) fn apply_hook_write_protection(&self, paths: Vec<PathBuf>) {
+        self.dynamic_write_protected.write().unwrap().enqueue_hooks = paths;
     }
 
     pub(crate) fn apply_cli_write_protection(&self, paths: Vec<PathBuf>) {

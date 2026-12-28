@@ -1854,6 +1854,49 @@ impl AgentTaskRuntime {
         st.enabled && st.mcp_running
     }
 
+    pub(crate) fn queued_hook_candidates(
+        &self,
+    ) -> Vec<crate::core::enqueue_hooks::QueuedHookCandidate> {
+        use crate::core::enqueue_hooks::QueuedHookCandidate;
+        // No expiry, metadata transaction or filesystem access on the notification path.
+        let st = self.state.lock().unwrap();
+        let mut items: Vec<_> = st
+            .tasks
+            .values()
+            .filter(|t| {
+                !st.is_effectively_archived(t)
+                    && t.direction == TaskDirection::MuseToAgent
+                    && t.status == AgentTaskStatus::Queued
+                    && t.worker.is_none()
+                    && st
+                        .committed_tasks
+                        .get(&t.task_id)
+                        .is_some_and(|saved| saved.last_change_seq == t.last_change_seq)
+            })
+            .map(|t| QueuedHookCandidate {
+                task_id: t.task_id.clone(),
+                space_id: t.space_id.clone(),
+                // A scoped token can address "alias/subfolder"; only the alias is public metadata.
+                root: crate::core::agent_tokens::split_root_scope(&t.spec.root)
+                    .0
+                    .to_owned(),
+                target_worker: t
+                    .effective_target_worker()
+                    .map(|worker| worker.id().to_owned()),
+                workspace_mode: match t.workspace_mode {
+                    WorkspaceMode::Inplace => "inplace",
+                    WorkspaceMode::ManagedWorktree => "managed_worktree",
+                    WorkspaceMode::ExternalWorktree => "external_worktree",
+                }
+                .to_owned(),
+                queued_seq: t.last_change_seq,
+            })
+            .collect();
+        drop(st);
+        items.sort_unstable_by_key(|c| c.queued_seq);
+        items
+    }
+
     /// 轻量只读筛选等待自动派发本机 CLI 的排队任务：不执行任何 Git 子进程或磁盘体积统计。
     /// - 按任务创建与入队序号 **FIFO 升序** 调度，防止多任务并发派发时先入队任务被后入队任务无限插队饥饿；
     /// - 默认不原地重复自拉起已交棒（`previous_attempt.is_some()`）的任务以防死循环，但当用户在交棒后

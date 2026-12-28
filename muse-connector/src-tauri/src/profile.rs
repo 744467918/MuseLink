@@ -453,6 +453,8 @@ pub struct SearchBackendSettings {
 #[serde(default)]
 pub struct DesktopState {
     #[serde(default)]
+    pub enqueue_hooks: crate::core::enqueue_hooks::EnqueueHooksConfig,
+    #[serde(default)]
     pub health_poll_interval_sec: Option<u64>,
     #[serde(default)]
     pub exposed_custom_mcp_workers: std::collections::BTreeSet<String>,
@@ -532,6 +534,7 @@ impl DesktopState {
 impl Default for DesktopState {
     fn default() -> Self {
         Self {
+            enqueue_hooks: Default::default(),
             health_poll_interval_sec: None,
             exposed_custom_mcp_workers: Default::default(),
             scheduled_grants_min_revision: 0,

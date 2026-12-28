@@ -21,6 +21,10 @@ use crate::core::{
         protected_cli_write_paths_with_detected, validate_custom_cli_path,
     },
     config::BridgeConfig,
+    enqueue_hooks::{
+        self, EnqueueHookPayload, EnqueueHookRunView, EnqueueHooksConfig, EnqueueHooksRuntime,
+        EnqueueHooksSnapshot, HookRun, QueuedHookCandidate,
+    },
     exec_runtime::{
         ApprovalActor, ApprovalDecision, ApprovalEvent, ApprovalView, AuditSink, ExecRuntime,
         RecentExecView, RevokeTimedOutcome, SessionGrantView, TimedGrantTier, TimedGrantView,
@@ -107,6 +111,7 @@ pub struct LocalMcpConfigView {
 }
 #[derive(Clone, Serialize)]
 pub struct Snapshot {
+    pub enqueue_hooks: EnqueueHooksSnapshot,
     pub run_id: String,
     pub revision: u64,
     pub server_now_ms: i64,
@@ -201,6 +206,7 @@ pub(crate) fn grant_changed_msg() -> String {
 }
 
 pub struct ServiceController {
+    enqueue_hooks: Arc<EnqueueHooksRuntime>,
     health_poll_changed: Arc<tokio::sync::Notify>,
     pub profile: RuntimeProfile,
     pub api: ApiState,
@@ -257,6 +263,10 @@ impl ServiceController {
             Err(error) => (DesktopState::default(), Some(error), false),
         };
         crate::profile::set_current_language(desktop.language);
+        match enqueue_hooks::validate_config(desktop.enqueue_hooks.clone()) {
+            Ok(config) => desktop.enqueue_hooks = config,
+            Err(_) => desktop.enqueue_hooks.enabled = false,
+        }
         let initialization = profile.initialize_development().err();
         let loaded = BridgeConfig::load_from(&profile.config_path()).and_then(|mut config| {
             profile
@@ -436,6 +446,7 @@ impl ServiceController {
         }
         let _ = access.apply_search_backend(desktop.search_backend.clone(), false);
         access.apply_cli_write_protection(protected_cli_write_paths(&desktop.agent_task_cli_paths));
+        access.apply_hook_write_protection(desktop.enqueue_hooks.protected_paths());
         if let Some(err) = setup_error
             .as_deref()
             .filter(|m| !(fresh_setup && *m == select_open_dir.as_str()))
@@ -505,6 +516,7 @@ impl ServiceController {
             local_logs.runtime_event(RuntimeLogCategory::Internal, "warning", summary);
         }));
         let controller = Arc::new(Self {
+            enqueue_hooks: Default::default(),
             health_poll_changed: Default::default(),
             profile,
             api,
@@ -601,6 +613,7 @@ impl ServiceController {
             controller.agent_tasks.set_on_change(Arc::new(move || {
                 if let Some(ctrl) = weak_tasks.upgrade() {
                     ctrl.exec.bump_external_event();
+                    ctrl.dispatch_queued_hooks();
                     ctrl.reconcile_terminal_cli_runs();
                     ctrl.trigger_auto_cli_dispatch_coalesced();
                 }
@@ -899,6 +912,7 @@ impl ServiceController {
                 }));
 
         Snapshot {
+            enqueue_hooks: self.enqueue_hooks.snapshot(desktop.enqueue_hooks.clone()),
             revision,
             server_now_ms: views.server_now_ms,
             run_id: self.exec.run_id.clone(),
@@ -3336,11 +3350,161 @@ impl ServiceController {
         self.status.send_modify(|_| {});
     }
 
+    fn hook_config(&self) -> Option<(EnqueueHooksConfig, watch::Receiver<bool>)> {
+        let desktop = self.desktop.read().unwrap();
+        if !desktop.agent_tasks_enabled || !desktop.enqueue_hooks.enabled {
+            return None;
+        }
+        // Subscribe before checking the lifecycle flags so shutdown cannot miss this run.
+        let stop = self.enqueue_hooks.subscribe();
+        if self.maintenance.load(Ordering::Acquire) || self.exiting.load(Ordering::Acquire) {
+            return None;
+        }
+        Some((desktop.enqueue_hooks.clone(), stop))
+    }
+
+    fn persist_enqueue_hooks(&self, config: EnqueueHooksConfig) -> Result<(), String> {
+        let _writer = self.desktop_save_lock.lock().unwrap();
+        let mut next = self.desktop_state();
+        let previous = &next.enqueue_hooks;
+        let config = if !config.enabled && previous.rules == config.rules {
+            // The emergency off switch still works if a configured program disappeared.
+            config
+        } else {
+            enqueue_hooks::validate_config(config)?
+        };
+        let old = previous.protected_paths();
+        let new = config.protected_paths();
+        self.access
+            .apply_hook_write_protection([old.clone(), new.clone()].concat());
+        next.enqueue_hooks = config;
+        if let Err(error) = self.persist_desktop(&next) {
+            self.access.apply_hook_write_protection(old);
+            return Err(error);
+        }
+        {
+            let mut desktop = self.desktop.write().unwrap();
+            self.enqueue_hooks.cancel();
+            *desktop = next;
+        }
+        self.access.apply_hook_write_protection(new);
+        Ok(())
+    }
+
+    pub async fn save_enqueue_hooks_config(
+        self: &Arc<Self>,
+        config: EnqueueHooksConfig,
+    ) -> Result<EnqueueHooksSnapshot, String> {
+        let ctrl = self.clone();
+        let off = !config.enabled;
+        tauri::async_runtime::spawn_blocking(move || ctrl.persist_enqueue_hooks(config))
+            .await
+            .map_err(|_| enqueue_hooks::unavailable())??;
+        if off {
+            self.enqueue_hooks.drain().await;
+        }
+        self.status.send_modify(|_| {});
+        Ok(self
+            .enqueue_hooks
+            .snapshot(self.desktop.read().unwrap().enqueue_hooks.clone()))
+    }
+
+    pub async fn test_enqueue_hook(
+        self: &Arc<Self>,
+        rule_id: String,
+    ) -> Result<EnqueueHookRunView, String> {
+        let (config, stop) = self.hook_config().ok_or_else(enqueue_hooks::unavailable)?;
+        let rule = config
+            .rules
+            .iter()
+            .find(|r| r.enabled && r.id == rule_id)
+            .ok_or_else(enqueue_hooks::unavailable)?;
+        let run = self
+            .enqueue_hooks
+            .reserve(rule, EnqueueHookPayload::sample(), &stop)
+            .ok_or_else(enqueue_hooks::unavailable)?;
+        let ctrl = self.clone();
+        tauri::async_runtime::spawn(async move { ctrl.run_hook(run, None).await })
+            .await
+            .map_err(|_| enqueue_hooks::unavailable())
+    }
+
+    fn dispatch_queued_hooks(self: &Arc<Self>) {
+        let Some((config, stop)) = self.hook_config() else {
+            return;
+        };
+        let ctrl = self.clone();
+        tauri::async_runtime::spawn(async move {
+            if *stop.borrow() || !ctrl.agent_tasks.is_enabled() {
+                return;
+            }
+            let mut skipped = Vec::new();
+            for candidate in ctrl.agent_tasks.queued_hook_candidates() {
+                for rule in config.rules.iter().filter(|r| r.matches(&candidate)) {
+                    let Some(mut run) =
+                        ctrl.enqueue_hooks.reserve(rule, candidate.payload(), &stop)
+                    else {
+                        continue;
+                    };
+                    if run.busy() {
+                        let view = run.execute(|| false).await;
+                        ctrl.enqueue_hooks.remember(&view);
+                        skipped.push(view.audit());
+                        continue;
+                    }
+                    let owner = ctrl.clone();
+                    let expected = candidate.clone();
+                    tauri::async_runtime::spawn(async move {
+                        owner.run_hook(run, Some(expected)).await;
+                    });
+                }
+            }
+            if !skipped.is_empty() {
+                ctrl.status.send_modify(|_| {});
+                tauri::async_runtime::spawn_blocking(move || {
+                    for entry in skipped {
+                        ctrl.api.audit().record(&entry);
+                    }
+                });
+            }
+        });
+    }
+
+    async fn run_hook(
+        self: &Arc<Self>,
+        mut run: HookRun,
+        expected: Option<QueuedHookCandidate>,
+    ) -> EnqueueHookRunView {
+        let view = run
+            .execute(|| {
+                !self.maintenance.load(Ordering::Acquire)
+                    && !self.exiting.load(Ordering::Acquire)
+                    && self.agent_tasks.is_enabled()
+                    && expected.as_ref().is_none_or(|candidate| {
+                        self.agent_tasks
+                            .queued_hook_candidates()
+                            .contains(candidate)
+                    })
+            })
+            .await;
+        self.enqueue_hooks.remember(&view);
+        let entry = view.audit();
+        let api = self.api.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || api.audit().record(&entry)).await;
+        self.status.send_modify(|_| {});
+        drop(run);
+        view
+    }
+
     pub async fn set_agent_tasks_enabled(&self, enabled: bool) -> Result<(), String> {
         self.update_desktop(|next| {
             next.agent_tasks_enabled = enabled;
             Ok(true)
         })?;
+        if !enabled {
+            self.enqueue_hooks.cancel();
+            self.enqueue_hooks.drain().await;
+        }
         self.agent_tasks.set_enabled(enabled);
         if enabled {
             self.start_local_mcp().await?;
@@ -5358,6 +5522,9 @@ impl ServiceController {
     }
 
     pub async fn shutdown(&self) {
+        self.exiting.store(true, Ordering::Release);
+        self.enqueue_hooks.cancel();
+        self.enqueue_hooks.drain().await;
         self.schedules().connection(false);
         self.connection_switch
             .abort_pending("service shutting down");
@@ -5395,6 +5562,8 @@ impl ServiceController {
     }
     pub async fn suspend_for_update(&self) -> Result<(), String> {
         self.maintenance.store(true, Ordering::Release);
+        self.enqueue_hooks.cancel();
+        self.enqueue_hooks.drain().await;
         self.schedules().connection(false);
         self.exec.revoke_timed_grants(
             TimedRevokeTarget::All,
@@ -5872,6 +6041,661 @@ mod tests {
             kind: crate::profile::ProfileKind::Development,
             home: std::env::temp_dir().join(format!("muse-service-{}", token::generate())),
             onboarding_qa: false,
+        }
+    }
+
+    mod phase4b {
+        use super::*;
+        use crate::core::agent_tasks::{
+            AgentTaskStatus, PlanSubmitInput, ResultSubmitInput, WorkerIdentity,
+        };
+        use crate::core::agent_tokens::{AgentTaskInboxMode, AgentTokenScopes};
+        use crate::core::enqueue_hooks::{EnqueueHookAction, EnqueueHookRule, validate_config};
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn setup() -> (Arc<ServiceController>, AgentPrincipal) {
+            let mut p = profile();
+            p.onboarding_qa = true;
+            let root = p.home.join("files/work");
+            std::fs::create_dir_all(&root).unwrap();
+            let ctrl = ServiceController::open_inner(p, Some(0));
+            ctrl.save_file_access(AccessPolicy {
+                mode: ScopeMode::Folders,
+                roots: [("work".into(), root)].into(),
+                search: GrantScope::Folders,
+                read: GrantScope::Folders,
+                write: GrantScope::Folders,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            ctrl.update_desktop(|d| {
+                d.agent_tasks_enabled = true;
+                Ok(true)
+            })
+            .unwrap();
+            ctrl.agent_tasks.set_enabled(true);
+            ctrl.agent_tasks
+                .set_inbox_mode(AgentTaskInboxMode::NotifyDirect);
+            ctrl.agent_tasks.set_mcp_status(true, Some(18796), None);
+            let token = ctrl
+                .create_agent_token(AgentTokenDraft {
+                    note: "hook-fixture".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: true,
+                        exec: false,
+                        agent_tasks: true,
+                    },
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let principal = ctrl
+                .access
+                .authenticate_agent(Some(&format!("Bearer {}", token.secret)))
+                .unwrap();
+            (ctrl, principal)
+        }
+
+        async fn cleanup(ctrl: Arc<ServiceController>) {
+            ctrl.shutdown().await;
+            let home = ctrl.profile.home.clone();
+            drop(ctrl);
+            std::fs::remove_dir_all(home).unwrap();
+        }
+
+        fn config(action: EnqueueHookAction) -> EnqueueHooksConfig {
+            EnqueueHooksConfig {
+                enabled: true,
+                rules: vec![EnqueueHookRule {
+                    id: "ehk_queue".into(),
+                    label: "Local queue".into(),
+                    enabled: true,
+                    space_ids: vec![],
+                    target_workers: vec![],
+                    cooldown_sec: 30,
+                    action,
+                }],
+            }
+        }
+        fn web(url: impl Into<String>) -> EnqueueHooksConfig {
+            config(EnqueueHookAction::LoopbackWebhook { url: url.into() })
+        }
+        fn local(path: &std::path::Path, args: Vec<String>) -> EnqueueHooksConfig {
+            config(EnqueueHookAction::LocalCommand {
+                program: path.display().to_string(),
+                args,
+            })
+        }
+        async fn server() -> (TcpListener, EnqueueHooksConfig) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cfg = web(format!("http://{}/hook", listener.local_addr().unwrap()));
+            (listener, cfg)
+        }
+        async fn request(listener: &TcpListener) -> (TcpStream, Value) {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut data = Vec::new();
+                loop {
+                    assert!(data.len() < 8192);
+                    data.push(stream.read_u8().await.unwrap());
+                    if data.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let headers = String::from_utf8(data).unwrap().to_ascii_lowercase();
+                assert!(headers.starts_with("post /hook http/1.1\r\n"));
+                assert!(headers.contains("content-type: application/json\r\n"));
+                assert!(!headers.contains("authorization:"));
+                let size: usize = headers
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert!(size <= 2048);
+                let mut body = vec![0; size];
+                stream.read_exact(&mut body).await.unwrap();
+                (stream, serde_json::from_slice(&body).unwrap())
+            })
+            .await
+            .unwrap()
+        }
+        async fn accept(listener: &TcpListener) -> Value {
+            let (mut stream, body) = request(listener).await;
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            body
+        }
+        async fn silent(listener: &TcpListener) {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(160), listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
+        fn recent(ctrl: &ServiceController) -> Vec<EnqueueHookRunView> {
+            ctrl.enqueue_hooks.snapshot(Default::default()).recent_runs
+        }
+        fn claim(ctrl: &ServiceController, id: &str) {
+            ctrl.agent_tasks
+                .claim_task(
+                    id,
+                    WorkerIdentity {
+                        worker_kind: "codex".into(),
+                        worker_id: "external".into(),
+                        worker_name: None,
+                        worker_session_id: None,
+                        external_ref: None,
+                        identity_verified: false,
+                        identity_source: "self_reported".into(),
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn phase4b_01_disabled_by_default() {
+            let state: DesktopState = serde_json::from_str("{}").unwrap();
+            assert!(!state.enqueue_hooks.enabled && state.enqueue_hooks.rules.is_empty());
+            let (ctrl, p) = setup().await;
+            let (listener, mut cfg) = server().await;
+            cfg.enabled = false;
+            ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+            p2_queue(&ctrl, &p, None, false);
+            assert_eq!(ctrl.agent_tasks.queued_hook_candidates().len(), 1);
+            silent(&listener).await;
+            assert!(recent(&ctrl).is_empty());
+            assert!(ctrl.test_enqueue_hook("ehk_queue".into()).await.is_err());
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_02_loopback_literals_and_no_redirect() {
+            for addr in [
+                "http://127.0.0.1:8080/hook",
+                "http://[::1]:8080/hook",
+                "http://127.0.0.1:80/hook",
+            ] {
+                assert!(validate_config(web(addr)).is_ok(), "{addr}");
+            }
+            for addr in [
+                "https://127.0.0.1:80/",
+                "http://localhost:80",
+                "http://example.com:80",
+                "http://192.0.2.1:80",
+                "http://[::2]:80",
+                "http://u:p@127.0.0.1:80",
+                "http://@127.0.0.1:80",
+                "http://127.0.0.1",
+                "http://[::1]:0",
+                "http://127.1:80",
+                "http://2130706433:80",
+                "http://127.0.0.1:65536",
+                "http://0177.0.0.1:80",
+            ] {
+                assert!(validate_config(web(addr)).is_err(), "{addr}");
+            }
+            let (ctrl, _) = setup().await;
+            let (listener, cfg) = server().await;
+            let (target, _) = server().await;
+            ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+            let respond = async {
+                let (mut stream, _) = request(&listener).await;
+                let reply = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{}/hook\r\nContent-Length: 0\r\n\r\n",
+                    target.local_addr().unwrap()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            };
+            let (result, _) = tokio::join!(ctrl.test_enqueue_hook("ehk_queue".into()), respond);
+            assert_eq!(result.unwrap().status, "failed");
+            silent(&target).await;
+            // Accept the request but hold the connection without responding.
+            let (result, _socket) = tokio::join!(
+                ctrl.test_enqueue_hook("ehk_queue".into()),
+                request(&listener)
+            );
+            let timed = result.unwrap();
+            assert_eq!(timed.status, "timed_out");
+            assert!((4900..9000).contains(&timed.duration_ms));
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_03_program_validation_and_protection() {
+            let (ctrl, _) = setup().await;
+            let dir = ctrl.profile.home.join("files/work");
+            let exe = dir.join("fixed.exe");
+            std::fs::write(&exe, b"validation only").unwrap();
+            for bad in ["fixed.exe", r"\\host\share\a.exe", "//host/share/a.exe", ""] {
+                assert!(validate_config(local(bad.as_ref(), vec![])).is_err());
+            }
+            for bad in ["script.BaT", "script.CMD"] {
+                let path = dir.join(bad);
+                std::fs::write(&path, b"").unwrap();
+                assert!(validate_config(local(&path, vec![])).is_err());
+            }
+            assert!(validate_config(local(&dir.join("../work/fixed.exe"), vec![])).is_err());
+            let link = ctrl.profile.home.join("alias");
+            #[cfg(windows)]
+            let symlink = std::os::windows::fs::symlink_dir(&dir, &link);
+            #[cfg(unix)]
+            let symlink = std::os::unix::fs::symlink(&dir, &link);
+            if symlink.is_ok() {
+                assert!(validate_config(local(&link.join("fixed.exe"), vec![])).is_err());
+            } else {
+                assert!(
+                    cfg!(windows)
+                        && std::env::var_os("MUSE_CONNECTOR_REQUIRE_SYMLINK_TESTS").is_none()
+                );
+            }
+            for args in [
+                vec!["a".into(); 33],
+                vec!["a".repeat(513)],
+                vec!["a\0b".into()],
+            ] {
+                assert!(validate_config(local(&exe, args)).is_err());
+            }
+            let mut cfg = local(&exe, vec!["a".repeat(512); 32]);
+            cfg.enabled = false;
+            assert!(!ctrl.access.is_write_protected_path(&exe));
+            ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+            ctrl.apply_current_cli_protection();
+            assert!(ctrl.access.is_write_protected_path(&exe));
+            assert!(
+                ctrl.access
+                    .is_write_protected_path(&exe.canonicalize().unwrap())
+            );
+            let p = ctrl.profile.clone();
+            ctrl.shutdown().await;
+            drop(ctrl);
+            let ctrl = ServiceController::open_inner(p, Some(0));
+            assert!(ctrl.access.is_write_protected_path(&exe));
+            ctrl.save_enqueue_hooks_config(Default::default())
+                .await
+                .unwrap();
+            assert!(!ctrl.access.is_write_protected_path(&exe));
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_04_queue_post_contains_only_metadata() {
+            let (ctrl, mut p) = setup().await;
+            std::fs::create_dir_all(ctrl.profile.home.join("files/work/PrivateSubdir")).unwrap();
+            p.roots = Some(["work/PrivateSubdir".to_owned()].into());
+            let (listener, cfg) = server().await;
+            ctrl.set_task_space_policy(
+                "default",
+                Some(SpacePolicy {
+                    disable_auto_cli: Some(true),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+            let req = serde_json::from_value(json!({
+                "title":"PrivateTitle", "goal":"PrivateGoal", "instructions":"PrivateInstructions",
+                "root":"work/PrivateSubdir", "target_worker":"codex",
+                "acceptance_criteria":["ok"], "out_of_scope":["no network"],
+                "workspace_mode":"inplace", "require_plan_review":false, "idempotency_key":token::generate()
+            })).unwrap();
+            let (_, task) = ctrl.agent_tasks.submit_task(&p, req, "127.0.0.1").unwrap();
+            assert!(
+                ctrl.agent_tasks
+                    .list_queued_auto_dispatch_candidates()
+                    .is_empty()
+            );
+            let body = accept(&listener).await;
+            chrono::DateTime::parse_from_rfc3339(body["timestamp"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                body,
+                json!({
+                    "event":"task_queued","schema_version":1,"task_id":task.task_id,"space_id":"default",
+                    "root":"work","target_worker":"codex","workspace_mode":"inplace",
+                    "queued_seq":task.last_change_seq,"timestamp":body["timestamp"]
+                })
+            );
+            assert!(
+                !body.to_string().contains("Private") && !body.to_string().contains(&p.token_id)
+            );
+            p2_wait(&ctrl, || !recent(&ctrl).is_empty()).await;
+            assert_eq!(recent(&ctrl)[0].status, "ok");
+            cleanup(ctrl).await;
+        }
+
+        const FIXTURE: &str = "service::tests::phase4b::hook_fixture";
+        const LITERAL: &str = "literal \"arg\" & | $HOME $(noop) {task_id} %PATH%";
+
+        // Re-enter just this test in a private copy of the native test executable.
+        #[test]
+        fn hook_fixture() {
+            let exe = std::env::current_exe().unwrap();
+            if exe.file_name().unwrap() != "queue-fixture.exe" {
+                return;
+            }
+            let dir = exe.parent().unwrap();
+            let args: Vec<_> = std::env::args().skip(1).collect();
+            if args.last().is_some_and(|s| s == "descendant") {
+                let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                std::fs::write(
+                    dir.join("child.port"),
+                    socket.local_addr().unwrap().to_string(),
+                )
+                .unwrap();
+                std::thread::sleep(Duration::from_secs(30));
+                return;
+            }
+            let body: Value = serde_json::from_reader(std::io::stdin().lock()).unwrap();
+            std::fs::write(
+                dir.join("received.json"),
+                json!({"args":args,"body":body}).to_string(),
+            )
+            .unwrap();
+            if args.last().is_some_and(|s| s == "slow") {
+                let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                std::fs::write(
+                    dir.join("parent.port"),
+                    socket.local_addr().unwrap().to_string(),
+                )
+                .unwrap();
+                let mut child = std::process::Command::new(&exe)
+                    .args(["--exact", FIXTURE, "descendant"])
+                    .spawn()
+                    .unwrap();
+                child.wait().unwrap();
+            }
+        }
+
+        fn fixture(ctrl: &ServiceController) -> std::path::PathBuf {
+            let exe = ctrl.profile.home.join("queue-fixture.exe");
+            std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+            exe
+        }
+
+        async fn verify_tree_gone(ctrl: &ServiceController) {
+            for file in ["parent.port", "child.port"] {
+                let addr = std::fs::read_to_string(ctrl.profile.home.join(file)).unwrap();
+                p2_wait(ctrl, || std::net::TcpListener::bind(&addr).is_ok()).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn phase4b_05_native_argv_stdin_and_timeout_tree() {
+            let (ctrl, p) = setup().await;
+            let exe = fixture(&ctrl);
+            let args = vec!["--exact".into(), FIXTURE.into(), LITERAL.into()];
+            ctrl.save_enqueue_hooks_config(local(&exe, args.clone()))
+                .await
+                .unwrap();
+            let id = p2_queue(&ctrl, &p, None, false);
+            p2_wait(&ctrl, || !recent(&ctrl).is_empty()).await;
+            assert_eq!(recent(&ctrl)[0].status, "ok");
+            let data: Value = serde_json::from_slice(
+                &std::fs::read(ctrl.profile.home.join("received.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(data["args"], json!(args));
+            assert_eq!(data["body"]["task_id"], id);
+            assert_eq!(data["body"]["event"], "task_queued");
+            assert!(data["body"].get("title").is_none());
+            ctrl.save_enqueue_hooks_config(local(
+                &exe,
+                vec!["--exact".into(), FIXTURE.into(), "slow".into()],
+            ))
+            .await
+            .unwrap();
+            let run = ctrl.test_enqueue_hook("ehk_queue".into()).await.unwrap();
+            assert_eq!(run.status, "timed_out");
+            assert!((9900..15000).contains(&run.duration_ms));
+            assert_eq!(recent(&ctrl)[0], run);
+            verify_tree_gone(&ctrl).await;
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_06_only_approved_queue_not_review_nodes() {
+            let (ctrl, p) = setup().await;
+            ctrl.agent_tasks
+                .set_inbox_mode(AgentTaskInboxMode::StrictApproval);
+            let (listener, cfg) = server().await;
+            ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+            let id = p2_queue(&ctrl, &p, None, false);
+            let tasks = &ctrl.agent_tasks;
+            assert_eq!(
+                tasks.get_task_detail(&id).unwrap().status,
+                AgentTaskStatus::AwaitingApproval
+            );
+            assert!(tasks.queued_hook_candidates().is_empty());
+            silent(&listener).await;
+            assert_eq!(
+                ctrl.decide_agent_task_approval(&id, true, None)
+                    .unwrap()
+                    .status,
+                AgentTaskStatus::Queued
+            );
+            assert_eq!(accept(&listener).await["task_id"], id);
+            p2_wait(&ctrl, || !recent(&ctrl).is_empty()).await;
+            claim(&ctrl, &id);
+            assert!(tasks.queued_hook_candidates().is_empty());
+            let plan = tasks
+                .submit_plan(
+                    &id,
+                    "external",
+                    PlanSubmitInput {
+                        summary: "plan".into(),
+                        files_to_touch: vec![],
+                        risks: vec![],
+                    },
+                )
+                .unwrap();
+            assert_eq!(plan.status, AgentTaskStatus::AwaitingPlanReview);
+            assert!(tasks.queued_hook_candidates().is_empty());
+            silent(&listener).await;
+            tasks
+                .reply_task(
+                    None,
+                    "desktop:local",
+                    &id,
+                    serde_json::from_value(json!({"action":"approve_plan"})).unwrap(),
+                )
+                .unwrap();
+            let result = tasks
+                .submit_result(
+                    &id,
+                    "external",
+                    ResultSubmitInput {
+                        summary: "done".into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(result.status, AgentTaskStatus::AwaitingReview);
+            assert!(tasks.queued_hook_candidates().is_empty());
+            silent(&listener).await;
+            assert_eq!(recent(&ctrl).len(), 1);
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_07_filters_dedup_and_requeue_cooldown() {
+            let (ctrl, p) = setup().await;
+            let (listener, mut cfg) = server().await;
+            let rule = &mut cfg.rules[0];
+            rule.target_workers = vec![" Codex ".into(), "codex".into()];
+            rule.space_ids = vec!["default".into(), " default ".into()];
+            let mut other = rule.clone();
+            other.id = "ehk_other".into();
+            other.space_ids = vec!["elsewhere".into()];
+            cfg.rules.push(other);
+            let saved = ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+            assert_eq!(saved.config.rules[0].target_workers, ["codex"]);
+            assert_eq!(saved.config.rules[0].space_ids, ["default"]);
+            p2_queue(&ctrl, &p, Some(LocalCliTool::Claude), false);
+            p2_queue(&ctrl, &p, None, false);
+            silent(&listener).await;
+            let id = p2_queue(&ctrl, &p, Some(LocalCliTool::Codex), false);
+            let body = accept(&listener).await;
+            assert_eq!(body["task_id"], id);
+            p2_wait(&ctrl, || !recent(&ctrl).is_empty()).await;
+            ctrl.dispatch_queued_hooks();
+            silent(&listener).await;
+            claim(&ctrl, &id);
+            ctrl.agent_tasks
+                .release_claim(&id, "external", "handoff", None)
+                .unwrap();
+            let next = ctrl
+                .agent_tasks
+                .queued_hook_candidates()
+                .into_iter()
+                .find(|c| c.task_id == id)
+                .unwrap();
+            assert!(next.queued_seq > body["queued_seq"].as_u64().unwrap());
+            assert!(saved.config.rules[0].matches(&next));
+            silent(&listener).await;
+            assert_eq!(recent(&ctrl).len(), 1);
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_08_busy_is_immediate_history_bounded_and_audited() {
+            let (ctrl, p) = setup().await;
+            let (listener, cfg) = server().await;
+            ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+            p2_queue(&ctrl, &p, None, false);
+            let first = request(&listener).await;
+            p2_queue(&ctrl, &p, None, false);
+            let second = request(&listener).await;
+            let started = Instant::now();
+            let third = p2_queue(&ctrl, &p, None, false);
+            p2_wait(&ctrl, || !recent(&ctrl).is_empty()).await;
+            assert!(started.elapsed() < Duration::from_secs(2));
+            assert_eq!(recent(&ctrl)[0].task_id, third);
+            for _ in 0..21 {
+                assert_eq!(
+                    ctrl.test_enqueue_hook("ehk_queue".into())
+                        .await
+                        .unwrap()
+                        .status,
+                    "skipped_busy"
+                );
+            }
+            let runs = recent(&ctrl);
+            assert_eq!(runs.len(), 20);
+            assert!(
+                runs.iter()
+                    .all(|r| r.status == "skipped_busy" && r.detail.is_none())
+            );
+            p2_wait(&ctrl, || {
+                ctrl.api.audit().recent(None, 100).entries.iter().any(|e| {
+                    e.text.contains("enqueue_hook")
+                        && e.text.contains("skipped_busy")
+                        && e.text.contains(&third)
+                })
+            })
+            .await;
+            silent(&listener).await;
+            drop((first, second));
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_09_suspend_shutdown_and_disable_cancel_inflight() {
+            for mode in 0..4 {
+                let (ctrl, p) = setup().await;
+                let (listener, mut cfg) = server().await;
+                if mode == 2 {
+                    cfg = local(
+                        &fixture(&ctrl),
+                        vec!["--exact".into(), FIXTURE.into(), "slow".into()],
+                    );
+                }
+                ctrl.save_enqueue_hooks_config(cfg.clone()).await.unwrap();
+                p2_queue(&ctrl, &p, None, false);
+                let stream = if mode == 2 {
+                    p2_wait(&ctrl, || ctrl.profile.home.join("child.port").is_file()).await;
+                    None
+                } else {
+                    Some(request(&listener).await.0)
+                };
+                match mode {
+                    0 => ctrl.suspend_for_update().await.unwrap(),
+                    1 => ctrl.shutdown().await,
+                    2 => {
+                        cfg.enabled = false;
+                        ctrl.save_enqueue_hooks_config(cfg.clone()).await.unwrap();
+                    }
+                    _ => ctrl.set_agent_tasks_enabled(false).await.unwrap(),
+                }
+                assert_eq!(recent(&ctrl)[0].status, "cancelled");
+                if let Some(mut stream) = stream {
+                    let mut one = [0];
+                    assert!(!matches!(
+                        tokio::time::timeout(Duration::from_secs(1), stream.read(&mut one))
+                            .await
+                            .unwrap(),
+                        Ok(1)
+                    ));
+                } else {
+                    verify_tree_gone(&ctrl).await;
+                }
+                assert_eq!(ctrl.profile.load_desktop().unwrap().enqueue_hooks, cfg);
+                assert!(ctrl.test_enqueue_hook("ehk_queue".into()).await.is_err());
+                ctrl.dispatch_queued_hooks();
+                silent(&listener).await;
+                assert_eq!(recent(&ctrl).len(), 1);
+                cleanup(ctrl).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn phase4b_10_manual_probe_and_rule_bounds() {
+            let (ctrl, _) = setup().await;
+            let (listener, mut cfg) = server().await;
+            let rule = &cfg.rules[0];
+            let mut raw = json!(rule);
+            for key in ["id", "enabled", "cooldown_sec"] {
+                raw.as_object_mut().unwrap().remove(key);
+            }
+            let default_rule: EnqueueHookRule = serde_json::from_value(raw).unwrap();
+            assert!(!default_rule.enabled);
+            assert_eq!(default_rule.cooldown_sec, 30);
+            let mut duplicated = cfg.clone();
+            duplicated.rules.push(rule.clone());
+            assert!(validate_config(duplicated).is_err());
+            for cooldown in [9, 10, 3600, 3601] {
+                let mut next = cfg.clone();
+                next.rules[0].cooldown_sec = cooldown;
+                assert_eq!(
+                    validate_config(next).is_ok(),
+                    (10..=3600).contains(&cooldown)
+                );
+            }
+            for label in ["   ".to_owned(), "a".repeat(49)] {
+                let mut next = cfg.clone();
+                next.rules[0].label = label;
+                assert!(validate_config(next).is_err());
+            }
+            cfg.rules[0].id.clear();
+            let mut too_many = cfg.clone();
+            too_many.rules = vec![cfg.rules[0].clone(); 17];
+            assert!(validate_config(too_many).is_err());
+            let saved = ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+            let id = saved.config.rules[0].id.clone();
+            assert!(id.starts_with("ehk_"));
+            let (run, body) = tokio::join!(ctrl.test_enqueue_hook(id), accept(&listener));
+            let run = run.unwrap();
+            assert_eq!(run.status, "ok");
+            assert_eq!(body["event"], "hook_test");
+            assert_eq!(body["task_id"], "tsk_test");
+            assert_eq!(body["schema_version"], 1);
+            assert_eq!(ctrl.snapshot().enqueue_hooks.recent_runs, [run]);
+            cleanup(ctrl).await;
         }
     }
     #[tokio::test]

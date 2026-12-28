@@ -8,6 +8,7 @@ pub(crate) mod cli_adapters;
 pub(crate) mod cli_model;
 pub(crate) mod cli_runner;
 pub mod config;
+pub(crate) mod enqueue_hooks;
 pub(crate) mod env_scrub;
 #[cfg(windows)]
 mod everything;

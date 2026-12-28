@@ -335,6 +335,22 @@ async fn run_tailscale_mesh_audit(
 }
 
 #[tauri::command]
+async fn save_enqueue_hooks_config(
+    config: core::enqueue_hooks::EnqueueHooksConfig,
+    state: tauri::State<'_, Services>,
+) -> Result<core::enqueue_hooks::EnqueueHooksSnapshot, String> {
+    state.inner().save_enqueue_hooks_config(config).await
+}
+
+#[tauri::command]
+async fn test_enqueue_hook(
+    rule_id: String,
+    state: tauri::State<'_, Services>,
+) -> Result<core::enqueue_hooks::EnqueueHookRunView, String> {
+    state.inner().test_enqueue_hook(rule_id).await
+}
+
+#[tauri::command]
 async fn set_agent_tasks_enabled(
     enabled: bool,
     state: tauri::State<'_, Services>,
@@ -3573,6 +3589,8 @@ pub fn run() {
             set_health_poll_interval,
             set_custom_mcp_worker_exposed,
             run_tailscale_mesh_audit,
+            save_enqueue_hooks_config,
+            test_enqueue_hook,
             set_agent_tasks_enabled,
             set_agent_task_workspace_mode,
             set_agent_task_inbox_mode,

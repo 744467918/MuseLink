@@ -1,0 +1,679 @@
+//! Desktop-only, opt-in notifications for unclaimed, committed queue entries.
+use super::access::{is_network_path, reject_reparse_ancestors};
+use super::audit::{AuditEntry, now_iso};
+use crate::profile::msg;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+
+pub const MAX_ENQUEUE_HOOK_RULES: usize = 16;
+pub const MAX_ENQUEUE_HOOK_LABEL_CHARS: usize = 48;
+pub const MAX_ENQUEUE_HOOK_ARGS: usize = 32;
+pub const MAX_ENQUEUE_HOOK_ARG_BYTES: usize = 512;
+pub const DEFAULT_ENQUEUE_HOOK_COOLDOWN_SEC: u64 = 30;
+pub const MIN_ENQUEUE_HOOK_COOLDOWN_SEC: u64 = 10;
+pub const MAX_ENQUEUE_HOOK_COOLDOWN_SEC: u64 = 3600;
+pub const MAX_CONCURRENT_ENQUEUE_HOOKS: usize = 2;
+pub const MAX_ENQUEUE_HOOK_RECENT_RUNS: usize = 20;
+pub const ENQUEUE_HOOK_WEBHOOK_TIMEOUT_SECS: u64 = 5;
+pub const ENQUEUE_HOOK_COMMAND_TIMEOUT_SECS: u64 = 10;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct EnqueueHooksConfig {
+    pub enabled: bool,
+    pub rules: Vec<EnqueueHookRule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EnqueueHookRule {
+    #[serde(default)]
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub space_ids: Vec<String>,
+    #[serde(default)]
+    pub target_workers: Vec<String>,
+    #[serde(default = "default_cooldown_sec")]
+    pub cooldown_sec: u64,
+    pub action: EnqueueHookAction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EnqueueHookAction {
+    LoopbackWebhook {
+        url: String,
+    },
+    LocalCommand {
+        program: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EnqueueHookPayload {
+    pub event: &'static str,
+    pub schema_version: u32,
+    pub task_id: String,
+    pub space_id: String,
+    pub root: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_worker: Option<String>,
+    pub workspace_mode: String,
+    pub queued_seq: u64,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EnqueueHookRunView {
+    pub rule_id: String,
+    pub rule_label: String,
+    pub task_id: String,
+    pub event: String,
+    pub status: String,
+    pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub triggered_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EnqueueHooksSnapshot {
+    pub config: EnqueueHooksConfig,
+    pub recent_runs: Vec<EnqueueHookRunView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QueuedHookCandidate {
+    pub task_id: String,
+    pub space_id: String,
+    pub root: String,
+    pub target_worker: Option<String>,
+    pub workspace_mode: String,
+    pub queued_seq: u64,
+}
+
+impl QueuedHookCandidate {
+    pub fn payload(&self) -> EnqueueHookPayload {
+        EnqueueHookPayload {
+            event: "task_queued",
+            schema_version: 1,
+            task_id: self.task_id.clone(),
+            space_id: self.space_id.clone(),
+            root: self.root.clone(),
+            target_worker: self.target_worker.clone(),
+            workspace_mode: self.workspace_mode.clone(),
+            queued_seq: self.queued_seq,
+            timestamp: now_iso(),
+        }
+    }
+}
+
+impl EnqueueHookPayload {
+    pub fn sample() -> Self {
+        Self {
+            event: "hook_test",
+            schema_version: 1,
+            task_id: "tsk_test".into(),
+            space_id: "default".into(),
+            root: "test".into(),
+            target_worker: None,
+            workspace_mode: "inplace".into(),
+            queued_seq: 0,
+            timestamp: now_iso(),
+        }
+    }
+}
+
+fn default_cooldown_sec() -> u64 {
+    DEFAULT_ENQUEUE_HOOK_COOLDOWN_SEC
+}
+
+pub(crate) fn unavailable() -> String {
+    msg(
+        "入队通知未启用或暂不可用。",
+        "Queue notifications are disabled or unavailable.",
+        "キュー通知は無効か、現在利用できません。",
+        "대기열 알림이 꺼져 있거나 지금은 사용할 수 없습니다.",
+    )
+}
+
+fn invalid_rule() -> String {
+    msg(
+        "请检查入队通知的规则数量、名称、筛选条件和冷却时间。",
+        "Check the number, names, filters and cooldowns of the queue notification rules.",
+        "キュー通知のルール数、名前、条件と待機時間を確認してください。",
+        "대기열 알림 규칙 수, 이름, 필터 및 대기 시간을 확인하세요.",
+    )
+}
+
+fn loopback(raw: &str) -> Option<reqwest::Url> {
+    // Check the wire spelling too. URL parsers normalize abbreviated and numeric IPs,
+    // strip empty credentials and fold backslashes into path separators.
+    if raw.contains(['@', '\\', '#']) || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let authority = raw.strip_prefix("http://")?.split(['/', '?']).next()?;
+    let (host, port) = authority.rsplit_once(':')?;
+    if !matches!(host, "127.0.0.1" | "[::1]") || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port = port.parse::<u16>().ok()?;
+    let url = reqwest::Url::parse(raw).ok()?;
+    // An explicitly written :80 is folded into the default port by Url.
+    (port != 0
+        && url.port_or_known_default() == Some(port)
+        && url.host_str() == Some(host)
+        && url.scheme() == "http"
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
+}
+
+#[cfg(windows)]
+fn local_volume(path: &Path) -> bool {
+    use std::path::Prefix;
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let Prefix::Disk(letter) = prefix.kind() else {
+        return false;
+    };
+    let root = [letter as u16, 58, 92, 0];
+    // SAFETY: root is a NUL-terminated drive root. Exclude mapped drives
+    // even if their paths look like ordinary DOS paths.
+    matches!(
+        unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) },
+        2 | 3 | 5 | 6
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn local_volume(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: name is NUL terminated and statfs initializes info on success.
+    if unsafe { libc::statfs(name.as_ptr(), info.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // Fail closed for FUSE (including sshfs), NFS, CIFS, SMB, 9p, AFS and Ceph.
+    !matches!(
+        unsafe { info.assume_init() }.f_type as u32,
+        0x65735546
+            | 0x6969
+            | 0xff534d42
+            | 0xfe534d42
+            | 0x517b
+            | 0x01021997
+            | 0x5346414f
+            | 0x00c36400
+    )
+}
+
+fn program_valid(program: &str) -> bool {
+    let path = Path::new(program);
+    if !path.is_absolute()
+        || program.trim() != program
+        || program.chars().any(char::is_control)
+        || program.starts_with("//")
+        || program.starts_with(r"\\")
+        || path.components().any(|p| matches!(p, Component::ParentDir))
+        || path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+        || is_network_path(path)
+    {
+        return false;
+    }
+    // A shell pointed at stdin could interpret the notification itself as a script.
+    let stem = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(
+        stem.as_str(),
+        "cmd"
+            | "powershell"
+            | "pwsh"
+            | "sh"
+            | "dash"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+    ) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let ambiguous = path.components().any(|component| {
+            let Component::Normal(segment) = component else {
+                return false;
+            };
+            let segment = segment.to_string_lossy();
+            segment.contains(':') || segment.ends_with([' ', '.'])
+        });
+        // No implicit .exe lookup, NT streams or DOS trailing-dot aliases.
+        if ambiguous
+            || !local_volume(path)
+            || !path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("com")
+            })
+        {
+            return false;
+        }
+    }
+    if reject_reparse_ancestors(path).is_err() || !path.is_file() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if !local_volume(path) {
+        return false;
+    }
+    std::fs::canonicalize(path).is_ok_and(|p| !is_network_path(&p))
+}
+
+fn identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
+pub(crate) fn validate_config(
+    mut config: EnqueueHooksConfig,
+) -> Result<EnqueueHooksConfig, String> {
+    if config.rules.len() > MAX_ENQUEUE_HOOK_RULES {
+        return Err(invalid_rule());
+    }
+    let mut ids = HashSet::new();
+    for rule in &mut config.rules {
+        rule.label = rule.label.trim().to_owned();
+        if rule.id.is_empty() {
+            rule.id = format!("ehk_{}", super::token::generate());
+        }
+        if !rule.id.strip_prefix("ehk_").is_some_and(identifier)
+            || !ids.insert(rule.id.clone())
+            || rule.label.is_empty()
+            || rule.label.chars().count() > MAX_ENQUEUE_HOOK_LABEL_CHARS
+            || rule.label.chars().any(char::is_control)
+            || !(MIN_ENQUEUE_HOOK_COOLDOWN_SEC..=MAX_ENQUEUE_HOOK_COOLDOWN_SEC)
+                .contains(&rule.cooldown_sec)
+        {
+            return Err(invalid_rule());
+        }
+        for field in &mut rule.space_ids {
+            *field = field.trim().to_owned();
+        }
+        for field in &mut rule.target_workers {
+            *field = field.trim().to_ascii_lowercase();
+        }
+        for filters in [&mut rule.space_ids, &mut rule.target_workers] {
+            // An invalid nonempty filter must never silently become "all".
+            if !filters.iter().all(|s| identifier(s)) {
+                return Err(invalid_rule());
+            }
+            filters.sort_unstable();
+            filters.dedup();
+        }
+        match &rule.action {
+            EnqueueHookAction::LoopbackWebhook { url } if loopback(url).is_none() => {
+                return Err(msg(
+                    "请使用带端口的 HTTP 回环地址。",
+                    "Use an HTTP loopback address with an explicit port.",
+                    "ポートを指定した HTTP ループバックアドレスを使用してください。",
+                    "포트가 지정된 HTTP 루프백 주소를 사용하세요.",
+                ));
+            }
+            EnqueueHookAction::LocalCommand { program, args }
+                if args.len() > MAX_ENQUEUE_HOOK_ARGS
+                    || args
+                        .iter()
+                        .any(|a| a.len() > MAX_ENQUEUE_HOOK_ARG_BYTES || a.contains('\0'))
+                    || !program_valid(program) =>
+            {
+                return Err(msg(
+                    "请选择本机程序并检查固定参数。",
+                    "Select a local program and check the fixed arguments.",
+                    "ローカルのプログラムを選択し、固定引数を確認してください。",
+                    "로컬 프로그램을 선택하고 고정 인수를 확인하세요.",
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(config)
+}
+
+impl EnqueueHooksConfig {
+    pub fn protected_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        let mut seen = HashSet::new();
+        for rule in &self.rules {
+            if let EnqueueHookAction::LocalCommand { program, .. } = &rule.action {
+                super::cli_runner::push_protected_cli_path(program, &mut paths, &mut seen);
+            }
+        }
+        paths
+    }
+}
+
+impl EnqueueHookRule {
+    pub(crate) fn matches(&self, c: &QueuedHookCandidate) -> bool {
+        self.enabled
+            && identifier(&c.task_id)
+            && identifier(&c.space_id)
+            && !c.root.is_empty()
+            && c.root.len() <= 64
+            && !c.root.contains(['/', '\\', ':'])
+            && !c.root.chars().any(char::is_control)
+            && !c.root.contains("mfa_")
+            && (self.space_ids.is_empty() || self.space_ids.contains(&c.space_id))
+            && (self.target_workers.is_empty()
+                || c.target_worker
+                    .as_ref()
+                    .is_some_and(|w| self.target_workers.contains(w)))
+    }
+}
+
+pub(crate) struct EnqueueHooksRuntime {
+    slots: Arc<Semaphore>,
+    state: Mutex<RunState>,
+}
+
+struct RunState {
+    cancel: watch::Sender<bool>,
+    seen: HashMap<(String, String), (u64, Instant)>,
+    recent: VecDeque<EnqueueHookRunView>,
+}
+
+pub(crate) struct HookRun {
+    rule: EnqueueHookRule,
+    payload: EnqueueHookPayload,
+    cancel: watch::Receiver<bool>,
+    // Keep this until the run has been recorded, including cancellation cleanup.
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Default for EnqueueHooksRuntime {
+    fn default() -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(MAX_CONCURRENT_ENQUEUE_HOOKS)),
+            state: Mutex::new(RunState {
+                cancel: watch::channel(false).0,
+                seen: HashMap::new(),
+                recent: VecDeque::new(),
+            }),
+        }
+    }
+}
+
+impl EnqueueHooksRuntime {
+    pub fn snapshot(&self, config: EnqueueHooksConfig) -> EnqueueHooksSnapshot {
+        EnqueueHooksSnapshot {
+            config,
+            recent_runs: self.state.lock().unwrap().recent.iter().cloned().collect(),
+        }
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
+        self.state.lock().unwrap().cancel.subscribe()
+    }
+
+    pub fn cancel(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.cancel.send_replace(true);
+        st.cancel = watch::channel(false).0;
+    }
+
+    pub async fn drain(&self) {
+        // Invalidation precedes this barrier. No state lock is held while waiting.
+        drop(
+            self.slots
+                .acquire_many(MAX_CONCURRENT_ENQUEUE_HOOKS as u32)
+                .await,
+        );
+    }
+
+    pub fn reserve(
+        &self,
+        rule: &EnqueueHookRule,
+        payload: EnqueueHookPayload,
+        cancel: &watch::Receiver<bool>,
+    ) -> Option<HookRun> {
+        let mut st = self.state.lock().unwrap();
+        if *cancel.borrow() {
+            return None;
+        }
+        if payload.event == "task_queued" {
+            let key = (rule.id.clone(), payload.task_id.clone());
+            if st.seen.get(&key).is_some_and(|(seq, at)| {
+                *seq >= payload.queued_seq || at.elapsed() < Duration::from_secs(rule.cooldown_sec)
+            }) {
+                return None;
+            }
+            st.seen.insert(key, (payload.queued_seq, Instant::now()));
+        }
+        Some(HookRun {
+            rule: rule.clone(),
+            payload,
+            cancel: cancel.clone(),
+            permit: self.slots.clone().try_acquire_owned().ok(),
+        })
+    }
+
+    pub fn remember(&self, run: &EnqueueHookRunView) {
+        let mut st = self.state.lock().unwrap();
+        st.recent.push_front(run.clone());
+        st.recent.truncate(MAX_ENQUEUE_HOOK_RECENT_RUNS);
+    }
+}
+
+impl EnqueueHookRunView {
+    pub fn audit(&self) -> AuditEntry {
+        AuditEntry {
+            ts: now_iso(),
+            client: "desktop".into(),
+            method: "HOOK".into(),
+            endpoint: Some("enqueue_hook".into()),
+            authed: true,
+            root: None,
+            path: Some(format!(
+                "{} {} {} {}",
+                self.rule_id, self.task_id, self.event, self.status
+            )),
+            code: match self.status.as_str() {
+                "ok" => 200,
+                "skipped_busy" => 429,
+                "timed_out" => 504,
+                "cancelled" => 499,
+                _ => 500,
+            },
+            bytes: None,
+            search_backend: None,
+            search_ms: None,
+            token_id: None,
+            token_name: None,
+            actor: Some("desktop:local".into()),
+            error: (self.status != "ok").then(|| self.status.clone()),
+        }
+    }
+}
+
+impl HookRun {
+    pub fn busy(&self) -> bool {
+        self.permit.is_none()
+    }
+
+    pub async fn execute(&mut self, still_queued: impl Fn() -> bool) -> EnqueueHookRunView {
+        let started = Instant::now();
+        let triggered_at = now_iso();
+        let status = if self.busy() {
+            "skipped_busy"
+        } else if *self.cancel.borrow() {
+            "cancelled"
+        } else {
+            let action = &self.rule.action;
+            let seconds = match action {
+                EnqueueHookAction::LoopbackWebhook { .. } => ENQUEUE_HOOK_WEBHOOK_TIMEOUT_SECS,
+                EnqueueHookAction::LocalCommand { .. } => ENQUEUE_HOOK_COMMAND_TIMEOUT_SECS,
+            };
+            let stop = self.cancel.clone();
+            let work = async {
+                match action {
+                    EnqueueHookAction::LoopbackWebhook { url } => {
+                        if !still_queued() || *stop.borrow() {
+                            return "cancelled";
+                        }
+                        webhook(url, &self.payload).await
+                    }
+                    EnqueueHookAction::LocalCommand { program, args } => {
+                        let path = program.clone();
+                        if !tauri::async_runtime::spawn_blocking(move || program_valid(&path))
+                            .await
+                            .unwrap_or(false)
+                        {
+                            return "failed";
+                        }
+                        if !still_queued() || *stop.borrow() {
+                            return "cancelled";
+                        }
+                        command(program, args, &self.payload).await
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = self.cancel.changed() => "cancelled",
+                _ = tokio::time::sleep(Duration::from_secs(seconds)) => "timed_out",
+                result = work => result,
+            }
+        };
+        EnqueueHookRunView {
+            rule_id: self.rule.id.clone(),
+            rule_label: self.rule.label.clone(),
+            task_id: self.payload.task_id.clone(),
+            event: self.payload.event.into(),
+            status: status.into(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            detail: None,
+            triggered_at,
+        }
+    }
+}
+
+async fn webhook(raw: &str, payload: &EnqueueHookPayload) -> &'static str {
+    let Some(url) = loopback(raw) else {
+        return "failed";
+    };
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(ENQUEUE_HOOK_WEBHOOK_TIMEOUT_SECS))
+        .build()
+    else {
+        return "failed";
+    };
+    match client.post(url).json(payload).send().await {
+        Ok(response) if response.status().is_success() => "ok",
+        Err(err) if err.is_timeout() => "timed_out",
+        _ => "failed",
+    }
+}
+
+// A cancelled future drops the tree guard even while stdin is blocked.
+#[cfg(unix)]
+struct ProcessGroup(libc::pid_t);
+
+#[cfg(unix)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        // SAFETY: process_group(0) made the child the leader of a new group.
+        if self.0 > 1 {
+            unsafe {
+                libc::killpg(self.0, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn contain_and_resume(child: &tokio::process::Child) -> std::io::Result<super::job::ChildJob> {
+    use windows_sys::Win32::Foundation::HANDLE;
+    // Tokio exposes the process handle but not the primary thread handle.
+    // Resume only after kill-on-close containment is in force.
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtResumeProcess(process: HANDLE) -> i32;
+    }
+    let job = super::job::ChildJob::attach_tokio(child)?;
+    let handle = child
+        .raw_handle()
+        .ok_or_else(|| std::io::Error::other("missing child handle"))?;
+    // SAFETY: live handle owned by the suspended child, valid for this call.
+    if unsafe { NtResumeProcess(handle as HANDLE) } < 0 {
+        return Err(std::io::Error::other("resume failed"));
+    }
+    Ok(job)
+}
+
+async fn command(program: &str, args: &[String], payload: &EnqueueHookPayload) -> &'static str {
+    let Ok(bytes) = serde_json::to_vec(payload) else {
+        return "failed";
+    };
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env_clear()
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", root);
+        }
+    }
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let Ok(mut child) = cmd.spawn() else {
+        return "failed";
+    };
+    #[cfg(windows)]
+    let Ok(_tree) = contain_and_resume(&child) else {
+        return "failed";
+    };
+    #[cfg(unix)]
+    let _tree = ProcessGroup(child.id().unwrap_or_default() as libc::pid_t);
+    let Some(mut input) = child.stdin.take() else {
+        return "failed";
+    };
+    if input.write_all(&bytes).await.is_err() {
+        return "failed";
+    }
+    drop(input);
+    if child.wait().await.is_ok_and(|s| s.success()) {
+        "ok"
+    } else {
+        "failed"
+    }
+}

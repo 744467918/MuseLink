@@ -686,7 +686,11 @@ pub(crate) fn validate_custom_cli_path(raw: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn push_protected_cli_path(raw: &str, protected: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>) {
+pub(crate) fn push_protected_cli_path(
+    raw: &str,
+    protected: &mut Vec<PathBuf>,
+    seen: &mut HashSet<PathBuf>,
+) {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return;
