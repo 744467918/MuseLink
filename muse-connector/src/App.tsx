@@ -1,7 +1,7 @@
 import { useLanguage } from "@/lib/i18n";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { isTauri } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   AlertTriangle,
@@ -28,7 +28,7 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Toaster } from "@/components/ui/sonner";
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { AppTooltip, Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Spinner } from "@/components/ui/spinner";
 import { StatusBadge } from "@/components/status-badge";
 import { ConfirmAction, Notice, type Confirmation } from "@/components/feedback";
@@ -253,13 +253,31 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
     }
   }, [page, connectionDirty, selectPage, t]);
 
+  const lastTaskFocusNonceRef = useRef<number>(0);
+
   useEffect(() => {
     if (!isTauri()) return;
     let disposed = false;
-    const sub = listen<string | null>("navigate-to-tasks", ({ payload }) => {
-      if (disposed) return;
+    type TaskFocusPayload = { task_id?: string | null; nonce?: number } | string | null;
+    const applyFocus = (payload: TaskFocusPayload) => {
+      if (disposed || payload === undefined) return;
+      const taskId = typeof payload === "string" || payload === null ? payload : (payload.task_id ?? null);
+      const nonce = typeof payload === "object" && payload !== null && typeof payload.nonce === "number"
+        ? payload.nonce
+        : Date.now();
+      if (nonce <= lastTaskFocusNonceRef.current) return;
+      lastTaskFocusNonceRef.current = nonce;
       selectPage("tasks");
-      setTaskFocusRequest({ taskId: payload ?? null, nonce: Date.now() });
+      setTaskFocusRequest({ taskId, nonce });
+    };
+    void invoke<{ task_id: string | null; nonce: number } | null>("take_pending_task_focus")
+      .then((pending) => {
+        if (pending) applyFocus(pending);
+      })
+      .catch(() => {});
+    const sub = listen<TaskFocusPayload>("navigate-to-tasks", ({ payload }) => {
+      applyFocus(payload);
+      void invoke("take_pending_task_focus").catch(() => {});
     });
     return () => {
       disposed = true;
@@ -811,8 +829,7 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
                           side="bottom"
                           align="start"
                           sideOffset={8}
-                          className="w-80 rounded-xl border border-border bg-popover p-3 text-popover-foreground shadow-lg"
-                          arrowClassName="bg-popover fill-popover"
+                          className="w-80 max-w-80 rounded-xl border border-tooltip-border bg-tooltip-bg p-3 text-tooltip-fg shadow-lg"
                         >
                           <div className="flex flex-col gap-2">
                             <div className="flex items-center justify-between gap-2 border-b border-border pb-2 text-xs">
@@ -871,14 +888,15 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
                   ) : (
                     <>
                       <span className="whitespace-pre">{singleBefore}</span>
-                      <button
-                        type="button"
-                        onClick={() => navigate("roots", "auto-exec-section")}
-                        className="inline-block max-w-44 cursor-pointer truncate border-b border-current/80 pb-px leading-4 align-bottom transition-colors hover:border-current focus-visible:outline-none"
-                        title={leadGrant.token_label}
-                      >
-                        {leadGrant.token_label}
-                      </button>
+                      <AppTooltip content={leadGrant.token_label}>
+                        <button
+                          type="button"
+                          onClick={() => navigate("roots", "auto-exec-section")}
+                          className="inline-block max-w-44 cursor-pointer truncate border-b border-current/80 pb-px leading-4 align-bottom transition-colors hover:border-current focus-visible:outline-none"
+                        >
+                          {leadGrant.token_label}
+                        </button>
+                      </AppTooltip>
                       <span className="whitespace-pre">{singleAfter}</span>
                     </>
                   )}
@@ -1311,6 +1329,7 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
                           confirm={confirm}
                           onManageTokens={() => navigate("connection", "muse-agent-connection")}
                           onOpenTasks={() => navigate("tasks")}
+                          onOpenRemoteApproval={() => navigate("cross_device")}
                         />
                       ) : null}
                       {visited.has("connection") ? (
@@ -1476,6 +1495,7 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
         richColors={false}
         containerAriaLabel={t("通知")}
         position={guiding ? "top-left" : "bottom-right"}
+        offset={guiding ? undefined : { bottom: 68, right: 16 }}
         toastOptions={{
           className: guiding ? "setup-guide-toast" : undefined,
           closeButtonAriaLabel: t("关闭"),

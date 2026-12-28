@@ -52,7 +52,7 @@ async function setup(t, remote = false, patch = {}) {
     const path = new URL(route.request().url()).pathname;
     const body = assets.get(path);
     if (!body) return route.abort();
-    const contentType = path.endsWith(".png") ? "image/png" : path.endsWith(".css") ? "text/css" : path.endsWith(".js") ? "text/javascript" : "text/html";
+    const contentType = path.endsWith(".svg") ? "image/svg+xml" : path.endsWith(".png") ? "image/png" : path.endsWith(".css") ? "text/css" : path.endsWith(".js") ? "text/javascript" : "text/html";
     return route.fulfill({ contentType: contentType + "; charset=utf-8", body });
   });
   const state = { authenticated: true, csrf_token: "fake", seq: 10, exec_enabled: true,
@@ -936,8 +936,16 @@ for (const remote of [false, true]) {
     const text = await summary.innerText();
     assert(text.includes("Workstation Alpha"), text);
     assert(text.includes("等 3 个 Muse"), text);
-    const targetTitle = await page.locator(remote ? "#tm-target" : '[data-slot="grant-summary"] > span:first-child').getAttribute("title");
-    assert(targetTitle?.includes("Workstation Alpha Very Long Name") && targetTitle?.includes("Research Gamma Build Runner"), targetTitle);
+    if (remote) {
+      const targetTitle = await page.locator("#tm-target").getAttribute("title");
+      assert(targetTitle?.includes("Workstation Alpha Very Long Name") && targetTitle?.includes("Research Gamma Build Runner"), targetTitle);
+    } else {
+      await page.locator('[data-slot="grant-summary"] > span:first-child').hover();
+      const tip = page.getByRole("tooltip");
+      await tip.waitFor();
+      const targetTitle = await tip.innerText();
+      assert(targetTitle.includes("Workstation Alpha Very Long Name") && targetTitle.includes("Research Gamma Build Runner"), targetTitle);
+    }
   });
 }
 
@@ -1126,7 +1134,8 @@ test("macOS mounted folder picker confirms the selected subfolder before saving"
   const badgeStyle = await offline.getAttribute("class");
   assert.equal(await offline.locator(".bg-status-warning").count(), 1);
   const finder = page.getByRole("button", { name: "打开访达" });
-  const rowItems = [page.getByTitle(path), offline, finder,
+  const pathLabel = page.getByText(path, { exact: true }).first();
+  const rowItems = [pathLabel, offline, finder,
     page.getByRole("button", { name: "移除目录 Design" })];
   const centers = await Promise.all(rowItems.map(async item => {
     const { y, height } = await item.boundingBox();
@@ -1135,6 +1144,9 @@ test("macOS mounted folder picker confirms the selected subfolder before saving"
   assert(Math.max(...centers) - Math.min(...centers) < 2);
   await finder.hover();
   await page.getByRole("tooltip").filter({ hasText: "⌘K" }).waitFor();
+  await offline.hover();
+  await pathLabel.hover();
+  await page.getByRole("tooltip").filter({ hasText: path }).waitFor();
   await update({ mounts: [["/Volumes/NAS", "smbfs"]] });
   await page.getByRole("button", { name: "刷新" }).click();
   const mounted = page.getByText("已挂载", { exact: true });
@@ -1215,4 +1227,1750 @@ test("remote handoff reminder stays dismissed across poll and reload, and resets
   await page.locator("#logout-btn").click();
   await page.locator("#pair-view").waitFor({ state: "visible" });
   assert.equal(await page.evaluate(() => sessionStorage.getItem("ml_approval_dismissed_handoffs")), null);
+});
+
+const modelTools = ["codex", "claude", "antigravity"].map((tool, index) => ({
+  tool, label: ["Codex", "Claude Code", "Antigravity"][index], available: true, source: "auto",
+}));
+const modelState = {
+  language: "en", desktop: {agent_task_cli_models: {codex: "saved-model"}},
+  remote_approval: {enabled: false},
+  cli_runner: {detected_tools: modelTools, runs: [], auto_run_tool: "codex"},
+  agent_tasks: {enabled: true, mcp_running: true, pending_approvals: [], mcp_clients: [],
+    spaces: [{space_id: "default", name: "default", active_tasks: 1, total_tasks: 1}]},
+};
+const modelTask = {
+  task_id: "qa", space_id: "default", token_label: "Muse", status: "queued", workspace_mode: "inplace",
+  effective_cwd: "demo", handoff_files: [], disk_usage: {total_bytes: 0}, revision: 1,
+  clarifications: [], revisions: [], events: [], created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z",
+  spec: {title: "Demo", goal: "Example", root: "demo", cwd: "", acceptance_criteria: [],
+    out_of_scope: [], scope_paths: [], context_refs: [], depends_on: [], timeout_sec: 600, max_revisions: 3},
+};
+
+test("model manager stays compact and saves edits together", async t => {
+  const {page, calls} = await setup(t, false, {...modelState, view: "connect"});
+  const manage = page.getByRole("button", {name: "Manage models"});
+  assert.equal(await manage.getAttribute("aria-expanded"), "false");
+  await manage.click();
+  await page.getByRole("button", {name: /Codex · Model/}).click();
+  await page.getByRole("button", {name: "No model override", exact:true}).click();
+  await page.getByRole("combobox", {name: /Codex · Reasoning effort/}).click();
+  await page.getByRole("option", {name: "High", exact:true}).click();
+  await page.getByRole("button", {name: /Antigravity · Model/}).click();
+  await page.getByRole("button", {name: "Load models from agy"}).click();
+  await page.getByRole("button", {name: /Model Two/}).click();
+  assert.equal((await calls()).length, 0);
+  await page.getByRole("button", {name:"Save changes"}).click();
+  assert.deepEqual((await calls()).at(-1), {
+    command:"set_cli_models",
+    args:{changes:{codex:"",antigravity:"model-two"}, effortChanges:{codex:"high"}},
+  });
+  await page.getByText("Codex · No model override · High", {exact:true}).waitFor();
+});
+
+test("choosing a model directly from the dropdown never starts a task and overrides last one run", async t => {
+  const {page, calls} = await setup(t, false, {...modelState, view:"page", taskRows:[modelTask]});
+  const choose = page.getByRole("button", {name:/Choose tool and model/});
+  const run = page.getByRole("button", {name:"Run now",exact:true});
+  for (const model of ["manual-model",""]) {
+    await choose.click();
+    const search = page.getByRole("textbox", {name:"Search or enter a model ID"});
+    if (model) {
+      await page.getByRole("group", {name:"Reasoning effort"}).getByRole("button", {name:"High", exact:true}).click();
+      await search.fill(model);
+      await search.press("Enter");
+    } else {
+      await search.press("ArrowUp");
+      await page.keyboard.press("Enter");
+    }
+    assert.equal((await calls()).length, model ? 0 : 1);
+    assert.ok((await choose.innerText()).includes(model || "No model override"));
+    await run.click();
+    const expectedArgs = model
+      ? {taskId:"qa", tool:"codex", model, effort:"high", expectedChangeSeq:0}
+      : {taskId:"qa", tool:"codex", model, expectedChangeSeq:0};
+    assert.deepEqual((await calls()).at(-1), {command:"run_agent_task_with_cli",args:expectedArgs});
+    await page.getByText("Codex · saved-model", {exact:true}).waitFor();
+  }
+});
+
+test("model dropdown searches local candidates, cancels cleanly, and switches tools inline", async t => {
+  const {page, calls} = await setup(t, false, {...modelState, view:"page", taskRows:[modelTask]});
+  await page.setViewportSize({width:680, height:500});
+  const choose = page.getByRole("button", {name:/Choose tool and model/});
+  await choose.click();
+  // Codex cached candidate is visible immediately without an extra network round-trip.
+  await page.getByRole("button", {name:"gpt-6.3-astra", exact:true}).waitFor();
+  const search = page.getByRole("textbox", {name:"Search or enter a model ID"});
+  await search.click();
+  const beforeFilter = await search.boundingBox();
+  await search.fill("x".repeat(129));
+  await search.press("Enter");
+  await page.getByText("Model IDs can have up to 128 characters").waitFor();
+  assert.equal(await search.getAttribute("aria-invalid"), "true");
+  assert.deepEqual(await search.boundingBox(), beforeFilter);
+  await page.keyboard.press("Escape");
+  await search.waitFor({state:"hidden"});
+  assert.match(await choose.innerText(), /saved-model/);
+  await choose.click();
+  await search.fill("custom");
+  await search.press("Enter");
+  assert.equal(await choose.getAttribute("aria-label"), "Choose tool and model · Codex · custom/model");
+  await choose.click();
+  await page.getByRole("group", {name:"Execution tool"}).getByRole("button", {name:"Claude Code", exact:true}).click();
+  await page.getByRole("button", {name:"sonnet", exact:true}).waitFor();
+  const name = "test-model-" + "a".repeat(110);
+  await search.fill(name);
+  await search.press("Enter");
+  assert.equal((await calls()).length, 0);
+  assert.equal(await choose.getAttribute("aria-label"), "Choose tool and model · Claude Code · " + name);
+  const run = page.getByRole("button", {name:"Run now",exact:true});
+  const bounds = await run.boundingBox();
+  assert.ok(bounds.x + bounds.width <= 680 && bounds.y + bounds.height <= 500);
+  await run.click();
+  assert.deepEqual((await calls()).at(-1), {command:"run_agent_task_with_cli",args:{taskId:"qa",tool:"claude",model:name,expectedChangeSeq:0}});
+});
+
+test("task model summaries show configured, alias, MCP self-report, and Unknown for legacy tasks", async t => {
+  const record = {run_id:"1", started_at:modelTask.created_at, claimed:true, worker_id:"w", handoff:0,
+    tool:"codex", source:"once", requested:"test-model", requested_effort:"high", configured:{name:"local-profile", source:"user", alias:false}, reported:[]};
+  const task = {...modelTask, status:"running", worker:{worker_id:"w",worker_kind:"codex"},cli_executions:[record]};
+  const {page, update} = await setup(t, false, {...modelState, view:"page", taskRows:[task]});
+  await page.getByText(/test-model · High/).first().waitFor();
+  assert.equal(await page.getByText(/local-profile/).count(), 0);
+  await page.getByRole("button",{name:"Model details"}).click();
+  await page.getByText(/local-profile/).first().waitFor();
+  await page.keyboard.press("Escape");
+  await update({revision:2, taskRows:[{...task,cli_executions:[{...record,reported:["first","second"]}]}]});
+  await page.getByText(/Multiple models/).first().waitFor();
+  // Configured-only run (with alias) displays model and Alias badge.
+  await update({revision:3, taskRows:[{...task,cli_executions:[{...record,requested:null,requested_effort:null,reported:[],configured:{name:"opusplan",source:"user",alias:true}}]}]});
+  await page.getByText("opusplan", {exact:true}).first().waitFor();
+  await page.getByText("Alias", {exact:true}).first().waitFor();
+  // Executed task with empty config/report shows Unknown in detail.
+  await update({revision:4, taskRows:[{...task, cli_executions:[{...record,requested:null,requested_effort:null,configured:null,reported:[]}]}]});
+  await page.getByText("Unknown", {exact:true}).first().waitFor();
+  // Legacy v0.7.2 task (no cli_executions, no mcp_reported_model) opens cleanly and shows Unknown.
+  await update({revision:5, taskRows:[{...task, cli_executions:undefined, mcp_reported_model:undefined}]});
+  await page.getByText("Unknown", {exact:true}).first().waitFor();
+  // External MCP self-reported model shows even without cli_executions.
+  await update({revision:6, taskRows:[{...task, cli_executions:undefined, mcp_reported_model:"claude-external-v1"}]});
+  await page.getByText("claude-external-v1", {exact:true}).first().waitFor();
+});
+
+const endedRun = {
+  run_id: "finished", tool: "claude", source: "once", requested: "DeepSeek-V4-Pro[1M]",
+  reported: ["DeepSeek-V4-Pro[1m]"], started_at: modelTask.created_at, finished_at: modelTask.updated_at,
+  worker_id: "test-worker", claimed: true, handoff: 0, outcome: "exited",
+};
+const claimedTask = {
+  ...modelTask, worker: {worker_id: "test-worker", worker_name: "Claude Code", worker_kind: "claude"},
+  cli_executions: [endedRun], status: "running", handoff_count: 0, last_change_seq: 42,
+};
+
+test("interrupted launch replaces running in list and canvas and requires confirmation to reopen", async t => {
+  const task = {...claimedTask, cli_interrupted:true, cli_executions:[{...endedRun, outcome:"failed", reported:[]}]};
+  const run = {task_id:task.task_id, tool:"claude", state:"failed", error:"Command unavailable"};
+  const {page, calls} = await setup(t, false, {...modelState, view:"page", taskRows:[task],
+    cli_runner:{...modelState.cli_runner, auto_run_enabled:true, runs:[run]}});
+  await page.setViewportSize({width:1050,height:700});
+  await page.getByRole("button",{name:/Default space/}).first().click();
+  const interrupted = page.getByText("Interrupted", {exact:true});
+  await interrupted.nth(1).waitFor();
+  assert.equal(await page.getByText("Running",{exact:true}).count(),0);
+  await page.getByText("Claude Code exited without submitting a result.").waitFor();
+  await page.getByText("Command unavailable").waitFor();
+  const reopen = page.getByRole("button",{name:"Reopen task",exact:true});
+  await reopen.click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText(/Reopening does not start the task automatically/).waitFor();
+  await dialog.getByRole("button",{name:"Cancel"}).click();
+  assert.deepEqual(await calls(),[]);
+  await page.getByText("Canvas view",{exact:true}).click();
+  await interrupted.nth(1).waitFor();
+  await reopen.click();
+  await dialog.getByRole("button",{name:"Reopen task"}).click();
+  const actions = await calls();
+  assert.equal(actions.length,1);
+  assert.equal(actions[0].command,"requeue_agent_task");
+  assert.equal(actions[0].args.expectedChangeSeq,42);
+});
+
+test("reopened tasks keep the stop reminder unless the previous local worker has exited", async t => {
+  const task = {...claimedTask, status:"queued", worker:null, handoff_count:1,
+    previous_attempt:{worker:claimedTask.worker, changed_files:[], reason:"Retry", released_by:"user"}};
+  const {page, update} = await setup(t,false,{...modelState,view:"page",taskRows:[task]});
+  await page.getByText("Retry",{exact:true}).first().waitFor();
+  const hint = page.getByText(/MuseLink cannot stop it remotely/);
+  assert.equal(await hint.count(),0);
+  for (const [index, patch] of [{worker_id:"other"},{handoff:1},{finished_at:null},{claimed:false}].entries()) {
+    await update({revision:index+2,taskRows:[{...task,cli_executions:[{...endedRun,...patch}]}]});
+    await hint.first().waitFor();
+  }
+});
+
+test("model history normalizes Claude context notation only, without hiding model changes", async t => {
+  const {page, update} = await setup(t, false, {...modelState,view:"page",taskRows:[claimedTask]});
+  await page.getByRole("button",{name:"Model details"}).click();
+  const warning = page.getByText("CLI reported a different model", {exact:true});
+  const popoverWarning = page.locator("[data-slot='popover-content']").getByText("CLI reported a different model", {exact:true});
+  await page.getByText(/Reported by CLI/).first().waitFor();
+  assert.equal(await warning.count(),0);
+  assert.equal(await page.getByText(/This run/).count(),0);
+  for (const [index, reported] of ["DeepSeek-V4-Pro[200k]","deepseek-V4-Pro[1m]","Other[1m]"].entries()) {
+    await update({revision:index+2,taskRows:[{...claimedTask,cli_executions:[{...endedRun,reported:[reported]}]}]});
+    await page.locator("[data-slot='popover-content']").getByText(reported,{exact:true}).waitFor();
+    assert.equal(await popoverWarning.count(),1);
+    assert.equal(await warning.count(),2);
+  }
+  await update({revision:6,taskRows:[{...claimedTask,cli_executions:[{...endedRun,tool:"codex"}]}]});
+  await page.locator("[data-slot='popover-content']").getByText("DeepSeek-V4-Pro[1m]",{exact:true}).waitFor();
+  assert.equal(await popoverWarning.count(),1);
+  assert.equal(await warning.count(),2);
+});
+
+test("model sidebar keeps the merge label on one line with long model names", async t => {
+  const task = {...claimedTask, status:"completed", worktree_has_unmerged:true, worktree_branch:"qa",
+    cli_executions:[{...endedRun, reported:["extra-long-model-".repeat(7)]}]};
+  const {page} = await setup(t, false, {...modelState,language:"zh-CN",view:"page",taskRows:[task]});
+  await page.setViewportSize({width:920,height:650});
+  await page.getByRole("button",{name:/默认空间/}).first().click();
+  const merge = page.getByText("待合并",{exact:true}).first();
+  await merge.waitFor();
+  const label = page.locator(
+    '[data-model-label="' +
+      "Claude Code · CLI 自报 · " +
+      task.cli_executions[0].reported[0] +
+      " · CLI 自报与指定模型不同" +
+      '"]',
+  );
+  await label.waitFor();
+  assert.equal(await label.evaluate(el => el.querySelector(".sr-only")?.textContent.trim()), "Claude Code ·");
+  const result = await merge.evaluate(el => {
+    const r = document.createRange();
+    r.selectNodeContents(el.lastChild);
+    const row = el.closest('[role="button"]');
+    return { lines:r.getClientRects().length, fits:row.scrollWidth <= row.clientWidth+1 };
+  });
+  assert.deepEqual(result,{lines:1, fits:true});
+});
+
+test("switching to a model that does not support the current effort clears incompatible effort before launch and save", async t => {
+  // 1. LaunchModelPopover: Codex medium -> gpt-6.3-astra (supports low/high/xhigh/persistent, not medium)
+  const {page, calls} = await setup(t, false, {...modelState, view:"page", taskRows:[modelTask]});
+  const choose = page.getByRole("button", {name:/Choose tool and model/});
+  const run = page.getByRole("button", {name:"Run now", exact:true});
+  await choose.click();
+  await page.getByRole("group", {name:"Reasoning effort"}).getByRole("button", {name:"Medium", exact:true}).click();
+  assert.match(await choose.innerText(), /Medium/);
+  await page.getByRole("button", {name:"gpt-6.3-astra", exact:true}).click();
+  assert.ok(!(await choose.innerText()).includes("Medium"), "incompatible effort should be cleared from trigger");
+  await run.click();
+  assert.deepEqual((await calls()).at(-1), {
+    command: "run_agent_task_with_cli",
+    args: {taskId:"qa", tool:"codex", model:"gpt-6.3-astra", expectedChangeSeq:0},
+  });
+
+  // 2. DefaultEditor: selecting medium then switching to gpt-6.3-astra resets effort to CLI default
+  const {page: connectPage, calls: connectCalls} = await setup(t, false, {
+    ...modelState,
+    view: "connect",
+    desktop: {agent_task_cli_models: {codex: "saved-model"}, agent_task_cli_efforts: {codex: "medium"}},
+  });
+  await connectPage.getByRole("button", {name:"Manage models"}).click();
+  await connectPage.getByRole("button", {name:/Codex · Model/}).click();
+  await connectPage.getByRole("button", {name:"gpt-6.3-astra", exact:true}).click();
+  await connectPage.getByRole("button", {name:"Save changes"}).click();
+  assert.deepEqual((await connectCalls()).at(-1), {
+    command: "set_cli_models",
+    args: {changes:{codex:"gpt-6.3-astra"}, effortChanges:{codex:""}},
+  });
+});
+
+test("model search promotes exact delimited short prefixes, syncs keyboard highlight with Enter, and respects IME composition", async t => {
+  const {page} = await setup(t, false, {...modelState, view:"page", taskRows:[modelTask]});
+  const choose = page.getByRole("button", {name:/Choose tool and model/});
+  await choose.click();
+  const search = page.getByRole("textbox", {name:"Search or enter a model ID"});
+  await search.fill("gpt-6.3");
+
+  const items = page.locator("[data-model-item]");
+  await items.first().waitFor();
+  assert.equal(await items.nth(0).innerText(), "Use “gpt-6.3”");
+  assert.equal(await items.nth(0).getAttribute("data-highlighted"), "true");
+  assert.equal(await items.nth(1).innerText(), "gpt-6.3-astra");
+  assert.equal(await items.nth(1).getAttribute("data-highlighted"), null);
+
+  // Simulated IME composition Enter must not commit prematurely.
+  await search.evaluate(el => {
+    el.dispatchEvent(new KeyboardEvent("keydown", {key:"Enter", bubbles:true, cancelable:true, isComposing:true}));
+  });
+  assert.equal(await search.isVisible(), true);
+
+  // ArrowDown moves highlight to the suffixed candidate and Enter picks that highlighted item.
+  await search.press("ArrowDown");
+  assert.equal(await items.nth(1).getAttribute("data-highlighted"), "true");
+  await search.press("Enter");
+  assert.equal(await choose.getAttribute("aria-label"), "Choose tool and model · Codex · gpt-6.3-astra");
+
+  // Re-opening and typing the short prefix again keeps the exact custom ID highlighted first on Enter.
+  await choose.click();
+  await search.fill("gpt-6.3");
+  assert.equal(await items.nth(0).innerText(), "Use “gpt-6.3”");
+  assert.equal(await items.nth(0).getAttribute("data-highlighted"), "true");
+  await search.press("Enter");
+  assert.equal(await choose.getAttribute("aria-label"), "Choose tool and model · Codex · gpt-6.3");
+});
+
+test("targeted tasks show assignment badge, preselect target tool, warn on override, and invoke reassign IPC", async t => {
+  const targetedTask = {
+    ...modelTask,
+    last_change_seq: 7,
+    target_worker: "claude",
+    effective_target_worker: "claude",
+    routing_generation: 0,
+    spec: {...modelTask.spec, target_worker: "claude"},
+  };
+  const {page, calls} = await setup(t, false, {...modelState, view:"page", taskRows:[targetedTask]});
+
+  // Bottom launch picker keeps its brand badge and focuses on model selection without duplicating tool switching.
+  const choose = page.getByRole("button", {name:/Choose tool and model/});
+  assert.match(await choose.getAttribute("aria-label"), /Claude Code/);
+
+  await choose.click();
+  assert.equal(await page.getByRole("group", {name:"Execution tool"}).count(), 0);
+  await page.keyboard.press("Escape");
+
+  // Inline route assignment lets user reassign directly with expectedChangeSeq.
+  const badgeBtn = page.getByRole("button", {name:"Execution tool · Claude Code"});
+  await badgeBtn.click();
+  await page.getByText("Reassign execution tool").waitFor();
+  await page.getByRole("button", {name:"Codex", exact:true}).click();
+  assert.deepEqual((await calls()).at(-1), {
+    command: "override_agent_task_worker",
+    args: {taskId:"qa", newTool:"codex", expectedChangeSeq:7},
+  });
+});
+
+test("connect agent displays Codex Desktop detection source and toggles allowed auto-run tools", async t => {
+  const desktopTools = [
+    {tool:"codex", label:"Codex", available:true, source:"desktop_app", source_detail:"Codex Desktop", executable:"C:\\Program Files\\Codex\\resources\\codex.exe"},
+    {tool:"claude", label:"Claude Code", available:true, source:"auto", executable:"C:\\bin\\claude.exe"},
+    {tool:"antigravity", label:"Antigravity", available:false, source:"none"},
+  ];
+  const {page, calls} = await setup(t, false, {
+    ...modelState,
+    view: "connect",
+    cli_runner: {
+      detected_tools: desktopTools,
+      allowed_auto_tools: ["claude"],
+      auto_run_enabled: true,
+      auto_run_tool: null,
+      permission_mode: "workspace_auto",
+      runs: [],
+    },
+  });
+
+  await page.getByText("Available · Desktop").waitFor();
+  const group = page.getByRole("group", {name:"Allowed auto-run tools"});
+  await group.getByRole("button", {name:"Codex", exact:true}).click();
+  assert.deepEqual((await calls()).at(-1), {
+    command: "set_agent_task_allowed_auto_tools",
+    args: {tools:["codex", "claude"]},
+  });
+
+  await group.getByRole("button", {name:"Claude Code", exact:true}).click();
+  assert.deepEqual((await calls()).at(-1), {
+    command: "set_agent_task_allowed_auto_tools",
+    args: {tools:[]},
+  });
+});
+
+test("connect agent blocks auto-run toggle when allow-list is empty and allows revoking unavailable checked tools", async t => {
+  const mixedTools = [
+    {tool:"codex", label:"Codex", available:false, source:"none"},
+    {tool:"claude", label:"Claude Code", available:true, source:"auto", executable:"C:\\bin\\claude.exe"},
+  ];
+  const {page, calls} = await setup(t, false, {
+    ...modelState,
+    view: "connect",
+    cli_runner: {
+      detected_tools: mixedTools,
+      allowed_auto_tools: ["codex"],
+      auto_run_enabled: false,
+      auto_run_tool: null,
+      permission_mode: "workspace_auto",
+      runs: [],
+    },
+  });
+
+  // P0-02: No available tool is allowed -> total switch is disabled and hint is shown.
+  const toggle = page.getByRole("switch", {name:"Auto-start tasks after confirmation"});
+  assert.equal(await toggle.isDisabled(), true);
+  await page.getByText("Select at least one available tool below before turning on automatic execution").waitFor();
+
+  // P1-04: Unavailable Codex is checked, so user CAN still click to revoke it.
+  const group = page.getByRole("group", {name:"Allowed auto-run tools"});
+  const codexBtn = group.getByRole("button", {name:"Codex", exact:true});
+  assert.equal(await codexBtn.isDisabled(), false);
+  await codexBtn.click();
+  assert.deepEqual((await calls()).at(-1), {
+    command: "set_agent_task_allowed_auto_tools",
+    args: {tools:[]},
+  });
+
+  // Edge case: when auto_run_enabled is already true but no available tool remains allowed, show explicit warning.
+  const {page: pageOn} = await setup(t, false, {
+    ...modelState,
+    view: "connect",
+    cli_runner: {
+      detected_tools: mixedTools,
+      allowed_auto_tools: [],
+      auto_run_enabled: true,
+      auto_run_tool: null,
+      permission_mode: "workspace_auto",
+      runs: [],
+    },
+  });
+  await pageOn.getByText("Automatic execution is on, but no currently available tool is allowed; tasks will stay queued").waitFor();
+});
+
+test("unavailable targeted task disables direct run and targeted launch passes expectedChangeSeq", async t => {
+  const onlyClaude = [
+    {tool:"claude", label:"Claude Code", available:true, source:"auto", executable:"C:\\bin\\claude.exe"},
+    {tool:"codex", label:"Codex", available:false, source:"none"},
+  ];
+  const unavailableTargetTask = {
+    ...modelTask,
+    last_change_seq: 11,
+    target_worker: "codex",
+    effective_target_worker: "codex",
+    routing_generation: 0,
+    spec: {...modelTask.spec, target_worker: "codex"},
+  };
+  const {page, calls} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    cli_runner: {
+      detected_tools: onlyClaude,
+      allowed_auto_tools: ["claude"],
+      auto_run_enabled: false,
+      auto_run_tool: "claude",
+      permission_mode: "workspace_auto",
+      runs: [],
+    },
+    taskRows: [unavailableTargetTask],
+  });
+
+  // P1-05: Direct run button is disabled when targeted Codex is unavailable (no silent fallback to Claude).
+  const runBtn = page.getByRole("button", {name:"Run now"});
+  assert.equal(await runBtn.isDisabled(), true);
+
+  // Reassigning an unavailable targeted task goes through the single inline route control above.
+  assert.equal(await page.getByRole("button", {name:/Choose tool and model/}).count(), 0);
+  await page.getByRole("button", {name:"Execution tool · Codex"}).click();
+  await page.getByRole("button", {name:"Claude Code", exact:true}).click();
+  assert.deepEqual((await calls()).at(-1), {
+    command: "override_agent_task_worker",
+    args: {taskId:"qa", newTool:"claude", expectedChangeSeq:11},
+  });
+
+  // Ready targeted task omits explicit tool override when unchanged and sends expectedChangeSeq (P1-06).
+  const readyClaudeTask = {
+    ...unavailableTargetTask,
+    last_change_seq: 12,
+    target_worker: "claude",
+    effective_target_worker: "claude",
+    spec: {...modelTask.spec, target_worker: "claude"},
+  };
+  const {page: page2, calls: calls2} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    cli_runner: {
+      detected_tools: onlyClaude,
+      allowed_auto_tools: ["claude"],
+      auto_run_enabled: false,
+      auto_run_tool: "claude",
+      permission_mode: "workspace_auto",
+      runs: [],
+    },
+    taskRows: [readyClaudeTask],
+  });
+  await page2.getByRole("button", {name:"Run now"}).click();
+  assert.deepEqual((await calls2()).at(-1), {
+    command: "run_agent_task_with_cli",
+    args: {taskId:"qa", model:undefined, expectedChangeSeq:12},
+  });
+});
+
+test("model search promotes existing exact ID over suffixed recent match and syncs Tab + ArrowDown + Enter focus", async t => {
+  const {page} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    cli_models: {
+      configured: {},
+      recent: {codex: ["gpt-6.3-astra"]},
+      available: {codex: ["gpt-6.3"]},
+      model_labels: {},
+      effort_options: {},
+    },
+    taskRows: [modelTask],
+  });
+  const choose = page.getByRole("button", {name:/Choose tool and model/});
+  await choose.click();
+  const search = page.getByRole("textbox", {name:"Search or enter a model ID"});
+  await search.fill("gpt-6.3");
+
+  const items = page.locator("[data-model-item]");
+  await items.first().waitFor();
+  // P1-10: Existing exact match `gpt-6.3` in available group is promoted ahead of `gpt-6.3-astra` in recent group.
+  assert.equal(await items.nth(0).innerText(), "gpt-6.3");
+  assert.equal(await items.nth(0).getAttribute("data-highlighted"), "true");
+  assert.equal(await items.nth(1).innerText(), "gpt-6.3-astra");
+
+  // P1-11: Tab into first model button, press ArrowDown, then press Enter -> picks second item consistently.
+  await search.press("Tab");
+  await page.keyboard.press("ArrowDown");
+  assert.equal(await items.nth(1).getAttribute("data-highlighted"), "true");
+  await page.keyboard.press("Enter");
+  assert.equal(await choose.getAttribute("aria-label"), "Choose tool and model · Codex · gpt-6.3-astra");
+});
+
+test("external MCP target (Cursor) shows neutral MCP guidance instead of unavailable warning and restores original after override", async t => {
+  const cursorTask = {
+    ...modelTask,
+    last_change_seq: 15,
+    target_worker: "cursor",
+    effective_target_worker: "cursor",
+    routing_generation: 0,
+    spec: {...modelTask.spec, target_worker: "cursor"},
+  };
+  const {page} = await setup(t, false, {...modelState, view:"page", taskRows:[cursorTask]});
+
+  await page.getByRole("button", {name:"Execution tool · Cursor"}).waitFor();
+  await page.getByText("Locked to Cursor (other Agents cannot claim it). Copy the prompt for Cursor, or reassign above.").waitFor();
+  assert.equal(await page.getByText(/currently unavailable/i).count(), 0);
+  assert.equal(await page.getByRole("button", {name:"Run now"}).count(), 0);
+  await page.getByRole("button", {name:"Copy for Cursor"}).waitFor();
+
+  // When overridden to Codex, header menu offers restoring back to Cursor.
+  const overriddenCursorTask = {
+    ...cursorTask,
+    last_change_seq: 16,
+    routing_override: "codex",
+    effective_target_worker: "codex",
+    routing_generation: 1,
+  };
+  const {page: page2, calls: calls2} = await setup(t, false, {...modelState, view:"page", taskRows:[overriddenCursorTask]});
+  await page2.getByRole("button", {name:"Execution tool · Codex"}).click();
+  await page2.getByRole("button", {name:"Restore original (Cursor)"}).click();
+  assert.deepEqual((await calls2()).at(-1), {
+    command: "override_agent_task_worker",
+    args: {taskId:"qa", newTool:null, expectedChangeSeq:16},
+  });
+});
+
+test("post-merge unmerged worktree requires destructive discard with forceUnmerged=true while clean merged uses safe cleanup", async t => {
+  const postMergeDirtyTask = {
+    ...modelTask,
+    status: "completed",
+    last_change_seq: 21,
+    worktree_branch: "muselink/qa-post-merge",
+    worktree_merged: true,
+    worktree_cleaned: false,
+    worktree_has_unmerged: true,
+    disk_usage: { record_bytes: 1024, handoff_bytes: 0, worktree_bytes: 4096, total_bytes: 5120 },
+  };
+  const {page, calls} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    taskRows: [postMergeDirtyTask],
+  });
+
+  await page.getByRole("button", {name:"More task actions"}).click();
+  const discardItem = page.getByRole("button", {name:"Discard isolated copy"});
+  await discardItem.waitFor();
+  assert.equal(await page.getByRole("button", {name:"Clean up copy"}).count(), 0);
+  await discardItem.click();
+  await page.getByText(/previously merged, but new unmerged changes were made afterward/i).waitFor();
+  await page.getByRole("button", {name:"Discard changes"}).click();
+  assert.deepEqual((await calls()).at(-1), {
+    command: "discard_task_worktree",
+    args: {taskId:"qa", forceUnmerged:true, expectedChangeSeq:21},
+  });
+
+  // Clean merged worktree still uses safe cleanup with forceUnmerged=false.
+  const cleanMergedTask = {
+    ...postMergeDirtyTask,
+    last_change_seq: 22,
+    worktree_has_unmerged: false,
+  };
+  const {page: page2, calls: calls2} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    taskRows: [cleanMergedTask],
+  });
+  await page2.getByRole("button", {name:"More task actions"}).click();
+  await page2.getByRole("button", {name:"Clean up copy"}).click();
+  await page2.getByRole("button", {name:"Clean up worktree"}).click();
+  assert.deepEqual((await calls2()).at(-1), {
+    command: "discard_task_worktree",
+    args: {taskId:"qa", forceUnmerged:false, expectedChangeSeq:22},
+  });
+});
+
+test("trash dialog displays delete failure inline inside modal and offers record-only switch", async t => {
+  const errText = "Git timed out while exporting the isolated worktree patch; worktree kept.";
+  const terminalTask = {
+    ...modelTask,
+    status: "completed",
+    worktree_branch: "muselink/qa-trash",
+    worktree_merged: false,
+    worktree_cleaned: false,
+    worktree_has_unmerged: true,
+    disk_usage: { record_bytes: 1024, handoff_bytes: 0, worktree_bytes: 4096, total_bytes: 5120 },
+  };
+  const {page, calls} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    taskRows: [terminalTask],
+    commandErrors: { delete_agent_task_to_trash: errText },
+  });
+
+  await page.getByRole("button", {name:"More task actions"}).click();
+  await page.getByRole("button", {name:/Move to (Trash|Recycle Bin)/i}).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.waitFor();
+  await dialog.getByRole("button", {name:/Move to (Trash|Recycle Bin)/i}).click();
+
+  // B9: Error must be visibly rendered inside the modal dialog itself.
+  const alert = dialog.getByRole("alert");
+  await alert.waitFor();
+  assert.ok((await alert.innerText()).includes(errText));
+
+  // Clicking the escape button unchecks worktree cleanup and clears the inline error.
+  await dialog.getByRole("button", {name:"Move task record only instead"}).click();
+  assert.equal(await dialog.getByRole("alert").count(), 0);
+  const wtSwitch = dialog.getByRole("switch");
+  assert.equal(await wtSwitch.getAttribute("aria-checked"), "false");
+  assert.equal((await calls()).at(-1).command, "delete_agent_task_to_trash");
+});
+
+test("hovering another model item while keyboard focus is on a model button keeps highlight synced with Enter", async t => {
+  const {page} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    cli_models: {
+      configured: {},
+      recent: {codex: ["gpt-6.3-astra"]},
+      available: {codex: ["gpt-6.3"]},
+      model_labels: {},
+      effort_options: {},
+    },
+    taskRows: [modelTask],
+  });
+  const choose = page.getByRole("button", {name:/Choose tool and model/});
+  await choose.click();
+  const search = page.getByRole("textbox", {name:"Search or enter a model ID"});
+  await search.fill("gpt-6.3");
+
+  const items = page.locator("[data-model-item]");
+  await items.first().waitFor();
+  // Focus button 0 (`gpt-6.3`) via Tab, then hover mouse over button 1 (`gpt-6.3-astra`).
+  await search.press("Tab");
+  await items.nth(1).hover();
+  // C3: Highlight must stay on focused button 0 and Enter must select button 0.
+  assert.equal(await items.nth(0).getAttribute("data-highlighted"), "true");
+  assert.equal(await items.nth(1).getAttribute("data-highlighted"), null);
+  await page.keyboard.press("Enter");
+  assert.equal(await choose.getAttribute("aria-label"), "Choose tool and model · Codex · gpt-6.3");
+});
+
+test("Issue #73: revision heartbeats never livelock slow list_agent_tasks and approval immediately applies authoritative status", async t => {
+  const awaitingTask = {
+    ...modelTask,
+    status: "awaiting_approval",
+    last_change_seq: 30,
+  };
+  const {page, update, calls} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    revision: 1,
+    agent_tasks: {
+      ...modelState.agent_tasks,
+      change_seq: 30,
+      pending_approvals: [{ task_id: awaitingTask.task_id }],
+      spaces: [
+        {
+          space_id: "default",
+          name: "默认空间",
+          archived: false,
+          total_tasks: 1,
+          active_tasks: 1,
+          archived_tasks: 0,
+          awaiting_approval: 1,
+          needs_attention: 1,
+        },
+      ],
+    },
+    taskRows: [awaitingTask],
+  });
+
+  // Initial load completes and shows Confirm task button.
+  const confirmBtn = page.getByRole("button", {name:"Confirm task"});
+  await confirmBtn.waitFor();
+  const initialCalls = await page.evaluate(() => window.listTaskCalls ?? 0);
+
+  // Enable deferred list_agent_tasks and simulate 3 consecutive 1.5s fastPoll revision bumps
+  // with unchanged task summary: must NOT fire extra list_agent_tasks calls!
+  await page.evaluate(() => { window.deferListTasks = true; });
+  await update({ revision: 2 });
+  await update({ revision: 3 });
+  await update({ revision: 4 });
+  assert.equal(
+    await page.evaluate(() => window.listTaskCalls ?? 0),
+    initialCalls,
+    "unchanged snap.revision polls must not trigger extra list_agent_tasks calls",
+  );
+
+  // Trigger a real task-changed event while list_agent_tasks is deferred, then trigger another one:
+  // single-flight must keep only 1 in-flight call and coalesce trailing dirty without dropping the first response!
+  await page.evaluate(() => {
+    window.emitTasksChanged(31);
+    window.emitTasksChanged(32);
+  });
+  await page.waitForFunction((n) => (window.listTaskCalls ?? 0) === n, initialCalls + 1);
+
+  // Click Confirm task while list_agent_tasks is STILL stuck deferred!
+  await confirmBtn.click();
+  // Authoritative return from decide_agent_task_approval must IMMEDIATELY transition UI out of awaiting_approval
+  // and remove the Confirm task button BEFORE list_agent_tasks resolves (preventing double-click errors!).
+  await page.waitForFunction(() => !document.body.innerText.includes("Confirm task"));
+  assert.equal((await calls()).some((c) => c.command === "decide_agent_task_approval"), true);
+
+  // Release the first deferred list_agent_tasks (updating taskRows to queued) and verify trailing coalesced refresh runs once.
+  await update({ taskRows: [{ ...awaitingTask, status: "queued", last_change_seq: 99 }] });
+  await page.evaluate(() => {
+    const fn = window.pendingListTasks?.shift();
+    if (fn) fn();
+  });
+  await page.waitForFunction((n) => (window.listTaskCalls ?? 0) === n, initialCalls + 2);
+  await page.evaluate(() => {
+    window.deferListTasks = false;
+    while (window.pendingListTasks?.length) window.pendingListTasks.shift()();
+  });
+});
+
+test("Issue #73: opening trash dialog hydrates live disk_usage via single-task get_agent_task", async t => {
+  const staleDiskTask = {
+    ...modelTask,
+    status: "completed",
+    worktree_branch: "muselink/qa-hydrate",
+    worktree_merged: true,
+    worktree_cleaned: false,
+    worktree_has_unmerged: false,
+    disk_usage: { record_bytes: 0, handoff_bytes: 0, worktree_bytes: 0, total_bytes: 0 },
+  };
+  const freshDiskTask = {
+    ...staleDiskTask,
+    worktree_has_unmerged: true,
+    disk_usage: { record_bytes: 2048, handoff_bytes: 1024, worktree_bytes: 1048576, total_bytes: 1051648 },
+  };
+  const {page} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    taskRows: [staleDiskTask],
+    taskDetails: { [staleDiskTask.task_id]: freshDiskTask },
+  });
+
+  await page.getByRole("button", {name:"More task actions"}).click();
+  await page.getByRole("button", {name:/Move to (Trash|Recycle Bin)/i}).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.waitFor();
+  // Live hydrated worktree size (1.00 MiB) and unmerged warning appear from get_agent_task!
+  await dialog.getByText(/1\.00 MiB/).waitFor();
+  assert.ok((await page.evaluate(() => window.getTaskCalls ?? 0)) >= 1);
+});
+
+const taskPage = {
+  ...modelState, view: "page", agent_tasks: { ...modelState.agent_tasks, change_seq: 30 },
+};
+const completedCopy = {
+  ...modelTask, status: "completed", worktree_branch: "muselink/qa",
+  worktree_merged: true, worktree_cleaned: false, worktree_has_unmerged: false,
+  disk_usage: { record_bytes: 0, handoff_bytes: 0, worktree_bytes: 0, total_bytes: 0 },
+};
+const liveCopy = {
+  ...completedCopy, worktree_has_unmerged: true,
+  disk_usage: { record_bytes: 2048, handoff_bytes: 1024, worktree_bytes: 1048576, total_bytes: 1051648 },
+};
+const trashAction = /Move to (Trash|Recycle Bin)/i;
+async function openTaskTrash(page) {
+  await page.getByRole("button", {name:"More task actions"}).click();
+  await page.getByRole("button", {name:trashAction}).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.waitFor();
+  return dialog;
+}
+
+for (const batch of [false, true]) {
+  test("Issue #73: stale list cannot restore " + (batch ? "batch" : "single") + " approval actions", async t => {
+    const row = {...modelTask, status:"awaiting_approval", last_change_seq:30};
+    const rows = batch ? [row, {...row, task_id:"qa2"}] : [row];
+    const {page, calls} = await setup(t, false, {...taskPage, taskRows:rows});
+    const name = batch ? "Approve all (2)" : "Confirm task";
+    const approve = page.getByRole("button", {name, exact:true});
+    await approve.waitFor();
+    await page.evaluate(() => { window.deferListTasks = true; window.emitTasksChanged(31); });
+    await page.waitForFunction(() => window.pendingListTasks?.length === 1);
+    await approve.click();
+    if (batch) await page.getByRole("alertdialog").getByRole("button", {name, exact:true}).click();
+    await page.waitForFunction(n => window.calls.filter(c => c.command === "decide_agent_task_approval").length === n, rows.length);
+    await page.evaluate(() => window.pendingListTasks.shift()());
+    await page.waitForFunction(() => window.pendingListTasks.length === 1);
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    assert.equal(await page.getByRole("button", {name:"Confirm task", exact:true}).count(), 0);
+    await page.evaluate(rows => window.pendingListTasks.shift()(rows), rows.map(r => ({...r, status:"queued", last_change_seq:99})));
+    await approve.waitFor({state:"hidden"});
+    assert.equal((await calls()).filter(c => c.command === "decide_agent_task_approval").length, rows.length);
+  });
+}
+
+test("Issue #73: a failed list preserves a coalesced reload and bounds consecutive failures", async t => {
+  const {page} = await setup(t, false, {...taskPage, taskRows:[], deferLists:true});
+  await page.waitForFunction(() => window.pendingListTasks?.length === 1);
+  for (const seq of [31,32]) {
+    await page.evaluate(n => {
+      window.emitTasksChanged(n);
+      window.pendingListTasks.shift()([], "failed");
+    }, seq);
+    if (seq === 31) await page.waitForFunction(() => window.listTaskCalls === 2);
+  }
+  assert.equal(await page.evaluate(() => window.listTaskCalls), 2);
+  await page.evaluate(() => window.emitTasksChanged(33));
+  await page.waitForFunction(() => window.listTaskCalls === 3);
+  await page.evaluate(row => window.pendingListTasks.shift()([row]), modelTask);
+  await page.getByRole("button", {name:"Run now", exact:true}).waitFor();
+});
+
+test("Issue #73: a missing notification target consumes one nonce after a single extra read", async t => {
+  const {page, update} = await setup(t, false, {...taskPage, taskRows:[modelTask]});
+  await page.getByRole("button", {name:"Run now", exact:true}).waitFor();
+  const initial = await page.evaluate(() => window.listTaskCalls);
+  await update({focusRequest:{nonce:123, taskId:"archived"}, deferLists:true});
+  await page.waitForFunction(() => window.pendingListTasks?.length === 1);
+  await page.evaluate(() => window.pendingListTasks.shift()([]));
+  await page.waitForFunction(() => window.consumedFocus === 1);
+  await update({revision:42});
+  assert.equal(await page.evaluate(() => window.listTaskCalls), initial + 1);
+});
+
+test("Issue #73: live details preserve record-only choice and never present unmeasured zero as disk usage", async t => {
+  const {page, calls} = await setup(t, false, {...taskPage, taskRows:[completedCopy], deferDetails:true});
+  await page.getByRole("button", {name:"More task actions"}).click();
+  assert.equal(await page.getByText("Disk usage: 0 B", {exact:true}).count(), 0);
+  await page.getByRole("button", {name:trashAction}).click();
+  const dialog = page.getByRole("dialog");
+  const move = dialog.getByRole("button", {name:trashAction});
+  const toggle = dialog.getByRole("switch");
+  await toggle.click();
+  assert.ok(await move.isDisabled());
+  await page.evaluate(fresh => window.pendingDetails.shift().resolve(fresh), liveCopy);
+  await dialog.getByText(/1\.00 MiB/).waitFor();
+  assert.equal(await toggle.getAttribute("aria-checked"), "false");
+  await move.click();
+  assert.deepEqual((await calls()).at(-1).args, {
+    taskId:"qa", includeWorktree:false, forceUnmergedWorktree:false,
+  });
+});
+
+test("Issue #73: stale, rejected and null trash details cannot authorize cleanup and retry recovers", async t => {
+  const {page, calls} = await setup(t, false, {...taskPage, taskRows:[completedCopy], deferDetails:true});
+  const first = await openTaskTrash(page);
+  await first.getByRole("button", {name:"Cancel"}).click();
+  await first.waitFor({state:"hidden"});
+  const dialog = await openTaskTrash(page);
+  const move = dialog.getByRole("button", {name:trashAction});
+  const retry = dialog.getByRole("button", {name:"Retry"});
+  await page.evaluate(row => window.pendingDetails.shift().resolve(row), liveCopy);
+  assert.ok(await move.isDisabled());
+  await page.evaluate(() => window.pendingDetails.shift().reject(new Error("offline")));
+  await retry.waitFor();
+  assert.ok(await move.isDisabled());
+  await retry.click();
+  await page.evaluate(() => window.pendingDetails.shift().resolve(null));
+  await retry.waitFor();
+  assert.ok(await move.isDisabled());
+  assert.equal((await calls()).length, 0);
+  await retry.click();
+  await page.evaluate(row => window.pendingDetails.shift().resolve(row), liveCopy);
+  await dialog.getByText(/1\.00 MiB/).waitFor();
+  assert.ok(await move.isEnabled());
+});
+
+test("archive lets the mouse reach the last task in a long group", async t => {
+  const taskRows = Array.from({length:16}, (_, index) => ({
+    ...liveCopy, archived:true, task_id:"archived-" + index,
+    spec:{...liveCopy.spec, title:"Demo " + index},
+  }));
+  const {page} = await setup(t, false, {
+    ...taskPage, archiveView:true, taskRows,
+    agent_tasks:{...taskPage.agent_tasks, spaces:[{...taskPage.agent_tasks.spaces[0], archived_tasks:taskRows.length}]},
+  });
+  const first = page.getByText("Demo 0", {exact:true});
+  const last = page.getByText("Demo 15", {exact:true});
+  await first.hover();
+  await page.mouse.wheel(0, 1100);
+  await page.waitForFunction(() => {
+    const buttons = document.querySelectorAll('[role="dialog"] button');
+    const last = [...buttons].filter(button => button.textContent.trim() === "Unarchive").at(-1);
+    if (!last) return false;
+    const box = last.getBoundingClientRect();
+    return last.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+  });
+  assert.ok((await last.boundingBox()).y < 680);
+  await page.getByRole("button", {name:"Unarchive", exact:true}).last().click({trial:true});
+});
+
+test("Issue #73: archive ignores late and closed responses and supports same-count refresh", async t => {
+  const row = {...liveCopy, archived:true};
+  const summary = n => ({...taskPage.agent_tasks, spaces:[{...taskPage.agent_tasks.spaces[0], archived_tasks:n}]});
+  const {page, update} = await setup(t, false, {
+    ...taskPage, archiveView:true, agent_tasks:summary(1), deferLists:true,
+  });
+  await page.waitForFunction(() => window.pendingListTasks?.length === 1);
+  assert.deepEqual(await page.evaluate(() => window.lastListOptions), {spaceId:null,includeArchived:true,includeDiskUsage:true});
+  await update({agent_tasks:summary(0)});
+  await page.waitForFunction(() => window.pendingListTasks.length === 2);
+  await page.evaluate(old => {
+    window.pendingListTasks.pop()([]);
+    window.pendingListTasks.pop()([old]);
+  }, row);
+  const refresh = page.getByRole("button", {name:"Refresh", exact:true});
+  await page.waitForFunction(() => !document.body.innerText.includes("Loading"));
+  assert.equal(await page.getByText("Demo",{exact:true}).count(), 0);
+  await refresh.click();
+  await update({open:false});
+  await update({open:true});
+  await page.waitForFunction(() => window.pendingListTasks.length === 2);
+  await page.evaluate(old => {
+    window.pendingListTasks.pop()([]);
+    window.pendingListTasks.pop()([old]);
+  }, row);
+  await page.waitForFunction(() => !document.body.innerText.includes("Loading"));
+  assert.equal(await page.getByText("Demo",{exact:true}).count(), 0);
+  await refresh.click();
+  await page.evaluate(r => window.pendingListTasks.pop()([r]), row);
+  await page.getByText("Demo", {exact:true}).waitFor();
+  await update({revision:99});
+  assert.equal(await page.evaluate(() => window.listTaskCalls), 5);
+});
+
+test("Issue #73: manual refresh rechecks the selected worktree after external merge", async t => {
+  const row = {...completedCopy, worktree_merged:false, worktree_has_unmerged:true, last_change_seq:30};
+  const {page, update} = await setup(t, false, {...taskPage, taskRows:[row]});
+  await page.waitForFunction(() => window.getTaskCalls === 1);
+  await update({
+    taskRows:[{...row, worktree_has_unmerged:false}],
+    taskDetails:{qa:{...completedCopy,last_change_seq:31,disk_usage:liveCopy.disk_usage}},
+  });
+  await page.getByRole("button",{name:"Refresh",exact:true}).click();
+  await page.waitForFunction(() => window.listTaskCalls === 2 && window.getTaskCalls === 2);
+  await page.getByRole("button",{name:"More task actions"}).click();
+  await page.getByText("Clean up copy",{exact:true}).waitFor();
+  assert.equal(await page.getByText("Discard isolated copy",{exact:true}).count(),0);
+});
+
+test("reassignment menu strictly uses backend connected_mcp_workers and ignores substring client names", async t => {
+  const targeted = {
+    ...modelTask,
+    last_change_seq: 18,
+    target_worker: "codex",
+    effective_target_worker: "codex",
+    routing_generation: 0,
+    spec: {...modelTask.spec, target_worker: "codex"},
+  };
+  const {page} = await setup(t, false, {
+    ...modelState,
+    view: "page",
+    taskRows: [targeted],
+    agent_tasks: {
+      ...modelState.agent_tasks,
+      connected_mcp_workers: ["cursor"],
+      mcp_clients: [
+        {
+          client_id: "company-mcp",
+          name: "company-mcp",
+          worker_kind: null,
+          first_seen_at: "2026-12-25T00:00:00Z",
+          last_seen_at: "2026-12-25T00:00:00Z",
+          request_count: 2,
+        },
+        {
+          client_id: "cursor-other",
+          name: "cursor-other",
+          worker_kind: "cursor-other",
+          first_seen_at: "2026-12-25T00:00:00Z",
+          last_seen_at: "2026-12-25T00:00:00Z",
+          request_count: 1,
+        },
+        {
+          client_id: "cursor",
+          name: "cursor/0.49.0",
+          worker_kind: "cursor",
+          first_seen_at: "2026-12-25T00:00:00Z",
+          last_seen_at: "2026-12-25T00:00:00Z",
+          request_count: 5,
+        },
+      ],
+    },
+  });
+  await page.getByRole("button", {name: "Execution tool · Codex"}).click();
+  await page.getByText("Connected local MCP").waitFor();
+  await page.getByRole("button", {name: "Cursor"}).waitFor();
+  assert.equal(await page.getByRole("button", {name: "omp"}).count(), 0);
+});
+
+test("remote approval console renders effective_target_worker route on pending collaboration tasks", async t => {
+  const {page} = await setup(t, true, {
+    has_pin: false,
+    pending_approvals: [],
+    pending_task_approvals: [
+      {
+        task_id: "tsk_remote_target_1",
+        space_id: "default",
+        token_id: "tok_1",
+        token_label: "Muse Work",
+        target_worker: "claude",
+        effective_target_worker: "cursor",
+        routing_generation: 1,
+        direction: "muse_to_agent",
+        from: {kind: "muse", token_id: "tok_1", label: "Muse Work"},
+        to: {kind: "agent"},
+        title: "Verify remote target display",
+        goal: "Ensure mobile reviewer sees effective assigned worker",
+        root: "workspace",
+        cwd: "app",
+        spec_hash: "sha256-demo",
+        workspace_mode: "managed_worktree",
+        require_plan_review: true,
+        acceptance_count: 1,
+        out_of_scope_count: 1,
+        created_at: "2026-12-25T00:00:00Z",
+        expires_in_sec: 300,
+      },
+    ],
+  });
+  await page.locator("#task-pending-list").getByText("Muse Work → Cursor").waitFor();
+});
+
+test("P2-01: remote approval console localizes collaboration task errors across all four languages", async t => {
+  const cases = [
+    ["zh-CN", "task_not_awaiting_approval", "不在待确认状态"],
+    ["zh-CN", "task is not awaiting approval", "不在待确认状态"],
+    ["zh-CN", "task_not_found", "不存在"],
+    ["zh-CN", "task_being_deleted", "正在移除"],
+    ["zh-CN", "task_approval_expired", "超时失效"],
+    ["zh-CN", "agent_tasks_unavailable", "未开启本机 Agent 协作"],
+    ["zh-CN", "agent tasks are disabled", "未开启本机 Agent 协作"],
+    ["zh-CN", "task_or_space_archived", "已归档"],
+    ["zh-CN", "internal_error", "处理失败"],
+    ["zh-CN", "unexpected_test_code", "操作未完成"],
+    ["en", "task_not_awaiting_approval", "no longer awaiting approval"],
+    ["en", "task_or_space_archived", "archived"],
+    ["en", "internal_error", "Could not complete"],
+    ["en", "unexpected_test_code", "Action could not be completed"],
+    ["ja", "task_not_awaiting_approval", "確認待ちではありません"],
+    ["ja", "task_or_space_archived", "アーカイブ済み"],
+    ["ja", "unexpected_test_code", "操作を完了できませんでした"],
+    ["ko", "task_not_awaiting_approval", "확인 대기 상태가 아닙니다"],
+    ["ko", "task_or_space_archived", "보관되어"],
+    ["ko", "unexpected_test_code", "작업을 완료하지 못했습니다"],
+  ];
+  for (const [locale, errorCode, expected] of cases) {
+    const {page} = await setup(t, true, {
+      language: locale,
+      has_pin: false,
+      pending_approvals: [],
+      pending_task_approvals: [
+        {
+          task_id: `tsk_err_${locale}_${errorCode}`,
+          space_id: "default",
+          token_id: "tok_1",
+          token_label: "Muse",
+          title: "Error localization test",
+          goal: "Trigger localized error toast",
+          root: "work",
+          cwd: "repo",
+          spec_hash: "sha256-err",
+          workspace_mode: "managed_worktree",
+          require_plan_review: true,
+          acceptance_count: 1,
+          out_of_scope_count: 1,
+          created_at: "2026-12-26T00:00:00Z",
+          expires_in_sec: 300,
+        },
+      ],
+    });
+    await page.evaluate((code) => {
+      const original = window.fetch;
+      window.fetch = (path, options) => {
+        if (path.includes("/task-approvals/") && options?.method === "POST") {
+          return Promise.resolve(Response.json({ error: code }, { status: 409 }));
+        }
+        return original(path, options);
+      };
+    }, errorCode);
+    await page.locator(`#task-pending-list button`).first().click();
+    await page.locator("#toast").waitFor({ state: "visible" });
+    const toast = await page.locator("#toast").textContent();
+    assert.ok(toast && toast.includes(expected), `[${locale}/${errorCode}] expected "${expected}", got "${toast}"`);
+    assert.ok(!toast.includes(errorCode), `[${locale}/${errorCode}] leaked raw code "${errorCode}"`);
+    await page.close();
+  }
+});
+
+test("Issue #74: remote Full tier allows 1-3 days with exposure callout and blocks >24h without PIN", async t => {
+  const {page, update} = await setup(t, true, { exposure: "public", exposure_channel: "cloudflare_named", has_pin: false });
+  await page.locator("#timed-switch").click();
+  await page.locator("#tm-custom-days-btn").click();
+  const daysInput = page.locator("#tm-days-input");
+  await daysInput.fill("5");
+  await page.locator("#tm-tier-full").click();
+  // P2-08: switching Sandbox (5 days) -> Full preserves invalid "5" instead of silently clamping to "3".
+  assert.equal(await daysInput.inputValue(), "5");
+  assert.equal(await daysInput.getAttribute("aria-invalid"), "true");
+  assert.equal(await page.locator("#tm-confirm-btn").isDisabled(), true);
+  // P2-09: exposure_channel distinguishes Cloudflare Named Tunnel vs Tailscale Funnel vs Tailscale Serve.
+  await page.locator("#tm-exposure-callout").waitFor({ state: "visible" });
+  assert.ok((await page.locator("#tm-exposure-callout").textContent()).includes("Cloudflare"));
+  await update({ exposure: "public", exposure_channel: "tailscale_funnel" });
+  assert.ok((await page.locator("#tm-exposure-callout").textContent()).includes("Tailscale Funnel"));
+  await update({ exposure: "tailnet", exposure_channel: "tailscale_serve" });
+  assert.ok((await page.locator("#tm-exposure-callout").textContent()).includes("Tailnet"));
+  // P2-09: unknown exposure_channel falls back conservatively to legacy exposure="public" (never "local").
+  await update({ exposure: "public", exposure_channel: "unknown_future_channel" });
+  assert.ok((await page.locator("#tm-exposure-callout").textContent()).includes("公网 HTTPS"));
+  await update({ exposure: "local", exposure_channel: "local" });
+  await page.locator("#tm-exposure-callout").waitFor({ state: "visible" });
+  // Return to public for remaining validation assertions.
+  await update({ exposure: "public", exposure_channel: "cloudflare_named" });
+  await daysInput.fill("4");
+  await page.locator("#tm-preset-900").click();
+  await page.locator("#tm-custom-days-btn").click();
+  assert.equal(await daysInput.inputValue(), "4");
+  assert.equal(await daysInput.getAttribute("aria-invalid"), "true");
+  assert.equal(await page.locator("#tm-confirm-btn").isDisabled(), true);
+  await daysInput.fill("3");
+  assert.equal(await daysInput.getAttribute("aria-invalid"), "false");
+  await page.locator("#tm-long-confirm-input").fill("3");
+  await page.locator("#tm-ack-checkbox").check();
+  await page.locator("#tm-pin-missing-notice").waitFor({ state: "visible" });
+  assert.equal(await page.locator("#tm-confirm-btn").isDisabled(), true);
+});
+
+test("Issue #74: desktop Full tier allows 1-3 days with exposure callout and rejects 4 days", async t => {
+  const {page} = await setup(t, false, {
+    desktop: { exec_enabled: true, provider: { kind: "cloudflare_named", tunnel_id: "t1", hostname: "a.example" } },
+  });
+  await page.locator("#auto-exec-switch").click();
+  await page.getByRole("button", { name: "自定义天数", exact: true }).click();
+  const daysInput = page.getByRole("spinbutton", { name: /天/ });
+  await daysInput.fill("5");
+  await page.getByRole("button", { name: "完全放行", exact: true }).click();
+  // P2-08: switching Sandbox (5 days) -> Full and re-clicking Custom Days preserves "5".
+  assert.equal(await daysInput.inputValue(), "5");
+  assert.equal(await daysInput.getAttribute("aria-invalid"), "true");
+  await page.getByRole("button", { name: "自定义天数", exact: true }).click();
+  assert.equal(await daysInput.inputValue(), "5");
+  assert.equal(await daysInput.getAttribute("aria-invalid"), "true");
+  await page.locator('[data-slot="exposure-callout"]').waitFor({ state: "visible" });
+  assert.ok((await page.locator('[data-slot="exposure-callout"]').textContent()).includes("Cloudflare"));
+  // P2-09: switching desktop providerKind resets acknowledged checkbox.
+  await daysInput.fill("3");
+  assert.equal(await daysInput.getAttribute("aria-invalid"), "false");
+  assert.ok((await page.locator("#long-duration-label").textContent()).includes("24 小时"));
+  const ackBox = page.locator('[role="dialog"] input[type=checkbox]:not([name])');
+  await ackBox.check();
+  assert.equal(await ackBox.isChecked(), true);
+  await page.evaluate(() => window.renderQA({ desktop: { exec_enabled: true, provider: { kind: "tailscale" } } }));
+  assert.equal(await ackBox.isChecked(), false);
+});
+
+test("B-01: remote approval console localizes full_grant_conflict across all four languages", async t => {
+  const cases = [
+    ["zh-CN", "已有其他 Muse 开启了完全放行"],
+    ["en", "Another Muse already has an active Full grant"],
+    ["ja", "別の Muse で完全自動承認が有効です"],
+    ["ko", "다른 Muse에 전체 허용이 이미 활성화되어 있습니다"],
+  ];
+  for (const [locale, expected] of cases) {
+    const {page} = await setup(t, true, { language: locale, run_id: "r1", has_pin: false });
+    await page.evaluate(() => {
+      const original = window.fetch;
+      window.fetch = (path, options) => {
+        if (path.endsWith("/timed-grants") && options?.method === "POST") {
+          return Promise.resolve(Response.json({ error: "full_grant_conflict" }, { status: 409 }));
+        }
+        return original(path, options);
+      };
+    });
+    await page.locator("#timed-switch").click();
+    await page.locator("#tm-tier-full").click();
+    await page.locator("#tm-ack-checkbox").check();
+    await page.waitForFunction(() => !document.getElementById("tm-confirm-btn").disabled, null, { timeout: 10000 });
+    await page.locator("#tm-confirm-btn").click();
+    await page.locator("#tm-error").waitFor({ state: "visible" });
+    const msg = await page.locator("#tm-error").textContent();
+    assert.ok(msg && msg.includes(expected), `[${locale}] expected "${expected}", got "${msg}"`);
+    await page.close();
+  }
+});
+
+test("C-01: remote approval console localizes full_single_token_only distinctly from full_grant_conflict", async t => {
+  const cases = [
+    ["zh-CN", "完全放行仅支持逐个 Muse 令牌单独开启", "已有其他 Muse 开启了完全放行"],
+    ["en", "only be enabled for one Muse token at a time", "Another Muse already has an active Full grant"],
+    ["ja", "Muse トークンごとに 1 つずつ有効にしてください", "別の Muse で完全自動承認が有効です"],
+    ["ko", "Muse 토큰 하나씩만 활성화할 수 있습니다", "다른 Muse에 전체 허용이 이미 활성화되어 있습니다"],
+  ];
+  for (const [locale, expected, forbidden] of cases) {
+    const {page} = await setup(t, true, { language: locale, run_id: "r1", has_pin: false });
+    await page.evaluate(() => {
+      const original = window.fetch;
+      window.fetch = (path, options) => {
+        if (path.endsWith("/timed-grants") && options?.method === "POST") {
+          return Promise.resolve(Response.json({ error: "full_single_token_only" }, { status: 400 }));
+        }
+        return original(path, options);
+      };
+    });
+    await page.locator("#timed-switch").click();
+    await page.locator("#tm-tier-full").click();
+    await page.locator("#tm-ack-checkbox").check();
+    await page.waitForFunction(() => !document.getElementById("tm-confirm-btn").disabled, null, { timeout: 10000 });
+    await page.locator("#tm-confirm-btn").click();
+    await page.locator("#tm-error").waitFor({ state: "visible" });
+    const msg = await page.locator("#tm-error").textContent();
+    assert.ok(msg && msg.includes(expected), `[${locale}] expected "${expected}", got "${msg}"`);
+    assert.ok(!msg.includes(forbidden), `[${locale}] must not show conflict message: "${msg}"`);
+    await page.close();
+  }
+});
+
+test("Phase 3: batch accept dialog preselects only clean delivered tasks and prunes stale snapshots", async t => {
+  const mkReviewTask = (id, title, seq, latestResult) => ({
+    ...modelTask,
+    task_id: id,
+    space_id: "default",
+    status: "awaiting_review",
+    last_change_seq: seq,
+    spec: { ...modelTask.spec, title },
+    latest_result: latestResult,
+  });
+  const mkResult = (taskId, driftWarnings) => ({
+    task_id: taskId,
+    status: "awaiting_review",
+    revision: 1,
+    git_evidence: {
+      git_available: true,
+      workspace_mode: "inplace",
+      new_commits: [],
+      task_changed_files: ["src/app.ts"],
+      preexisting_dirty_files: [],
+      sensitive_paths_touched: [],
+      out_of_scope_paths_touched: [],
+      diff_stat: "1 file changed",
+      drift_warnings: driftWarnings,
+      evidence_complete: true,
+    },
+    handoff_files: [],
+    verification_runs: [],
+    checklist: [{ criterion: "ok", status: "passed", evidence: "" }],
+    failed_attempts: [],
+    unverified: [],
+    side_effects: [],
+    summary: "done",
+    summary_truncated: false,
+    submitted_at: "2026-12-26T00:00:00Z",
+  });
+
+  // 1. All-drift -> 0 preselected.
+  const drift1 = mkReviewTask("tsk_ba_d1", "Drift One", 10, mkResult("tsk_ba_d1", ["drift!"]));
+  const drift2 = mkReviewTask("tsk_ba_d2", "Drift Two", 11, mkResult("tsk_ba_d2", ["drift!"]));
+  const {page, update, calls} = await setup(t, false, {
+    ...modelState,
+    language: "zh-CN",
+    view: "page",
+    taskRows: [drift1, drift2],
+  });
+  await page.getByRole("button", { name: "批量验收（2）" }).click();
+  let dialog = page.getByRole("dialog");
+  assert.equal(await dialog.locator('input[type="checkbox"]:checked').count(), 0);
+  await dialog.getByRole("button", { name: "取消" }).click();
+
+  // 2. Drift + missing result -> 0 preselected, missing-result badge visible.
+  const missing = mkReviewTask("tsk_ba_m1", "No Result", 12, null);
+  await update({ taskRows: [drift1, missing] });
+  await page.evaluate(() => window.emitTasksChanged(2));
+  await page.getByRole("button", { name: "批量验收（2）" }).click();
+  dialog = page.getByRole("dialog");
+  assert.equal(await dialog.locator('input[type="checkbox"]:checked').count(), 0);
+  await dialog.getByText("缺少交付结果").waitFor();
+  await dialog.getByRole("button", { name: "取消" }).click();
+
+  // 2b. Missing version sequence -> checkbox disabled & warning badge visible.
+  const noSeqTask = { ...mkReviewTask("tsk_ba_ns", "No Seq", 13, mkResult("tsk_ba_ns", [])), last_change_seq: undefined };
+  await update({ taskRows: [drift1, noSeqTask] });
+  await page.evaluate(() => window.emitTasksChanged(25));
+  await page.getByRole("button", { name: "批量验收（2）" }).click();
+  dialog = page.getByRole("dialog");
+  assert.equal(await dialog.locator('input[type="checkbox"]:checked').count(), 0);
+  await dialog.getByText("缺少版本序号").waitFor();
+  assert.equal(await dialog.locator('input[type="checkbox"]').nth(1).isDisabled(), true);
+  await dialog.getByRole("button", { name: "取消" }).click();
+
+  // 3. Drift + clean -> only clean preselected; bumping last_change_seq prunes & shows notice.
+  const cleanResult = mkResult("tsk_ba_c1", []);
+  const clean = mkReviewTask("tsk_ba_c1", "Clean Task", 20, cleanResult);
+  await update({
+    taskRows: [drift1, clean],
+    batchAcceptOutcome: { accepted_ids: [], skipped: [{ task_id: "tsk_ba_c1", reason: "task_changed" }] },
+  });
+  await page.evaluate(() => window.emitTasksChanged(3));
+  await page.getByRole("button", { name: "批量验收（2）" }).click();
+  dialog = page.getByRole("dialog");
+  assert.equal(await dialog.locator('input[type="checkbox"]:checked').count(), 1);
+  // Bump clean task sequence while dialog is open -> auto-uncheck & show notice.
+  await update({ taskRows: [drift1, mkReviewTask("tsk_ba_c1", "Clean Task", 21, cleanResult)] });
+  await page.evaluate(() => window.emitTasksChanged(4));
+  await dialog.getByRole("status").waitFor();
+  assert.equal(await dialog.locator('input[type="checkbox"]:checked').count(), 0);
+  // Re-check updated task and submit -> sends expected snapshot { items: [{ task_id, expected_space_id, expected_change_seq }], note: null }.
+  await dialog.locator('input[type="checkbox"]').nth(1).check();
+  await dialog.getByRole("button", { name: "验收已选（1）" }).click();
+  const batchCall = (await calls()).find((c) => c.command === "batch_accept_agent_tasks");
+  assert.deepEqual(batchCall.args, {
+    items: [{ task_id: "tsk_ba_c1", expected_space_id: "default", expected_change_seq: 21 }],
+    note: null,
+  });
+  await dialog.getByTestId("batch-accept-skipped-list").waitFor();
+  await dialog.getByText("tsk_ba_c1").waitFor();
+  await dialog.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "关闭" }).click();
+
+  // 4. P1-05: 4 skipped tasks including 2 identical titles -> dialog stays open and shows ALL task IDs and reasons.
+  const dup1 = mkReviewTask("t-dup-1", "Duplicate Task", 30, mkResult("t-dup-1", []));
+  const dup2 = mkReviewTask("t-dup-2", "Duplicate Task", 31, mkResult("t-dup-2", []));
+  const sk3 = mkReviewTask("t-3", "Third Task", 32, mkResult("t-3", []));
+  const sk4 = mkReviewTask("t-4", "Fourth Task", 33, mkResult("t-4", []));
+  await update({
+    taskRows: [dup1, dup2, sk3, sk4],
+    batchAcceptOutcome: {
+      accepted_ids: [],
+      skipped: [
+        { task_id: "t-dup-1", reason: "task_changed" },
+        { task_id: "t-dup-2", reason: "space_changed" },
+        { task_id: "t-3", reason: "not_awaiting_review" },
+        { task_id: "t-4", reason: "task_archived" },
+      ],
+    },
+  });
+  await page.evaluate(() => window.emitTasksChanged(30));
+  await page.getByRole("button", { name: "批量验收（4）" }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "验收已选（4）" }).click();
+  const skippedList = dialog.getByTestId("batch-accept-skipped-list");
+  await skippedList.waitFor();
+  for (const [id, reason] of [
+    ["t-dup-1", "内容已更新"],
+    ["t-dup-2", "已移出原空间"],
+    ["t-3", "状态已变化"],
+    ["t-4", "已归档"],
+  ]) {
+    await skippedList.getByText(id).waitFor();
+    await skippedList.getByText(reason).waitFor();
+  }
+  assert.equal(await skippedList.getByText("Duplicate Task").count(), 2);
+  await dialog.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "关闭" }).click();
+  await dialog.waitFor({ state: "hidden" });
+
+  // 5. >50 selected tasks automatically chunk into 50 + 5 backend calls without exceeding backend limit.
+  const manyTasks = Array.from({ length: 55 }, (_, i) =>
+    mkReviewTask(`tsk_chunk_${i}`, `Chunk Task ${i}`, 100 + i, mkResult(`tsk_chunk_${i}`, [])),
+  );
+  const callsBeforeChunk = (await calls()).filter((c) => c.command === "batch_accept_agent_tasks").length;
+  await update({
+    taskRows: manyTasks,
+    batchAcceptOutcome: { accepted_ids: ["ok"], skipped: [] },
+  });
+  await page.evaluate(() => window.emitTasksChanged(160));
+  await page.getByRole("button", { name: "批量验收（55）" }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "验收已选（55）" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  const chunkCalls = (await calls())
+    .filter((c) => c.command === "batch_accept_agent_tasks")
+    .slice(callsBeforeChunk);
+  assert.equal(chunkCalls.length, 2);
+  assert.equal(chunkCalls[0].args.items.length, 50);
+  assert.equal(chunkCalls[1].args.items.length, 5);
+
+  // 6. P1-01a: 101 tasks where chunk 1 accepts 49 + skips 1 and chunk 2 fails ->
+  // shows full 4-group summary (49 accepted, 1 skipped, 50 uncertain, 1 unsent) and refreshes list.
+  const tasks101 = Array.from({ length: 101 }, (_, i) =>
+    mkReviewTask(`tsk_p101_${i}`, `P101 Task ${i}`, 300 + i, mkResult(`tsk_p101_${i}`, [])),
+  );
+  await update({
+    taskRows: tasks101,
+    batchAcceptOutcome: null,
+    batchAcceptOutcomes: [
+      {
+        ok: true,
+        data: {
+          accepted_ids: tasks101.slice(0, 49).map((x) => x.task_id),
+          skipped: [{ task_id: "tsk_p101_49", reason: "task_changed" }],
+        },
+      },
+      { ok: false, error: "chunk2 failed" },
+    ],
+  });
+  await page.evaluate(() => window.emitTasksChanged(400));
+  const listCallsBefore101 = await page.evaluate(() => window.listTaskCalls ?? 0);
+  await page.getByRole("button", { name: "批量验收（101）" }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "验收已选（101）" }).click();
+  const list101 = dialog.getByTestId("batch-accept-skipped-list");
+  await list101.waitFor();
+  await dialog.getByText("已验收 49 条，跳过 1 条，结果未确认 50 条，未发送 1 条。").waitFor();
+  await dialog.getByText("chunk2 failed").waitFor();
+  assert.equal(await list101.locator('[data-testid="batch-accept-uncertain-item"]').count(), 50);
+  assert.equal(await list101.locator('[data-testid="batch-accept-unsent-item"]').count(), 1);
+  assert.ok((await page.evaluate(() => window.listTaskCalls ?? 0)) > listCallsBefore101);
+  await dialog.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "关闭" }).click();
+
+  // 7. P1-01b: 3 tasks where chunk 1 throws with 0 prior results -> STILL refreshes list & marks 3 uncertain.
+  const tasks3 = [
+    mkReviewTask("tsk_throw_0", "Throw Task 0", 500, mkResult("tsk_throw_0", [])),
+    mkReviewTask("tsk_throw_1", "Throw Task 1", 501, mkResult("tsk_throw_1", [])),
+    mkReviewTask("tsk_throw_2", "Throw Task 2", 502, mkResult("tsk_throw_2", [])),
+  ];
+  await update({
+    taskRows: tasks3,
+    batchAcceptOutcomes: [{ throwError: "ipc lost" }],
+  });
+  await page.evaluate(() => window.emitTasksChanged(510));
+  const listCallsBeforeThrow = await page.evaluate(() => window.listTaskCalls ?? 0);
+  await page.getByRole("button", { name: "批量验收（3）" }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "验收已选（3）" }).click();
+  const throwList = dialog.getByTestId("batch-accept-skipped-list");
+  await throwList.waitFor();
+  await dialog.getByText("ipc lost").waitFor();
+  assert.equal(await throwList.locator('[data-testid="batch-accept-uncertain-item"]').count(), 3);
+  assert.ok((await page.evaluate(() => window.listTaskCalls ?? 0)) > listCallsBeforeThrow);
+  await dialog.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "关闭" }).click();
+
+  // 8. P1-01c: Mid-submit push removes 1 of 3 items -> button count & checkboxes stay synchronized.
+  const tasksMid = [
+    mkReviewTask("tsk_mid_0", "Mid Task 0", 600, mkResult("tsk_mid_0", [])),
+    mkReviewTask("tsk_mid_1", "Mid Task 1", 601, mkResult("tsk_mid_1", [])),
+    mkReviewTask("tsk_mid_2", "Mid Task 2", 602, mkResult("tsk_mid_2", [])),
+  ];
+  await update({
+    taskRows: tasksMid,
+    batchAcceptOutcomes: [{ defer: true }],
+  });
+  await page.evaluate(() => window.emitTasksChanged(610));
+  await page.getByRole("button", { name: "批量验收（3）" }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "验收已选（3）" }).click();
+  await page.waitForFunction(() => (window.pendingBatchAccept?.length ?? 0) === 1);
+  // Push removes tsk_mid_2 while submission is in-flight.
+  await update({ taskRows: tasksMid.slice(0, 2) });
+  await page.evaluate(() => window.emitTasksChanged(611));
+  await page.waitForFunction(
+    () => document.querySelectorAll('[role="dialog"] input[type="checkbox"]').length === 2,
+  );
+  assert.equal(await dialog.locator('input[type="checkbox"]:checked').count(), 2);
+  await dialog.getByRole("button", { name: "验收已选（2）" }).waitFor();
+  // Resolve deferred call as failed -> stays open in resultSummary mode and closes cleanly.
+  await page.evaluate(() => window.pendingBatchAccept.shift().resolve({ ok: false, error: "aborted" }));
+  await dialog.getByTestId("batch-accept-skipped-list").waitFor();
+  await dialog.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "关闭" }).click();
+
+  // 9. P1-01d: Same-ID last_change_seq bump mid-submit keeps 3 rows, syncs 2 checked & button (2),
+  // empty error falls back to localized text, and failed batch never auto-retries.
+  await update({
+    taskRows: tasksMid,
+    batchAcceptOutcomes: [{ defer: true }],
+  });
+  await page.evaluate(() => window.emitTasksChanged(620));
+  const callsBeforeSeqBump = (await calls()).filter((c) => c.command === "batch_accept_agent_tasks").length;
+  await page.getByRole("button", { name: "批量验收（3）" }).click();
+  dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "验收已选（3）" }).click();
+  await page.waitForFunction(() => (window.pendingBatchAccept?.length ?? 0) === 1);
+  const bumpedRows = [
+    tasksMid[0],
+    tasksMid[1],
+    mkReviewTask("tsk_mid_2", "Mid Task 2", 603, mkResult("tsk_mid_2", [])),
+  ];
+  await update({ taskRows: bumpedRows });
+  await page.evaluate(() => window.emitTasksChanged(621));
+  await page.waitForFunction(
+    () => document.querySelectorAll('[role="dialog"] input[type="checkbox"]:checked').length === 2,
+  );
+  assert.equal(await dialog.locator('input[type="checkbox"]').count(), 3);
+  await dialog.getByRole("button", { name: "验收已选（2）" }).waitFor();
+  await page.evaluate(() => window.pendingBatchAccept.shift().resolve({ ok: false, error: "" }));
+  await dialog.getByTestId("batch-accept-skipped-list").waitFor();
+  await dialog.getByRole("alert").getByText("请求失败").waitFor();
+  const callsAfterSeqBump = (await calls()).filter((c) => c.command === "batch_accept_agent_tasks").length;
+  assert.equal(callsAfterSeqBump, callsBeforeSeqBump + 1);
+  await dialog.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "关闭" }).click();
+});
+
+test("Issue #75: remote approval console renders WorkBuddy, CodeBuddy, and DeepSeek Harness routes", async t => {
+  const {page} = await setup(t, true, {
+    has_pin: false,
+    pending_approvals: [],
+    pending_task_approvals: [
+      ["workbuddy", "WorkBuddy"],
+      ["codebuddy", "CodeBuddy"],
+      ["dsh", "DeepSeek Harness"],
+    ].map(([worker, _label], idx) => ({
+      task_id: `tsk_i75_${idx}`,
+      space_id: "default",
+      token_id: "tok_1",
+      token_label: "Muse",
+      target_worker: worker,
+      effective_target_worker: worker,
+      routing_generation: 0,
+      direction: "muse_to_agent",
+      from: {kind: "muse", token_id: "tok_1", label: "Muse"},
+      to: {kind: "agent"},
+      title: `Route ${worker}`,
+      goal: "Check label",
+      root: "work",
+      cwd: "repo",
+      spec_hash: "sha256-i75",
+      workspace_mode: "managed_worktree",
+      require_plan_review: true,
+      acceptance_count: 1,
+      out_of_scope_count: 1,
+      created_at: "2026-12-26T00:00:00Z",
+      expires_in_sec: 300,
+    })),
+  });
+  for (const label of ["WorkBuddy", "CodeBuddy", "DeepSeek Harness"]) {
+    await page.locator("#task-pending-list").getByText(`Muse → ${label}`).waitFor();
+  }
+});
+
+for (const remote of [false, true]) {
+  const surface = remote ? "remote" : "desktop";
+  test(`${surface}: per-grant Adjust button preselects token and tier when all tokens are granted`, async t => {
+    const activeTokens = tokens.slice(0, 2);
+    const activeGrants = [
+      { ...grant("A"), tier: "sandbox" },
+      { ...grant("B"), tier: "full", expires_at_ms: Date.now() + 2 * 86400 * 1000 },
+    ];
+    const { page } = await setup(t, remote, {
+      tokens: activeTokens,
+      timed_grants: activeGrants,
+      has_pin: false,
+    });
+    if (remote) {
+      assert.equal(await page.locator("#timed-add-row").isVisible(), false);
+      await page.locator("#timed-list .btn-outline").nth(1).click();
+      assert.equal(await page.locator("#tm-tier-full").evaluate(el => el.classList.contains("active")), true);
+      assert.equal(await page.locator('[name="tm-token-choice"]').nth(1).isChecked(), true);
+    } else {
+      assert.equal(await page.getByRole("button", { name: "+ 为其他 Muse 开启" }).count(), 0);
+      await page.getByRole("button", { name: "调整", exact: true }).nth(1).click();
+      const dialog = page.getByRole("dialog");
+      await dialog.getByRole("heading", { name: "要开启完全放行吗？" }).waitFor();
+      assert.equal(await dialog.locator('[name="timed-grant-token"]').nth(1).isChecked(), true);
+    }
+  });
+}
+
+test("tasks: batch accept quick selection bar handles clean only, select all, clear, and drift warning", async t => {
+  const makeReviewTask = (id, title, driftWarnings = []) => ({
+    ...modelTask,
+    task_id: id,
+    space_id: "default",
+    status: "awaiting_review",
+    last_change_seq: 10,
+    spec: { ...modelTask.spec, title },
+    latest_result: {
+      task_id: id,
+      status: "awaiting_review",
+      revision: 1,
+      git_evidence: {
+        git_available: true,
+        workspace_mode: "managed_worktree",
+        new_commits: [],
+        task_changed_files: [],
+        preexisting_dirty_files: [],
+        sensitive_paths_touched: [],
+        out_of_scope_paths_touched: [],
+        diff_stat: "",
+        drift_warnings: driftWarnings,
+        evidence_complete: true,
+      },
+      verification_runs: [],
+      checklist: [],
+      summary: "ok",
+      summary_truncated: false,
+      submitted_at: "2026-12-26T00:00:00Z",
+    },
+  });
+  const rows = [
+    makeReviewTask("tsk_qs_1", "Clean 1"),
+    makeReviewTask("tsk_qs_2", "Clean 2"),
+    makeReviewTask("tsk_qs_3", "Drift 1", ["external change"]),
+  ];
+  const { page } = await setup(t, false, {
+    ...modelState,
+    language: "zh-CN",
+    view: "page",
+    taskRows: rows,
+    taskDetails: Object.fromEntries(rows.map(r => [r.task_id, r])),
+  });
+  await page.getByRole("button", { name: "批量验收（3）" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText("共 3 条待验收").waitFor();
+  await dialog.getByText("含告警 1 条").waitFor();
+  await dialog.getByRole("button", { name: "验收已选（2）" }).waitFor();
+
+  await dialog.getByRole("button", { name: "全选", exact: true }).click();
+  await dialog.getByRole("button", { name: "验收已选（3）" }).waitFor();
+  await dialog.getByText("已勾选 1 条含漂移警告或缺少交付结果的任务，请确认已逐项核对。").waitFor();
+
+  await dialog.getByRole("button", { name: "仅选干净项", exact: true }).click();
+  await dialog.getByRole("button", { name: "验收已选（2）" }).waitFor();
+  assert.equal(await dialog.getByText("已勾选 1 条含漂移警告或缺少交付结果的任务，请确认已逐项核对。").count(), 0);
+
+  await dialog.getByRole("button", { name: "全选", exact: true }).click();
+  await dialog.getByRole("button", { name: "清空", exact: true }).click();
+  await dialog.getByRole("button", { name: "验收已选（0）" }).waitFor();
+  assert.equal(await dialog.getByRole("button", { name: "验收已选（0）" }).isDisabled(), true);
+});
+
+test("Phase 5 P2-01/02/03: remote mixed banner, live badge language switch, and cross-poll Adjust focus recovery", async t => {
+  const activeTokens = tokens.slice(0, 2);
+  const mixedGrants = [
+    { ...grant("A"), tier: "sandbox" },
+    { ...grant("B"), tier: "full", expires_at_ms: Date.now() + 2 * 86400 * 1000 },
+  ];
+  const { page, update } = await setup(t, true, {
+    tokens: activeTokens,
+    timed_grants: mixedGrants,
+    has_pin: false,
+  });
+
+  // P2-01 + P2-02: mixed Full + Sandbox banner never implies both are Full, and conn-badge updates immediately on language switch.
+  const expectedByLocale = [
+    ["zh-CN", "另含 1 个沙箱免审批", "监听中"],
+    ["en", "+1 sandbox", "Listening"],
+    ["ja", "ほかサンドボックス 1 件", "監視中"],
+    ["ko", "샌드박스 1개 포함", "대기 중"],
+  ];
+  for (const [locale, bannerSub, connLabel] of expectedByLocale) {
+    await page.locator("#lang-toggle-btn").click();
+    await page.locator(`.lang-option[data-lang="${locale}"]`).click();
+    const bannerText = await page.locator("#timed-banner").innerText();
+    assert.ok(bannerText.includes(bannerSub), `[${locale}] expected "${bannerSub}" in "${bannerText}"`);
+    assert.equal(await page.locator("#conn-badge").innerText(), connLabel);
+  }
+
+  // P2-03: opening Adjust for B, surviving a poll DOM rebuild, then cancelling restores focus to the rebuilt Adjust button for B.
+  await page.locator('#timed-list [data-adjust-token-id="B"]').click();
+  await update({ seq: 11, timed_grants: mixedGrants });
+  await page.locator("#tm-cancel-btn").click();
+  const focusedToken = await page.evaluate(() => document.activeElement?.dataset?.adjustTokenId ?? null);
+  assert.equal(focusedToken, "B");
+
+  // P2-03 fallback: if B's grant disappears mid-dialog, focus falls back cleanly to #timed-switch.
+  await page.locator('#timed-list [data-adjust-token-id="B"]').click();
+  await update({ seq: 12, timed_grants: [mixedGrants[0]] });
+  await page.locator("#tm-cancel-btn").click();
+  const fallbackId = await page.evaluate(() => document.activeElement?.id ?? null);
+  assert.equal(fallbackId, "timed-switch");
+});
+
+test("v0.7.5 mesh safety notice: layered Connection checklist, per-OS help tooltip, and separate Serve/Funnel/Cloudflare exposure copy", async t => {
+  // 1. Desktop Connection page (Windows): Serve shows plain-language notice + `?` hover tooltip + Windows-specific checklist.
+  const { page, update } = await setup(t, false, {
+    view: "connection",
+    platform: "windows",
+    desktop: { exec_enabled: true, provider: { kind: "tailscale_serve", tunnel_id: "", hostname: "", https_port: 8443 } },
+  });
+  const notice = page.locator('[data-slot="tailscale-mesh-notice"]');
+  await notice.waitFor({ state: "visible" });
+  const serveText = await notice.innerText();
+  assert.ok(serveText.includes("不暴露公网"));
+  assert.ok(serveText.includes("文件共享或远程桌面"));
+  assert.equal(await page.locator("#tailscale-mesh-checklist").count(), 0);
+
+  // Hovering the `?` icon reveals the OS-specific hardening tooltip with the active port.
+  const helpBtn = notice.locator('[data-slot="tailscale-mesh-help"]');
+  await helpBtn.hover();
+  const winTip = await page.locator('[role="tooltip"]').innerText();
+  assert.ok(winTip.includes("Windows 收紧方式"));
+  assert.ok(winTip.includes("HTTPS :8443"));
+
+  await notice.getByRole("button", { name: "查看端口与自查清单" }).click();
+  const checklist = page.locator("#tailscale-mesh-checklist");
+  await checklist.waitFor({ state: "visible" });
+  const winChecklist = await checklist.innerText();
+  assert.ok(winChecklist.includes("135、139、445"));
+  assert.ok(winChecklist.includes("3389"));
+  assert.ok(!winChecklist.includes("5900"));
+  assert.ok(winChecklist.includes("HTTPS :8443"));
+  assert.ok(winChecklist.includes("不会改动你的系统防火墙"));
+
+  // macOS platform switches checklist & tooltip to macOS paths (and warns against Shields Up).
+  await update({ platform: "macos" });
+  const macChecklist = await checklist.innerText();
+  assert.ok(macChecklist.includes("系统设置 → 通用 → 共享"));
+  assert.ok(macChecklist.includes("5900"));
+  assert.ok(macChecklist.includes("Shields Up"));
+  assert.ok(!macChecklist.includes("3389"));
+
+  // Linux platform switches checklist to ufw/firewalld/nftables & tailscale0.
+  await update({ platform: "linux" });
+  const linuxChecklist = await checklist.innerText();
+  assert.ok(linuxChecklist.includes("tailscale0"));
+  assert.ok(linuxChecklist.includes("ufw / firewalld / nftables"));
+  assert.ok(!linuxChecklist.includes("系统设置 → 通用 → 共享"));
+
+  // Funnel shows distinct copy (public + Tailscale network), not Serve copy.
+  await update({ platform: "windows", desktop: { exec_enabled: true, provider: { kind: "tailscale", tunnel_id: "", hostname: "", https_port: 443 } } });
+  const funnelText = await notice.innerText();
+  assert.ok(funnelText.includes("Funnel 入口公网可达"));
+  assert.ok(!funnelText.includes("不暴露公网"));
+
+  // Cloudflare hides Tailscale mesh notice completely.
+  await update({ desktop: { exec_enabled: true, provider: { kind: "cloudflare_named", tunnel_id: "t1", hostname: "a.example", https_port: 443 } } });
+  assert.equal(await notice.count(), 0);
+
+  // 2. Remote approval modal: Serve / Funnel / Cloudflare each have distinct, non-mixed exposure descriptions.
+  const remote = await setup(t, true, { exposure: "public", exposure_channel: "cloudflare_named", has_pin: true });
+  await remote.page.locator("#timed-switch").click();
+  await remote.page.locator("#tm-tier-full").click();
+  const cfDesc = await remote.page.locator("#tm-exposure-desc").innerText();
+  assert.ok(cfDesc.includes("公网可达"));
+  assert.ok(!cfDesc.includes("Tailnet"));
+
+  await remote.update({ exposure: "public", exposure_channel: "tailscale_funnel" });
+  const fnDesc = await remote.page.locator("#tm-exposure-desc").innerText();
+  assert.ok(fnDesc.includes("公网可达"));
+  assert.ok(fnDesc.includes("Tailnet"));
+
+  await remote.update({ exposure: "tailnet", exposure_channel: "tailscale_serve" });
+  const svDesc = await remote.page.locator("#tm-exposure-desc").innerText();
+  assert.ok(svDesc.includes("Tailnet"));
+  assert.ok(svDesc.includes("文件共享或远程桌面"));
 });

@@ -13,6 +13,7 @@ import { Card, CardAction, CardContent, CardDescription, CardFooter, CardHeader,
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
+import { AppTooltip } from "@/components/ui/tooltip";
 import { Notice, type Confirmation } from "@/components/feedback";
 import { publicAddress } from "@/lib/setup-progress";
 import { formatBytes, formatTime, providerLabels, type BridgeModel, type RemoteDeviceIcon } from "@/lib/use-bridge";
@@ -282,12 +283,11 @@ export default function Overview({
           <CardContent className="flex flex-col gap-5">
             {s.status.url ? (
               <div className="flex min-w-0 items-center gap-2.5">
-                <code
-                  title={s.status.url}
-                  className="flex h-9 min-w-0 flex-1 items-center select-text rounded-md border border-input bg-background/70 px-3 font-mono text-xs font-normal text-foreground"
-                >
-                  <span className="truncate">{s.status.url}</span>
-                </code>
+                <AppTooltip content={s.status.url} className="max-w-sm break-all">
+                  <code className="flex h-9 min-w-0 flex-1 items-center select-text rounded-md border border-input bg-background/70 px-3 font-mono text-xs font-normal text-foreground">
+                    <span className="truncate">{s.status.url}</span>
+                  </code>
+                </AppTooltip>
                 <Button
                   size="sm"
                   variant="outline"
@@ -401,12 +401,11 @@ export default function Overview({
                 <div className="flex min-h-0 flex-1 flex-col gap-3">
                   {approvalUrl ? (
                     <div className="flex min-w-0 items-center gap-2">
-                      <code
-                        title={approvalUrl}
-                        className="flex h-9 min-w-0 flex-1 items-center select-text truncate rounded-md border border-input bg-background/70 px-3 py-1.5 font-mono text-xs font-normal text-foreground"
-                      >
-                        <span className="truncate">{approvalUrl}</span>
-                      </code>
+                      <AppTooltip content={approvalUrl} className="max-w-sm break-all">
+                        <code className="flex h-9 min-w-0 flex-1 items-center select-text truncate rounded-md border border-input bg-background/70 px-3 py-1.5 font-mono text-xs font-normal text-foreground">
+                          <span className="truncate">{approvalUrl}</span>
+                        </code>
+                      </AppTooltip>
                       <Button
                         size="sm"
                         variant="outline"

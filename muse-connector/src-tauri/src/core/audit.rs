@@ -2025,6 +2025,10 @@ pub(crate) fn query_agent_logs(
             let Some(message) = obj.get("message").and_then(Value::as_str) else {
                 continue;
             };
+            // Defense-in-depth: never expose legacy custom CLI path events to Agents.
+            if message.starts_with("Saved custom ") && message.contains(" CLI path:") {
+                continue;
+            }
             let ts = obj
                 .get("ts")
                 .and_then(Value::as_str)

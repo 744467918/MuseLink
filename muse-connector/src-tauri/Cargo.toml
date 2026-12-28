@@ -1,6 +1,6 @@
 [package]
 name = "muse-connector"
-version = "0.7.2"
+version = "0.7.5"
 description = "MuseLink extends what Muse can do on Windows, Linux, and macOS via Muse's official custom connector (no Muse account credentials) — dispatch tasks to local coding Agents (Claude Code, Codex, Antigravity, Cursor, and other MCP-compatible Agents) with isolated Git worktrees, DAG dependencies, and Git-evidence review, run sandboxed commands, and manage multiple devices with per-Muse tokens and out-of-band remote approval."
 license = "MIT"
 repository = "https://github.com/Aenvo/MuseLink"
@@ -30,6 +30,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = "1"
 axum = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "fs", "time", "sync", "process", "io-util"] }
 subtle = "2"
@@ -40,7 +41,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 dirs = "5"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_Services", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_WindowsAndMessaging"] }
+tauri-winrt-notification = "0.8"
+windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_Services", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

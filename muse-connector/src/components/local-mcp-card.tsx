@@ -9,6 +9,7 @@ import {
   Clipboard,
   Copy,
   FolderOpen,
+  Info,
   KeyRound,
   RefreshCw,
   ShieldCheck,
@@ -19,6 +20,8 @@ import { toast } from "sonner";
 import { useLanguage, type Language, type Translate } from "@/lib/i18n";
 import { CopyLabel } from "@/components/copy-label";
 import { AgentBrandLogo } from "@/components/tasks/brand-logos";
+import { ModelDefaults } from "@/components/tasks/cli-model";
+import { cliToolMeta } from "@/lib/cli-tools";
 import type { Confirmation } from "@/components/feedback";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -42,7 +45,7 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { AppTooltip, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   formatTime,
   type AgentTaskInboxMode,
@@ -58,7 +61,10 @@ type ClientPreset = "claude" | "codex" | "antigravity" | "cursor" | "generic";
 
 function buildCliAddCommand(preset: ClientPreset, endpoint: string, token: string): string | null {
   if (preset === "claude") {
-    return `claude mcp add --transport http muselink ${endpoint} --header "Authorization: Bearer ${token}"`;
+    return `claude mcp add --scope user --transport http muselink ${endpoint} --header "Authorization: Bearer ${token}"`;
+  }
+  if (preset === "antigravity") {
+    return `agy mcp add --header "Authorization: Bearer ${token}" muselink ${endpoint}`;
   }
   return null;
 }
@@ -280,12 +286,14 @@ export function LocalMcpPage({
   snapshot,
   confirm,
   onManageTokens,
+  onOpenRemoteApproval,
 }: {
   bridge: BridgeModel;
   snapshot: Snapshot;
   confirm: (value: Confirmation) => void;
   onManageTokens?: () => void;
   onOpenTasks?: () => void;
+  onOpenRemoteApproval?: () => void;
 }) {
   const { language, t, diagnostic } = useLanguage();
   const tasksSnap = snapshot.agent_tasks;
@@ -298,8 +306,10 @@ export function LocalMcpPage({
   const detectedCliTools = cliRunner?.detected_tools ?? [];
   const availableCliTools = detectedCliTools.filter((item) => item.available);
   const autoRunEnabled = Boolean(cliRunner?.auto_run_enabled);
-  const autoRunTool: LocalCliTool | null =
-    cliRunner?.auto_run_tool ?? availableCliTools[0]?.tool ?? null;
+  const autoRunTool: LocalCliTool | null = cliRunner?.auto_run_tool ?? null;
+  const allowedAutoTools: LocalCliTool[] = cliRunner?.allowed_auto_tools ?? [];
+  const allowedAutoToolSet = new Set<LocalCliTool>(allowedAutoTools);
+  const hasAvailableAllowedTool = availableCliTools.some((item) => allowedAutoToolSet.has(item.tool));
   const cliPermissionMode: CliPermissionMode = cliRunner?.permission_mode ?? "workspace_auto";
   const isWindows = snapshot.platform === "windows";
   const hasBrokenCustomCliPath = detectedCliTools.some((item) => Boolean(item.custom_path_error));
@@ -314,32 +324,43 @@ export function LocalMcpPage({
   const [mcpConfig, setMcpConfig] = useState<LocalMcpConfigView | null>(null);
   const [copiedKind, setCopiedKind] = useState<"config" | "brief" | "cli" | null>(null);
   const [customPathsOpen, setCustomPathsOpen] = useState<boolean>(hasBrokenCustomCliPath);
-  const savedClaudePath =
-    detectedCliTools.find((item) => item.tool === "claude")?.custom_path ?? "";
-  const savedCodexPath =
-    detectedCliTools.find((item) => item.tool === "codex")?.custom_path ?? "";
-  const [pathDrafts, setPathDrafts] = useState<Record<LocalCliTool, string>>({
-    claude: savedClaudePath,
-    codex: savedCodexPath,
-  });
-  const prevSavedPathsRef = useRef<Record<LocalCliTool, string>>({
-    claude: savedClaudePath,
-    codex: savedCodexPath,
-  });
+  const savedPathsMap: Partial<Record<LocalCliTool, string>> = {};
+  for (const item of detectedCliTools) {
+    savedPathsMap[item.tool] = item.custom_path ?? "";
+  }
+  const savedPathsKey = detectedCliTools
+    .map((item) => `${item.tool}:${item.custom_path ?? ""}`)
+    .join("|");
+  const [pathDrafts, setPathDrafts] = useState<Partial<Record<LocalCliTool, string>>>(savedPathsMap);
+  const prevSavedPathsRef = useRef<Partial<Record<LocalCliTool, string>>>(savedPathsMap);
   const [savingTool, setSavingTool] = useState<LocalCliTool | null>(null);
   const [pickingTool, setPickingTool] = useState<LocalCliTool | null>(null);
   const [toolErrors, setToolErrors] = useState<Partial<Record<LocalCliTool, string | null>>>({});
 
   useEffect(() => {
     const prev = prevSavedPathsRef.current;
-    if (prev.claude !== savedClaudePath || prev.codex !== savedCodexPath) {
-      setPathDrafts((current) => ({
-        claude: prev.claude !== savedClaudePath ? savedClaudePath : current.claude,
-        codex: prev.codex !== savedCodexPath ? savedCodexPath : current.codex,
-      }));
-      prevSavedPathsRef.current = { claude: savedClaudePath, codex: savedCodexPath };
+    let changed = false;
+    const nextSaved: Partial<Record<LocalCliTool, string>> = {};
+    for (const item of detectedCliTools) {
+      const val = item.custom_path ?? "";
+      nextSaved[item.tool] = val;
+      if ((prev[item.tool] ?? "") !== val) {
+        changed = true;
+      }
     }
-  }, [savedClaudePath, savedCodexPath]);
+    if (changed) {
+      setPathDrafts((current) => {
+        const updated: Partial<Record<LocalCliTool, string>> = { ...current };
+        for (const [toolKey, val] of Object.entries(nextSaved) as [LocalCliTool, string][]) {
+          if ((prev[toolKey] ?? "") !== val) {
+            updated[toolKey] = val;
+          }
+        }
+        return updated;
+      });
+      prevSavedPathsRef.current = nextSaved;
+    }
+  }, [savedPathsKey]);
 
   useEffect(() => {
     if (hasBrokenCustomCliPath) {
@@ -406,13 +427,32 @@ export function LocalMcpPage({
     );
   };
 
+  const toggleAllowedAutoTool = (tool: LocalCliTool) => {
+    const next = new Set(allowedAutoToolSet);
+    if (next.has(tool)) {
+      next.delete(tool);
+    } else {
+      next.add(tool);
+    }
+    const ordered = detectedCliTools
+      .map((item) => item.tool)
+      .filter((id) => next.has(id));
+    void bridge.run(
+      t("正在保存允许自动执行的工具"),
+      "set_agent_task_allowed_auto_tools",
+      { tools: ordered },
+      t("允许自动执行的工具已保存"),
+    );
+  };
+
+  const [modelRefresh, setModelRefresh] = useState(0);
   const refreshCliTools = () => {
     void bridge.run(
       t("正在检测本机工具"),
       "refresh_local_cli_tools",
       undefined,
       t("已完成本机工具检测"),
-    );
+    ).then(result => { if (result.ok) setModelRefresh(n => n + 1); });
   };
 
   const pickCliExecutable = async (tool: LocalCliTool) => {
@@ -420,7 +460,7 @@ export function LocalMcpPage({
     setPickingTool(tool);
     try {
       const picked = await invoke<string | null>("pick_executable", {
-        kind: tool === "codex" ? "cli_codex" : "cli_claude",
+        kind: cliToolMeta(tool).pickerKind,
       });
       if (picked) {
         setPathDrafts((prev) => ({ ...prev, [tool]: picked }));
@@ -672,48 +712,50 @@ export function LocalMcpPage({
                   {connectedClients.map((client) => {
                     const activeNow = isClientRecentlyActive(client.last_seen_at);
                     return (
-                      <div
+                      <AppTooltip
                         key={client.client_id}
-                        title={t("最近活跃 {0} · 调用 {1} 次", formatTime(client.last_seen_at, language), client.request_count)}
-                        className="group/client flex items-center gap-2.5 rounded-[10px] border border-border bg-muted/20 px-3 py-2.5"
+                        content={t("最近活跃 {0} · 调用 {1} 次", formatTime(client.last_seen_at, language), client.request_count)}
                       >
-                        <AgentBrandLogo
-                          workerKind={client.worker_kind}
-                          workerName={client.name}
-                          className="mx-1 size-6 text-foreground"
-                        />
-                        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              className={`size-1.5 shrink-0 rounded-full ${activeNow ? "bg-status-success" : "bg-muted-foreground/60"}`}
-                              aria-hidden="true"
-                            />
-                            <span className="truncate text-xs font-medium text-foreground">
-                              {client.name}
-                            </span>
-                            {client.version ? (
-                              <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                                v{client.version}
+                        <div className="group/client flex items-center gap-2.5 rounded-[10px] border border-border bg-muted/20 px-3 py-2.5">
+                          <AgentBrandLogo
+                            workerKind={client.worker_kind}
+                            workerName={client.name}
+                            className="mx-1 size-6 text-foreground"
+                          />
+                          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`size-1.5 shrink-0 rounded-full ${activeNow ? "bg-status-success" : "bg-muted-foreground/60"}`}
+                                aria-hidden="true"
+                              />
+                              <span className="truncate text-xs font-medium text-foreground">
+                                {client.name}
                               </span>
-                            ) : null}
+                              {client.version ? (
+                                <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                                  v{client.version}
+                                </span>
+                              ) : null}
+                            </div>
+                            <span className="truncate text-[11px] text-muted-foreground tabular-nums">
+                              {activeNow
+                                ? t("最近活跃 {0}", formatTime(client.last_seen_at, language))
+                                : t("历史记录 · {0}", formatTime(client.last_seen_at, language))}
+                            </span>
                           </div>
-                          <span className="truncate text-[11px] text-muted-foreground tabular-nums">
-                            {activeNow
-                              ? t("最近活跃 {0}", formatTime(client.last_seen_at, language))
-                              : t("历史记录 · {0}", formatTime(client.last_seen_at, language))}
-                          </span>
+                          <AppTooltip content={t("移除记录")}>
+                            <button
+                              type="button"
+                              aria-label={t("移除 {0}", client.name)}
+                              disabled={busy}
+                              onClick={() => removeConnectedClient(client.client_id)}
+                              className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground/70 opacity-75 transition-colors hover:bg-accent hover:text-foreground group-hover/client:opacity-100 disabled:pointer-events-none disabled:opacity-40"
+                            >
+                              <X className="size-3.5" />
+                            </button>
+                          </AppTooltip>
                         </div>
-                        <button
-                          type="button"
-                          aria-label={t("移除 {0}", client.name)}
-                          title={t("移除记录")}
-                          disabled={busy}
-                          onClick={() => removeConnectedClient(client.client_id)}
-                          className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground/70 opacity-75 transition-colors hover:bg-accent hover:text-foreground group-hover/client:opacity-100 disabled:pointer-events-none disabled:opacity-40"
-                        >
-                          <X className="size-3.5" />
-                        </button>
-                      </div>
+                      </AppTooltip>
                     );
                   })}
                 </div>
@@ -833,6 +875,13 @@ export function LocalMcpPage({
                 <p className="text-caption text-muted-foreground">
                   {t("预览中已隐藏完整密钥，复制时会自动填入完整本地密钥。")}
                 </p>
+                {preset === "antigravity" ? (
+                  <p className="text-caption text-muted-foreground">
+                    {t(
+                      "首次使用 agy 自动执行前，请先在终端运行一次 agy 完成账号登录，并执行上方 CLI 命令绑定本机 MCP（agy CLI 的 MCP 配置可能独立于 Antigravity 桌面端）。",
+                    )}
+                  </p>
+                ) : null}
               </div>
 
               <Separator />
@@ -844,7 +893,19 @@ export function LocalMcpPage({
                       {t("任务确认方式")}
                     </label>
                     <p className="text-xs leading-[18px] text-muted-foreground">
-                      {t("控制 Muse 派发的新任务是否先经本机确认；设为直接接收后，任务将直接进入待接取队列并提醒。")}
+                      {t("控制 Muse 派发的新任务是否先经确认（桌面端或手机远程审批页均可放行）；设为直接接收后将直接进入待接取队列。")}
+                      {inboxMode === "strict_approval" && !snapshot.remote_approval.enabled && onOpenRemoteApproval ? (
+                        <>
+                          {" "}
+                          <button
+                            type="button"
+                            onClick={onOpenRemoteApproval}
+                            className="inline cursor-pointer font-medium text-link-accent hover:underline"
+                          >
+                            {t("开启手机远程审批 →")}
+                          </button>
+                        </>
+                      ) : null}
                     </p>
                   </div>
                   <Select
@@ -908,12 +969,19 @@ export function LocalMcpPage({
                       id="agent-task-auto-run"
                       aria-label={t("任务确认后自动开始执行")}
                       checked={autoRunEnabled}
-                      disabled={busy || (!autoRunEnabled && availableCliTools.length === 0)}
-                      onCheckedChange={(checked) =>
-                        updateCliSettings(checked, autoRunTool, cliPermissionMode)
-                      }
+                      disabled={busy || (!autoRunEnabled && !hasAvailableAllowedTool)}
+                      onCheckedChange={(checked) => {
+                        updateCliSettings(checked, autoRunTool, cliPermissionMode);
+                      }}
                     />
                   </div>
+                  {!hasAvailableAllowedTool && (autoRunEnabled || availableCliTools.length > 0) ? (
+                    <p className="text-xs leading-[18px] text-status-warning">
+                      {autoRunEnabled
+                        ? t("已开启自动执行，但尚未勾选任何当前可用的工具，任务将保持排队等待")
+                        : t("请先在下方勾选至少一个可用工具，再开启自动执行")}
+                    </p>
+                  ) : null}
 
                   <div className="flex flex-col gap-2 rounded-lg border border-border/80 bg-muted/20 px-3 py-2 text-xs">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -928,36 +996,59 @@ export function LocalMcpPage({
                             const statusLabel = item.available
                               ? item.source === "custom"
                                 ? t("可用 · 自定义")
-                                : t("可用")
+                                : item.source === "editor_plugin"
+                                  ? item.source_detail
+                                    ? t("可用 · {0} 插件", item.source_detail)
+                                    : t("可用 · 编辑器插件")
+                                  : item.source === "desktop_app"
+                                    ? t("可用 · 桌面版")
+                                    : t("可用")
                               : item.custom_path_error
                                 ? t("路径不可用")
                                 : t("未安装");
+                            const statusTip =
+                              item.source === "editor_plugin" || item.source === "desktop_app"
+                                ? [
+                                    item.source_detail ? item.source_detail : null,
+                                    item.executable ? t("当前使用：{0}", item.executable) : null,
+                                    t("安装独立 CLI 后会自动优先使用，点击也可直接指定自定义 CLI 路径"),
+                                  ]
+                                    .filter(Boolean)
+                                    .join(" · ")
+                                : item.executable
+                                  ? t("当前使用：{0}", item.executable)
+                                  : item.custom_path_error
+                                    ? item.custom_path_error
+                                    : t("点击可手动指定 {0} 命令行路径", item.label);
                             return (
-                              <span
-                                key={item.tool}
-                                title={item.executable ?? item.custom_path ?? undefined}
-                                className="inline-flex items-center gap-1.5 text-muted-foreground"
-                              >
-                                <span
-                                  className={`size-1.5 rounded-full ${dotClass}`}
-                                  aria-hidden="true"
-                                />
-                                <span className={item.available ? "text-foreground" : "text-muted-foreground"}>
-                                  {item.label}
-                                </span>
-                                <span
-                                  className={`text-[11px] ${
-                                    item.custom_path_error ? "text-status-warning" : "opacity-75"
-                                  }`}
+                              <AppTooltip key={item.tool} content={statusTip} className="max-w-sm break-all">
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => setCustomPathsOpen(true)}
+                                  className="inline-flex cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground disabled:pointer-events-none"
                                 >
-                                  {statusLabel}
-                                </span>
-                              </span>
+                                  <span
+                                    className={`size-1.5 rounded-full ${dotClass}`}
+                                    aria-hidden="true"
+                                  />
+                                  <span className={item.available ? "text-foreground" : "text-muted-foreground"}>
+                                    {item.label}
+                                  </span>
+                                  <span
+                                    className={`text-[11px] ${
+                                      item.custom_path_error ? "text-status-warning" : "opacity-75"
+                                    }`}
+                                  >
+                                    {statusLabel}
+                                  </span>
+                                </button>
+                              </AppTooltip>
                             );
                           })
                         ) : (
                           <span className="text-muted-foreground">
-                            {t("需先在本机安装 Claude Code 或 Codex 命令行工具，才支持自动拉起执行。")}
+                            {t("需先在本机安装 Claude Code、Codex 或 Antigravity（agy）命令行工具，才支持自动拉起执行。")}
                           </span>
                         )}
                       </div>
@@ -1000,156 +1091,224 @@ export function LocalMcpPage({
                     </div>
 
                     {customPathsOpen && detectedCliTools.length > 0 ? (
-                      <div className="flex flex-col gap-3 border-t border-border/60 pt-2.5">
+                      <div className="flex flex-col gap-2 border-t border-border/60 pt-2.5">
                         <p className="text-[11px] leading-relaxed text-muted-foreground">
-                          {t("便携版或未加入系统 PATH 的工具可在此直接指定底层命令行文件，保存前会自动验证可执行性。")}
+                          {t("自动检测优先使用独立 CLI；便携版、未加入 PATH 或需切换来源时可在此手动指定路径。")}
                         </p>
-                        {detectedCliTools.map((item) => {
-                          const savedCustom = item.custom_path ?? "";
-                          const draft = pathDrafts[item.tool] ?? "";
-                          const trimmedDraft = draft.trim();
-                          const isSavingThis = savingTool === item.tool;
-                          const isPickingThis = pickingTool === item.tool;
-                          const isBusyThis = busy || savingTool !== null || isPickingThis;
-                          const inlineError = toolErrors[item.tool] ?? item.custom_path_error ?? null;
-                          const placeholder =
-                            item.tool === "codex"
-                              ? isWindows
-                                ? "D:\\CodexPortable\\app\\resources\\codex.exe"
-                                : "/usr/local/bin/codex"
-                              : isWindows
-                                ? "C:\\Users\\you\\.local\\bin\\claude.exe"
-                                : "/usr/local/bin/claude";
-                          return (
-                            <div
-                              key={item.tool}
-                              className="flex flex-col gap-1.5 rounded-md border border-border/70 bg-background/60 p-2.5"
-                            >
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div className="flex items-center gap-2">
+                        <div className="flex flex-col divide-y divide-border/60">
+                          {detectedCliTools.map((item) => {
+                            const savedCustom = item.custom_path ?? "";
+                            const draft = pathDrafts[item.tool] ?? "";
+                            const trimmedDraft = draft.trim();
+                            const isSavingThis = savingTool === item.tool;
+                            const isPickingThis = pickingTool === item.tool;
+                            const isBusyThis = busy || savingTool !== null || isPickingThis;
+                            const inlineError = toolErrors[item.tool] ?? item.custom_path_error ?? null;
+                            const meta = cliToolMeta(item.tool);
+                            const examplePath = isWindows
+                              ? meta.windowsPlaceholder
+                              : meta.unixPlaceholder;
+                            const toolHint =
+                              item.tool === "claude"
+                                ? t("安装独立 Claude Code CLI 后会自动优先使用；如需跳过 VS Code / Cursor 插件，可直接在此指定独立 claude.exe / claude.cmd（指定后不再读取编辑器插件设置）。")
+                                : item.tool === "codex"
+                                  ? t("自动检测优先使用独立 CLI，也会识别标准安装位置的 Codex Desktop 内置程序；便携包或自定义位置可指向 resources\\codex.exe。")
+                                  : t(
+                                      "请指向底层 agy 命令行程序而非 Antigravity 桌面端（Windows 默认通常位于 %LOCALAPPDATA%\\agy\\bin\\agy.exe，macOS/Linux 通常位于 ~/.local/bin/agy）。",
+                                    );
+                            return (
+                              <div
+                                key={item.tool}
+                                className="flex flex-col gap-2 py-2.5 first:pt-1 last:pb-0.5"
+                              >
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  <AgentBrandLogo brand={meta.brand} className="size-3.5" />
                                   <span className="text-xs font-medium text-foreground">
                                     {item.label}
                                   </span>
                                   {item.custom_path_error ? (
-                                    <Badge variant="warning" className="text-[10px]">
+                                    <Badge variant="warning" className="h-[18px] px-1.5 py-0 text-[10px]">
                                       {t("路径不可用")}
                                     </Badge>
                                   ) : item.source === "custom" ? (
-                                    <Badge variant="outline" className="text-[10px]">
+                                    <Badge variant="outline" className="h-[18px] px-1.5 py-0 text-[10px]">
                                       {t("自定义路径")}
                                     </Badge>
+                                  ) : item.source === "editor_plugin" ? (
+                                    <Badge variant="secondary" className="h-[18px] px-1.5 py-0 text-[10px] font-normal">
+                                      {item.source_detail
+                                        ? t("{0} 插件", item.source_detail)
+                                        : t("编辑器插件")}
+                                    </Badge>
+                                  ) : item.source === "desktop_app" ? (
+                                    <Badge variant="secondary" className="h-[18px] px-1.5 py-0 text-[10px] font-normal">
+                                      {item.source_detail ?? t("桌面版")}
+                                    </Badge>
                                   ) : item.available ? (
-                                    <Badge variant="secondary" className="text-[10px]">
+                                    <Badge variant="secondary" className="h-[18px] px-1.5 py-0 text-[10px] font-normal">
                                       {t("自动检测")}
                                     </Badge>
                                   ) : null}
+                                  <AppTooltip content={toolHint} side="top" align="start" className="max-w-72 leading-relaxed">
+                                    <span
+                                      tabIndex={0}
+                                      aria-label={toolHint}
+                                      className="inline-flex size-4 cursor-help items-center justify-center rounded text-muted-foreground/75 transition-colors hover:text-foreground focus-visible:outline focus-visible:outline-ring"
+                                    >
+                                      <Info className="size-3" />
+                                    </span>
+                                  </AppTooltip>
                                 </div>
-                                {item.available && item.executable ? (
-                                  <span
-                                    title={item.executable}
-                                    className="max-w-full truncate font-mono text-[11px] text-muted-foreground"
-                                  >
-                                    {t("当前使用：{0}", item.executable)}
-                                  </span>
-                                ) : null}
-                              </div>
 
-                              <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center">
-                                <Input
-                                  value={draft}
-                                  disabled={isBusyThis}
-                                  placeholder={placeholder}
-                                  className="h-8 flex-1 font-mono text-xs"
-                                  onChange={(e) => {
-                                    const next = e.target.value;
-                                    setPathDrafts((prev) => ({ ...prev, [item.tool]: next }));
-                                    if (toolErrors[item.tool]) {
-                                      setToolErrors((prev) => ({ ...prev, [item.tool]: null }));
-                                    }
-                                  }}
-                                />
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <Button
-                                    type="button"
-                                    size="sm"
-                                    variant="outline"
-                                    className="h-8 px-2.5 text-xs"
-                                    disabled={isBusyThis}
-                                    onClick={() => void pickCliExecutable(item.tool)}
+                                <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center">
+                                  <AppTooltip
+                                    content={!draft && item.executable ? item.executable : undefined}
+                                    side="top"
+                                    align="start"
+                                    className="max-w-sm break-all"
                                   >
-                                    <FolderOpen data-icon="inline-start" className="size-3.5" />
-                                    {t("选择文件")}
-                                  </Button>
-                                  <Button
-                                    type="button"
-                                    size="sm"
-                                    className="h-8 px-2.5 text-xs"
-                                    disabled={
-                                      isBusyThis ||
-                                      !trimmedDraft ||
-                                      (trimmedDraft === savedCustom && !item.custom_path_error)
-                                    }
-                                    onClick={() => void saveCliPath(item.tool, item.label)}
-                                  >
-                                    {isSavingThis ? t("验证中…") : t("保存并验证")}
-                                  </Button>
-                                  {savedCustom ? (
+                                    <span className="flex w-full min-w-0 flex-1">
+                                      <Input
+                                        value={draft}
+                                        disabled={isBusyThis}
+                                        placeholder={item.executable ?? examplePath}
+                                        className="h-8 flex-1 bg-background/60 font-mono text-xs"
+                                        onChange={(e) => {
+                                          const next = e.target.value;
+                                          setPathDrafts((prev) => ({ ...prev, [item.tool]: next }));
+                                          if (toolErrors[item.tool]) {
+                                            setToolErrors((prev) => ({ ...prev, [item.tool]: null }));
+                                          }
+                                        }}
+                                      />
+                                    </span>
+                                  </AppTooltip>
+                                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                                     <Button
                                       type="button"
                                       size="sm"
-                                      variant="ghost"
-                                      className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground"
+                                      variant="outline"
+                                      className="h-8 px-2.5 text-xs"
                                       disabled={isBusyThis}
-                                      onClick={() => void clearCliPath(item.tool, item.label)}
+                                      onClick={() => void pickCliExecutable(item.tool)}
                                     >
-                                      {t("恢复自动检测")}
+                                      <FolderOpen data-icon="inline-start" className="size-3.5" />
+                                      {t("选择文件")}
                                     </Button>
-                                  ) : null}
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      className="h-8 px-2.5 text-xs"
+                                      disabled={
+                                        isBusyThis ||
+                                        !trimmedDraft ||
+                                        (trimmedDraft === savedCustom && !item.custom_path_error)
+                                      }
+                                      onClick={() => void saveCliPath(item.tool, item.label)}
+                                    >
+                                      {isSavingThis ? t("验证中…") : t("保存并验证")}
+                                    </Button>
+                                    {savedCustom ? (
+                                      <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="ghost"
+                                        className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground"
+                                        disabled={isBusyThis}
+                                        onClick={() => void clearCliPath(item.tool, item.label)}
+                                      >
+                                        {t("恢复自动检测")}
+                                      </Button>
+                                    ) : null}
+                                  </div>
                                 </div>
+
+                                {inlineError ? (
+                                  <p className="flex items-start gap-1.5 text-[11px] leading-relaxed text-status-warning">
+                                    <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                                    <span>{inlineError}</span>
+                                  </p>
+                                ) : null}
                               </div>
-
-                              {item.tool === "codex" ? (
-                                <p className="text-[11px] leading-relaxed text-muted-foreground">
-                                  {t("请指向底层命令行程序而非桌面启动器（例如 Codex Desktop 便携包通常位于 resources\\codex.exe）。")}
-                                </p>
-                              ) : null}
-
-                              {inlineError ? (
-                                <p className="flex items-start gap-1.5 text-[11px] leading-relaxed text-status-warning">
-                                  <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-                                  <span>{inlineError}</span>
-                                </p>
-                              ) : null}
-                            </div>
-                          );
-                        })}
+                            );
+                          })}
+                        </div>
                       </div>
                     ) : null}
                   </div>
 
-                  {availableCliTools.length > 0 ? (
+                  {availableCliTools.length > 0 || allowedAutoTools.length > 0 ? (
                     <div className="flex flex-col gap-3 pt-0.5">
+                      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                          <span className="text-[13px] font-medium text-foreground">
+                            {t("允许自动执行的工具")}
+                          </span>
+                          <p className="text-xs leading-[18px] text-muted-foreground">
+                            {t("仅勾选的工具可被后台自动拉起；支持勾选多个配合任务指定执行工具。")}
+                          </p>
+                        </div>
+                        <div
+                          role="group"
+                          aria-label={t("允许自动执行的工具")}
+                          className="flex flex-wrap items-center gap-1.5 sm:justify-end"
+                        >
+                          {detectedCliTools.map((item) => {
+                            const checked = allowedAutoToolSet.has(item.tool);
+                            const disabled = busy || (!checked && !item.available);
+                            return (
+                              <button
+                                key={item.tool}
+                                type="button"
+                                aria-pressed={checked}
+                                disabled={disabled}
+                                onClick={() => toggleAllowedAutoTool(item.tool)}
+                                className={
+                                  checked
+                                    ? "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-foreground/30 bg-accent px-2.5 text-xs font-medium text-foreground transition-colors focus-visible:outline focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-45"
+                                    : "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border border-border/80 bg-background/50 px-2.5 text-xs text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground focus-visible:outline focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-45"
+                                }
+                              >
+                                <AgentBrandLogo brand={cliToolMeta(item.tool).brand} className="size-3.5 shrink-0" />
+                                <span>{item.label}</span>
+                                {checked ? <Check className="size-3 shrink-0 text-foreground" /> : null}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
                       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
                         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                           <label htmlFor="agent-task-cli-tool" className="text-[13px] font-medium text-foreground">
                             {t("默认执行工具")}
                           </label>
                           <p className="text-xs leading-[18px] text-muted-foreground">
-                            {t("自动执行或点击「立即执行」时优先使用的本机命令行工具；其他本机 Agent 仍可通过复制任务指令接手。")}
+                            {t("任务未指定执行工具时优先使用的本机命令行工具；也可设为仅按任务指定执行。")}
                           </p>
+                          {autoRunTool && !allowedAutoToolSet.has(autoRunTool) ? (
+                            <p className="text-[11px] leading-snug text-status-warning">
+                              {t("当前默认工具未勾选允许自动执行，未定向任务将保持排队等待")}
+                            </p>
+                          ) : null}
                         </div>
                         <Select
-                          value={autoRunTool ?? availableCliTools[0].tool}
+                          value={autoRunTool ?? "__none__"}
                           disabled={busy}
                           onValueChange={(v) =>
-                            updateCliSettings(autoRunEnabled, v as LocalCliTool, cliPermissionMode)
+                            updateCliSettings(
+                              autoRunEnabled,
+                              v === "__none__" ? null : (v as LocalCliTool),
+                              cliPermissionMode,
+                            )
                           }
                         >
-                          <SelectTrigger id="agent-task-cli-tool" className="w-full shrink-0 sm:w-[160px]">
+                          <SelectTrigger id="agent-task-cli-tool" className="w-full shrink-0 sm:w-[190px]">
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
                             <SelectGroup>
+                              <SelectItem value="__none__">{t("仅按任务指定")}</SelectItem>
                               {detectedCliTools.map((item) => (
                                 <SelectItem key={item.tool} value={item.tool} disabled={!item.available}>
                                   {item.label}
@@ -1159,6 +1318,15 @@ export function LocalMcpPage({
                           </SelectContent>
                         </Select>
                       </div>
+
+                      {availableCliTools.length > 0 ? (
+                        <ModelDefaults
+                          bridge={bridge}
+                          tools={availableCliTools}
+                          primary={autoRunTool ?? availableCliTools[0]?.tool ?? null}
+                          refresh={modelRefresh}
+                        />
+                      ) : null}
 
                       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
                         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -1178,7 +1346,10 @@ export function LocalMcpPage({
                             updateCliSettings(autoRunEnabled, autoRunTool, v as CliPermissionMode)
                           }
                         >
-                          <SelectTrigger id="agent-task-cli-permission" className="w-full shrink-0 sm:w-[210px]">
+                          <SelectTrigger
+                            id="agent-task-cli-permission"
+                            className="w-full shrink-0 sm:w-auto sm:min-w-[220px] sm:max-w-[300px]"
+                          >
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>

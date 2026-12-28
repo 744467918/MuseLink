@@ -1,6 +1,6 @@
 import { useLanguage, type Translate } from "@/lib/i18n";
 import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Clipboard, ExternalLink, RefreshCw, Save } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, CircleHelp, Clipboard, ExternalLink, RefreshCw, Save, ShieldCheck } from "lucide-react";
 import { CopyLabel } from "@/components/copy-label";
 import { toast } from "sonner";
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card";
@@ -93,6 +93,7 @@ export default function Connection({
   const [authorized, setAuthorized] = useState(false);
   const [routed, setRouted] = useState(false);
   const [refreshingTools, setRefreshingTools] = useState(false);
+  const [meshChecklistOpen, setMeshChecklistOpen] = useState(false);
   const [renameCopied, setRenameCopied] = useState(false);
   const renameCopyTimer = useRef<number | null>(null);
   useEffect(() => () => {
@@ -169,6 +170,22 @@ export default function Connection({
   const draftDisplayPort = typeof draft.https_port === "number" && draft.https_port >= 1 && draft.https_port <= 65535
     ? draft.https_port
     : 443;
+
+  const meshPlatformChecklist = s.platform === "windows"
+    ? t("本机共享与远程桌面（Windows）：在「设置 → 网络和 Internet → 高级网络设置 → 高级共享设置」（Win10 见「控制面板 → 网络和共享中心」）关闭不需要的文件和打印机共享（端口 135、139、445），在「系统 → 远程桌面」关闭不需要的远程桌面（端口 3389），并保持 Windows 防火墙仅放行信任网络。")
+    : s.platform === "macos"
+      ? t("本机共享与远程访问（macOS）：在「系统设置 → 通用 → 共享」确认不需要的「文件共享」（SMB 端口 445）、「远程登录」（SSH 端口 22）与「屏幕共享」（端口 5900）保持关闭（系统默认关闭），并开启「系统设置 → 网络 → 防火墙」。")
+      : t("本机服务与防火墙（Linux）：核对是否监听 SSH（端口 22）、Samba（端口 445）或 VNC/RDP（端口 5900、3389），不需要时停用对应服务，或用 ufw / firewalld / nftables 限制 tailscale0 网卡的入站端口（不影响 Tailscale Serve 转发）。");
+
+  const meshAclChecklist = s.platform === "macos"
+    ? t("Tailscale 管理台（Access Controls / ACL）：仅保留信任设备在同一 Tailnet，进阶可在 Grants / ACL 中限制设备互访（使用 Serve 时需保留 Muse 访问本机 HTTPS :{0} 的规则；请勿开启 Shields Up 阻止传入连接）。", draftDisplayPort)
+    : t("Tailscale 管理台（Access Controls / ACL）：仅保留信任设备在同一 Tailnet，进阶可在 Grants / ACL 中限制设备互访（使用 Serve 时需保留 Muse 访问本机 HTTPS :{0} 的规则）。", draftDisplayPort);
+
+  const meshHoverTip = s.platform === "windows"
+    ? t("Windows 收紧方式：① 在「设置 → 网络和 Internet → 高级网络设置 → 高级共享设置」（Win10 见控制面板）关闭不需要的文件共享（135/139/445），在「系统 → 远程桌面」关闭不需要的远程桌面（3389）并核对 Windows 防火墙；② 进阶可在 Tailscale Access Controls（Grants / ACL）收紧互访，使用 Serve 时需保留 HTTPS :{0}。", draftDisplayPort)
+    : s.platform === "macos"
+      ? t("macOS 收紧方式：① 在「系统设置 → 通用 → 共享」确认文件共享（445）、远程登录（22）与屏幕共享（5900）按需保持关闭（默认关闭），并开启「网络 → 防火墙」；② 进阶可在 Tailscale Access Controls（Grants / ACL）收紧互访，使用 Serve 时需保留 HTTPS :{0}（勿开启 Shields Up）。", draftDisplayPort)
+      : t("Linux 收紧方式：① 停用不需要的 SSH（22）、Samba（445）或 VNC/RDP（5900/3389），或用 ufw / firewalld / nftables 限制 tailscale0 入站端口（不影响 Serve）；② 进阶可在 Tailscale Access Controls（Grants / ACL）收紧互访，使用 Serve 时需保留 HTTPS :{0}。", draftDisplayPort);
 
   const publicRemoteWithoutPin =
     !development
@@ -658,6 +675,58 @@ export default function Connection({
                 })}
             </li>
           </ul>
+          <div
+            data-slot="tailscale-mesh-notice"
+            className="flex flex-col gap-2 rounded-xl border border-border/80 bg-muted/30 px-3.5 py-2.5 text-caption leading-5 text-muted-foreground"
+          >
+            <div className="flex items-start gap-2">
+              <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-foreground/80" />
+              <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                <p className="text-foreground/90">
+                  <span>
+                    {draft.kind === "tailscale_serve"
+                      ? t("组网安全提醒：不暴露公网，但 Tailscale 默认允许同一账号下的设备互相访问本机共享服务。若本机未开启文件共享或远程桌面可放心使用；若开过，建议按需核对或通过访问控制收紧。")
+                      : t("组网安全提醒：Funnel 入口公网可达且依赖令牌校验（建议在「权限 → 远程审批」开启独立密码）；同时本机仍处于 Tailscale 网络内，若同网段连有其他设备，也建议按需核对本机共享或远程桌面开关。")}
+                  </span>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <button
+                        type="button"
+                        data-slot="tailscale-mesh-help"
+                        aria-label={t("查看当前系统的收紧指引")}
+                        className="ml-1 inline-flex cursor-pointer align-middle text-muted-foreground transition-colors hover:text-foreground focus-visible:outline focus-visible:outline-ring"
+                      >
+                        <CircleHelp className="size-3.5" aria-hidden="true" />
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent className="max-w-80 leading-5">
+                      {meshHoverTip}
+                    </TooltipContent>
+                  </Tooltip>
+                </p>
+                <button
+                  type="button"
+                  aria-expanded={meshChecklistOpen}
+                  aria-controls="tailscale-mesh-checklist"
+                  onClick={() => setMeshChecklistOpen((open) => !open)}
+                  className="inline-flex w-fit cursor-pointer items-center gap-1 text-xs font-medium text-foreground underline decoration-border underline-offset-4 transition-colors hover:opacity-80 focus-visible:outline focus-visible:outline-ring"
+                >
+                  {meshChecklistOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+                  <span>{meshChecklistOpen ? t("收起自查清单") : t("查看端口与自查清单")}</span>
+                </button>
+              </div>
+            </div>
+            {meshChecklistOpen ? (
+              <ul
+                id="tailscale-mesh-checklist"
+                className="list-disc space-y-1 border-t border-border/60 pt-2 pl-5 text-caption leading-5 text-muted-foreground"
+              >
+                <li>{meshPlatformChecklist}</li>
+                <li>{meshAclChecklist}</li>
+                <li>{t("说明：MuseLink 仅作安全提醒，不会改动你的系统防火墙或共享设置。")}</li>
+              </ul>
+            ) : null}
+          </div>
         </CardContent>
       </Card>
     ) : null}

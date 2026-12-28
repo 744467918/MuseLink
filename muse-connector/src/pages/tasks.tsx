@@ -1,6 +1,8 @@
+import type { LaunchChoice } from "@/components/tasks/cli-model";
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -9,8 +11,9 @@ import {
 } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowRight, CheckCircle2, Copy, Info, KeyRound, Settings2, Trash2 } from "lucide-react";
+import { ArrowRight, CheckCircle2, Copy, Info, KeyRound, RotateCcw, Settings2, Trash2 } from "lucide-react";
 import { toast } from "sonner";
+import { cliToolMeta, isManagedCliTool, targetWorkerMeta } from "@/lib/cli-tools";
 import { useLanguage } from "@/lib/i18n";
 import { isCollabBriefSynced, markCollabBriefSynced } from "@/lib/agent-setup";
 import type { Confirmation } from "@/components/feedback";
@@ -24,10 +27,11 @@ import {
   isReverseHandoff,
   isTerminal,
   mayHaveActiveExternalAgent,
-  statusMeta,
+  taskStatusMeta,
   trashCopy,
 } from "@/components/tasks/task-meta";
 import { TaskSidebar } from "@/components/tasks/task-sidebar";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -39,15 +43,169 @@ import {
 } from "@/components/ui/dialog";
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import {
   formatBytes,
+  type AcceptanceMode,
+  type AgentTaskInboxMode,
+  type BatchAcceptOutcome,
   type BridgeModel,
   type LocalCliTool,
+  type SpacePolicy,
+  type TargetWorker,
   type TaskDeleteOutcome,
   type TaskDetailView,
   type TaskSpaceSummary,
+  type WorkspaceMode,
 } from "@/lib/use-bridge";
+
+type ApprovalResult = Pick<TaskDetailView, "status" | "last_change_seq" | "terminal_reason" | "updated_at">;
+
+function isOlder(next: { last_change_seq?: number }, current: TaskDetailView) {
+  return (next.last_change_seq ?? 0) < (current.last_change_seq ?? 0);
+}
+
+function formatCountdown(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
+
+const EXTERNAL_MCP_WORKERS: TargetWorker[] = [
+  "cursor",
+  "workbuddy",
+  "codebuddy",
+  "dsh",
+  "omp",
+  "opencode",
+  "windsurf",
+  "cline",
+];
+const ALL_SPACE_POLICY_WORKERS: TargetWorker[] = [
+  "claude",
+  "codex",
+  "antigravity",
+  "cursor",
+  "workbuddy",
+  "codebuddy",
+  "dsh",
+  "omp",
+  "opencode",
+  "windsurf",
+  "cline",
+];
+const INHERIT_VALUE = "__inherit__";
+
+function normalizeSpacePolicy(policy: SpacePolicy | null | undefined): SpacePolicy | null {
+  if (!policy) return null;
+  const next: SpacePolicy = {};
+  if (policy.inbox_mode) next.inbox_mode = policy.inbox_mode;
+  if (policy.workspace_mode) next.workspace_mode = policy.workspace_mode;
+  if (policy.default_worker) next.default_worker = policy.default_worker;
+  if (policy.acceptance_mode) next.acceptance_mode = policy.acceptance_mode;
+  if (policy.force_plan_review === true) next.force_plan_review = true;
+  return Object.keys(next).length > 0 ? next : null;
+}
+
+function spacePolicyKey(policy: SpacePolicy | null | undefined): string {
+  const n = normalizeSpacePolicy(policy);
+  return JSON.stringify([
+    n?.inbox_mode ?? null,
+    n?.workspace_mode ?? null,
+    n?.default_worker ?? null,
+    n?.acceptance_mode ?? null,
+    n?.force_plan_review ?? null,
+  ]);
+}
+
+function computeRemainingSec(baseSec: number, receivedTick?: number, nowTick = performance.now()): number {
+  const elapsedSec = receivedTick !== undefined ? Math.max(0, (nowTick - receivedTick) / 1000) : 0;
+  return Math.max(0, Math.ceil(baseSec - elapsedSec));
+}
+
+function SpacePendingApprovalBanner({
+  count,
+  earliestBaseSec,
+  receivedTick,
+  disabled,
+  onApproveAll,
+}: {
+  count: number;
+  earliestBaseSec: number | null;
+  receivedTick?: number;
+  disabled: boolean;
+  onApproveAll: () => void;
+}) {
+  const { t } = useLanguage();
+  const [tick, setTick] = useState(() => performance.now());
+  useEffect(() => {
+    if (earliestBaseSec === null) return;
+    setTick(performance.now());
+    const timer = window.setInterval(() => setTick(performance.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [earliestBaseSec, receivedTick]);
+
+  const earliestExpiry =
+    earliestBaseSec !== null ? computeRemainingSec(earliestBaseSec, receivedTick, tick) : null;
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning/40 bg-banner-sandbox-bg/25 px-3 py-2 text-xs">
+      <span className="text-status-warning tabular-nums">
+        {earliestExpiry !== null
+          ? earliestExpiry > 0
+            ? t("当前空间有 {0} 条待确认任务，最早 {1} 后自动过期。", count, formatCountdown(earliestExpiry))
+            : t("当前空间有 {0} 条待确认任务，部分任务即将过期。", count)
+          : t("当前空间有 {0} 条待确认任务，超时未确认会自动过期。", count)}
+      </span>
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={disabled}
+        className="h-7 px-2.5 text-xs"
+        onClick={onApproveAll}
+      >
+        <CheckCircle2 data-icon="inline-start" className="size-3.5" />
+        {t("全部确认（{0}）", count)}
+      </Button>
+    </div>
+  );
+}
+const EXTERNAL_MCP_WORKER_SET = new Set<string>(EXTERNAL_MCP_WORKERS);
+
+function resolveExternalMcpWorkers(
+  connectedWorkers: TargetWorker[] | undefined,
+  clients: Array<{ worker_kind?: string | null }>,
+): TargetWorker[] {
+  if (Array.isArray(connectedWorkers)) {
+    const set = new Set<string>(connectedWorkers);
+    return EXTERNAL_MCP_WORKERS.filter((id) => set.has(id));
+  }
+  const found = new Set<string>();
+  for (const client of clients) {
+    const kind = (client.worker_kind ?? "").trim().toLowerCase();
+    if (EXTERNAL_MCP_WORKER_SET.has(kind)) found.add(kind);
+  }
+  return EXTERNAL_MCP_WORKERS.filter((id) => found.has(id));
+}
+
+function mergeTaskList(previous: TaskDetailView[], incoming: TaskDetailView[]) {
+  const byId = new Map(previous.map((task) => [task.task_id, task]));
+  // The list owns membership. A late row cannot undo a newer detail or approval.
+  return incoming.map((item) => {
+    const current = byId.get(item.task_id);
+    if (!current) return item;
+    if (isOlder(item, current)) return current;
+    if (current.last_change_seq === item.last_change_seq && current.disk_usage.total_bytes > 0) {
+      return { ...item, disk_usage: current.disk_usage };
+    }
+    return item;
+  });
+}
 
 export default function TasksPage({
   bridge,
@@ -132,6 +290,9 @@ export default function TasksPage({
     nonce: number;
   } | null>(null);
   const [allTasks, setAllTasks] = useState<TaskDetailView[]>([]);
+  const latestTasks = useRef(allTasks);
+  useLayoutEffect(() => { latestTasks.current = allTasks; }, [allTasks]);
+  const [nextRun, setNextRun] = useState<LaunchChoice | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [mobileShowDetail, setMobileShowDetail] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -140,7 +301,7 @@ export default function TasksPage({
   );
   const openMcp = () => onOpenMcpModal?.();
 
-  // 新建空间 / 编辑空间上下文弹窗状态
+  // 新建空间 / 编辑空间上下文与策略弹窗状态
   const [spaceDialog, setSpaceDialog] = useState<{
     mode: "create" | "edit";
     spaceId: string | null;
@@ -153,12 +314,36 @@ export default function TasksPage({
     defaultMaxRevisions: string;
     defaultTimeoutSec: string;
     governanceOpen: boolean;
+    policy: SpacePolicy;
+    initialPolicy: SpacePolicy | null;
+  } | null>(null);
+  const [batchAcceptDialog, setBatchAcceptDialog] = useState<{
+    spaceId: string;
+    selected: Record<string, { spaceId: string; lastChangeSeq: number }>;
+    changedNotice: boolean;
+    submitting: boolean;
+    resultSummary: {
+      acceptedCount: number;
+      skipped: Array<{ taskId: string; title: string; reason: string }>;
+      uncertain: Array<{ taskId: string; title: string }>;
+      unsent: Array<{ taskId: string; title: string }>;
+      errorMessage?: string;
+    } | null;
   } | null>(null);
 
   const [replyText, setReplyText] = useState("");
   const [messageText, setMessageText] = useState("");
   const [trashTarget, setTrashTarget] = useState<TaskDetailView | null>(null);
   const [trashIncludeWorktree, setTrashIncludeWorktree] = useState(true);
+  const [trashError, setTrashError] = useState<string | null>(null);
+  const [trashLoading, setTrashLoading] = useState(false);
+  const [trashFetchFailed, setTrashFetchFailed] = useState(false);
+  const [decidingTaskIds, setDecidingTaskIds] = useState<string[]>([]);
+  const decisions = useRef(new Set<string>());
+  const trashFetchSeqRef = useRef(0);
+  const detailFetchSeqRef = useRef(0);
+  const focusReloadRef = useRef<number | null>(null);
+  const [checkedFocus, setCheckedFocus] = useState<number | null>(null);
   const [requeueDialog, setRequeueDialog] = useState<{
     task: TaskDetailView;
     note: string;
@@ -168,8 +353,18 @@ export default function TasksPage({
     error: string;
     kind: "dirty_main" | "sensitive_worktree" | "conflict";
   } | null>(null);
-  const loadSeqRef = useRef(0);
+  const inFlightLoadRef = useRef<Promise<void> | null>(null);
+  const pendingReloadRef = useRef(false);
+  const hasLoadedOnceRef = useRef(false);
+  const mountedRef = useRef(true);
   const hasInitializedSelectionRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     setReplyText("");
@@ -179,6 +374,22 @@ export default function TasksPage({
   useEffect(() => {
     setBriefNoticeDismissed(isCollabBriefSynced(profileKey));
   }, [profileKey, snap?.revision]);
+
+  const pendingApprovals = tasksSnap?.pending_approvals ?? [];
+  const approvalBaseExpiryMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const item of pendingApprovals) {
+      if (typeof item.expires_in_sec === "number" && Number.isFinite(item.expires_in_sec)) {
+        map.set(item.task_id, Math.max(0, item.expires_in_sec));
+      }
+    }
+    return map;
+  }, [pendingApprovals]);
+
+  const connectedExternalMcpWorkers = useMemo(
+    () => resolveExternalMcpWorkers(tasksSnap?.connected_mcp_workers, tasksSnap?.mcp_clients ?? []),
+    [tasksSnap?.connected_mcp_workers, tasksSnap?.mcp_clients],
+  );
 
   const visibleSpaces = useMemo(() => {
     const list = spaces.filter((s) => !s.archived);
@@ -202,31 +413,66 @@ export default function TasksPage({
     }
   }, [visibleSpaces, selectedSpaceId]);
 
-  const loadTasks = useCallback(async () => {
-    const seq = ++loadSeqRef.current;
+  // 单飞合并（single-flight + trailing dirty）：在途请求绝不因高频轮询而被丢弃，
+  // 返回即立刻渲染最新状态；若在途期间收到新事件，完成后自动补拉 1 次。
+  const loadTasks = useCallback(() => {
     if (!isTauri()) {
       setAllTasks([]);
       setLoading(false);
-      return;
+      hasLoadedOnceRef.current = true;
+      return Promise.resolve();
     }
-    setLoading(true);
-    try {
-      const list = await invoke<TaskDetailView[]>("list_agent_tasks", {
-        spaceId: null,
-      });
-      if (seq !== loadSeqRef.current) return;
-      setAllTasks(list);
-    } catch (err) {
-      if (seq !== loadSeqRef.current) return;
-      toast.error(diagnostic(err instanceof Error ? err.message : String(err)));
-    } finally {
-      if (seq === loadSeqRef.current) setLoading(false);
+    if (inFlightLoadRef.current) {
+      pendingReloadRef.current = true;
+      return inFlightLoadRef.current;
     }
+    const runLoop = (async () => {
+      if (!hasLoadedOnceRef.current) setLoading(true);
+      let failedOnce = false;
+      try {
+        do {
+          pendingReloadRef.current = false;
+          try {
+            const list = await invoke<TaskDetailView[]>("list_agent_tasks", { spaceId: null });
+            if (!mountedRef.current) return;
+            setAllTasks((prev) => mergeTaskList(prev, list));
+            hasLoadedOnceRef.current = true;
+            setLoading(false);
+            failedOnce = false;
+          } catch (err) {
+            if (!mountedRef.current) return;
+            // Honour an event received during a failed read, but bound retries.
+            if (failedOnce || !pendingReloadRef.current) {
+              toast.error(diagnostic(err instanceof Error ? err.message : String(err)));
+              break;
+            }
+            failedOnce = true;
+          }
+        } while (pendingReloadRef.current && mountedRef.current);
+      } finally {
+        inFlightLoadRef.current = null;
+        if (mountedRef.current) setLoading(false);
+      }
+    })();
+    inFlightLoadRef.current = runLoop;
+    return runLoop;
   }, [diagnostic]);
 
+  const runRevision = snap?.cli_runner?.runs
+    .map((run) => [run.task_id, run.state, run.finished_at].join("/"))
+    .join("|");
+  const taskChangeSeq = snap?.agent_tasks?.change_seq;
+  const taskSummaryKey =
+    taskChangeSeq !== undefined
+      ? [
+          snap?.agent_tasks?.enabled ? 1 : 0,
+          taskChangeSeq,
+          runRevision ?? "",
+        ].join("#")
+      : [snap?.revision ?? 0, runRevision ?? ""].join("#");
   useEffect(() => {
     void loadTasks();
-  }, [loadTasks, snap?.revision]);
+  }, [loadTasks, taskSummaryKey]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -299,6 +545,19 @@ export default function TasksPage({
     return pool.find((item) => item.task_id === selectedTaskId) ?? null;
   }, [viewMode, canvasTasks, visibleActiveTasks, selectedTaskId]);
 
+  const launchKey = selectedTask?.status === "queued"
+    ? [
+        selectedTask.task_id,
+        selectedTask.handoff_count,
+        selectedTask.cli_executions?.length,
+        selectedTask.routing_generation ?? 0,
+        selectedTask.effective_target_worker ?? "",
+      ].join("/")
+    : null;
+  useEffect(() => {
+    setNextRun(null);
+  }, [launchKey]);
+
   // 选中已完成且尚未标记合并的受管工作副本任务时，主动同步单条详情，确保外部手动解冲突提交后立即反映到列表与详情页。
   const selectedNeedsWorktreeSync = Boolean(
     selectedTask &&
@@ -309,28 +568,36 @@ export default function TasksPage({
   );
   const selectedSyncTaskId = selectedNeedsWorktreeSync ? selectedTask?.task_id ?? null : null;
 
+  const applyDetail = useCallback((fresh: TaskDetailView) => {
+    setAllTasks((prev) => prev.map((item) =>
+      item.task_id === fresh.task_id && !isOlder(fresh, item) ? fresh : item,
+    ));
+  }, []);
+
+  const refreshDetail = useCallback(async (taskId: string) => {
+    const seq = ++detailFetchSeqRef.current;
+    try {
+      const fresh = await invoke<TaskDetailView | null>("get_agent_task", { taskId });
+      if (mountedRef.current && seq === detailFetchSeqRef.current && fresh?.task_id === taskId) {
+        applyDetail(fresh);
+      }
+    } catch (err) {
+      if (mountedRef.current && seq === detailFetchSeqRef.current) {
+        toast.error(diagnostic(err instanceof Error ? err.message : String(err)));
+      }
+    }
+  }, [applyDetail, diagnostic]);
+
   useEffect(() => {
     if (!isTauri() || !selectedSyncTaskId) return;
-    let active = true;
-    void invoke<TaskDetailView | null>("get_agent_task", { taskId: selectedSyncTaskId })
-      .then((fresh) => {
-        if (!active || !fresh) return;
-        setAllTasks((prev) =>
-          prev.map((item) =>
-            item.task_id === fresh.task_id &&
-            (item.worktree_merged !== fresh.worktree_merged ||
-              item.worktree_has_unmerged !== fresh.worktree_has_unmerged ||
-              item.updated_at !== fresh.updated_at)
-              ? fresh
-              : item,
-          ),
-        );
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [selectedSyncTaskId]);
+    void refreshDetail(selectedSyncTaskId);
+    return () => { detailFetchSeqRef.current += 1; };
+  }, [selectedSyncTaskId, refreshDetail]);
+
+  const refreshTasks = async () => {
+    if (isTauri() && selectedTask) await refreshDetail(selectedTask.task_id);
+    await loadTasks();
+  };
 
   useEffect(() => {
     if (!focusTaskRequest) return;
@@ -342,13 +609,20 @@ export default function TasksPage({
         setSelectedTaskId(target.task_id);
         setMobileShowDetail(true);
         onConsumeFocusTask?.();
-      } else if (!loading) {
-        void loadTasks();
+      } else if (checkedFocus === focusTaskRequest.nonce) {
+        toast.info(t("任务已归档或不可用"));
+        onConsumeFocusTask?.();
+      } else if (!loading && focusReloadRef.current !== focusTaskRequest.nonce) {
+        const nonce = focusTaskRequest.nonce;
+        focusReloadRef.current = nonce;
+        void loadTasks().then(() => {
+          if (mountedRef.current && focusReloadRef.current === nonce) setCheckedFocus(nonce);
+        });
       }
     } else {
       onConsumeFocusTask?.();
     }
-  }, [focusTaskRequest, allTasks, loading, loadTasks, onConsumeFocusTask]);
+  }, [focusTaskRequest, allTasks, loading, loadTasks, checkedFocus, onConsumeFocusTask, t]);
 
   if (!snap) return null;
 
@@ -419,6 +693,8 @@ export default function TasksPage({
       defaultMaxRevisions: "",
       defaultTimeoutSec: "",
       governanceOpen: false,
+      policy: {},
+      initialPolicy: null,
     });
   };
 
@@ -430,6 +706,7 @@ export default function TasksPage({
         space.default_max_revisions != null ||
         space.default_timeout_sec != null,
     );
+    const initial = normalizeSpacePolicy(space.policy);
     setSpaceDialog({
       mode: "edit",
       spaceId: space.space_id,
@@ -445,6 +722,8 @@ export default function TasksPage({
       defaultTimeoutSec:
         space.default_timeout_sec != null ? String(space.default_timeout_sec) : "",
       governanceOpen: hasGovernance,
+      policy: initial ? { ...initial } : {},
+      initialPolicy: initial,
     });
   };
 
@@ -537,6 +816,9 @@ export default function TasksPage({
     }
     if (!spaceDialog.spaceId) return;
     if (!spaceDialog.isDefault && !trimmedName) return;
+    const nextPolicy = normalizeSpacePolicy(spaceDialog.policy);
+    const policyChanged =
+      spacePolicyKey(nextPolicy) !== spacePolicyKey(spaceDialog.initialPolicy);
     const res = await bridge.run(
       t("正在保存空间设置"),
       "update_task_space",
@@ -545,10 +827,16 @@ export default function TasksPage({
         name: spaceDialog.isDefault ? null : trimmedName,
         description: trimmedDesc,
         governance,
+        policy: policyChanged ? nextPolicy : null,
+        updatePolicy: policyChanged,
       },
       t("空间设置已保存"),
     );
-    if (res.ok) setSpaceDialog(null);
+    if (!res.ok) return;
+    if (policyChanged) {
+      void loadTasks();
+    }
+    setSpaceDialog(null);
   };
 
   const handleArchiveSpace = (space: TaskSpaceSummary, spaceName: string) => {
@@ -605,24 +893,51 @@ export default function TasksPage({
     });
   };
 
+  const decideTask = async (
+    task: TaskDetailView, approve: boolean, label: string, success?: string,
+  ) => {
+    const id = task.task_id;
+    const current = latestTasks.current.find((item) => item.task_id === id);
+    if (decisions.current.has(id) || current?.status !== "awaiting_approval") return false;
+    decisions.current.add(id);
+    setDecidingTaskIds([...decisions.current]);
+    try {
+      const res = await bridge.run<ApprovalResult>(
+        label, "decide_agent_task_approval", { taskId: id, approve, reason: null }, success,
+      );
+      if (res.ok && res.data?.status && mountedRef.current) {
+        const view = res.data;
+        setAllTasks((prev) => prev.map((item) =>
+          item.task_id === id && !isOlder(view, item)
+            ? {
+                ...item,
+                status: view.status,
+                last_change_seq: view.last_change_seq ?? item.last_change_seq,
+                terminal_reason: view.terminal_reason === undefined ? item.terminal_reason : view.terminal_reason,
+                updated_at: view.updated_at ?? item.updated_at,
+              }
+            : item,
+        ));
+      }
+      return res.ok;
+    } finally {
+      decisions.current.delete(id);
+      if (mountedRef.current) setDecidingTaskIds([...decisions.current]);
+    }
+  };
+
   const handleApproval = (task: TaskDetailView, approve: boolean) => {
+    if (decisions.current.has(task.task_id)) return;
     const reverse = isReverseHandoff(task);
-    void bridge
-      .run(
-        approve
-          ? reverse
-            ? t("正在同意发送给 Muse")
-            : t("正在同意接收任务")
-          : t("正在拒绝任务"),
-        "decide_agent_task_approval",
-        { taskId: task.task_id, approve, reason: null },
-        approve
-          ? reverse
-            ? t("已同意发送，等待 Muse 签收")
-            : t("已同意接收，等待本机 Agent 接取")
-          : t("已拒绝该任务"),
-      )
-      .then(() => void loadTasks());
+    void decideTask(
+      task, approve,
+      approve
+        ? reverse ? t("正在同意发送给 Muse") : t("正在同意接收任务")
+        : t("正在拒绝任务"),
+      approve
+        ? reverse ? t("已同意发送，等待 Muse 签收") : t("已同意接收，等待本机 Agent 接取")
+        : t("已拒绝该任务"),
+    ).finally(() => { if (mountedRef.current) void loadTasks(); });
   };
 
   const handlePostMessage = (taskId: string, message: string) => {
@@ -786,13 +1101,53 @@ export default function TasksPage({
       });
   };
 
+  const fetchTrashDetail = async (task: TaskDetailView) => {
+    const seq = ++trashFetchSeqRef.current;
+    setTrashLoading(true);
+    setTrashFetchFailed(false);
+    setTrashError(null);
+    try {
+      const fresh = await invoke<TaskDetailView | null>("get_agent_task", { taskId: task.task_id });
+      if (!mountedRef.current || seq !== trashFetchSeqRef.current) return;
+      if (!fresh || fresh.task_id !== task.task_id || isOlder(fresh, task)) {
+        setTrashFetchFailed(true);
+        return;
+      }
+      setTrashTarget(fresh);
+      // Hydration can narrow cleanup, never opt the user back in.
+      setTrashIncludeWorktree((prev) =>
+        prev && fresh.worktree_branch === task.worktree_branch && !fresh.worktree_cleaned,
+      );
+      applyDetail(fresh);
+    } catch {
+      if (mountedRef.current && seq === trashFetchSeqRef.current) setTrashFetchFailed(true);
+    } finally {
+      if (mountedRef.current && seq === trashFetchSeqRef.current) setTrashLoading(false);
+    }
+  };
+
   const openTrashDialog = (task: TaskDetailView) => {
     setTrashTarget(task);
     setTrashIncludeWorktree(Boolean(task.worktree_branch && !task.worktree_cleaned));
+    void fetchTrashDetail(task);
   };
 
+  const closeTrashDialog = () => {
+    trashFetchSeqRef.current += 1;
+    setTrashTarget(null);
+    setTrashError(null);
+    setTrashLoading(false);
+  };
+
+  const currentTrashRow = trashTarget && allTasks.find((item) => item.task_id === trashTarget.task_id);
+  const trashNeedsRetry = trashFetchFailed || Boolean(
+    trashTarget && !trashLoading && (!currentTrashRow || isOlder(trashTarget, currentTrashRow)),
+  );
+
   const confirmMoveToTrash = async () => {
-    if (!trashTarget) return;
+    if (!trashTarget || trashLoading || trashNeedsRetry) return;
+    const seq = trashFetchSeqRef.current;
+    setTrashError(null);
     const task = trashTarget;
     const hasManagedWt = Boolean(task.worktree_branch && !task.worktree_cleaned);
     const includeWt = hasManagedWt && trashIncludeWorktree;
@@ -807,13 +1162,16 @@ export default function TasksPage({
       },
       undefined,
     );
+    if (!mountedRef.current || seq !== trashFetchSeqRef.current) return;
     if (res.ok) {
-      setTrashTarget(null);
+      closeTrashDialog();
       const savedNote = res.data.patch_saved
         ? trash.movedWithPatch(formatBytes(res.data.freed_bytes))
         : trash.movedWithBytes(formatBytes(res.data.freed_bytes));
       toast.success(savedNote);
       await loadTasks();
+    } else {
+      setTrashError(diagnostic(res.error ?? t("移至回收站失败，请稍后重试")));
     }
   };
 
@@ -875,21 +1233,29 @@ export default function TasksPage({
   };
 
   const handleDiscardWorktree = (task: TaskDetailView) => {
-    const alreadyMerged = task.worktree_merged;
+    const safeToClean = Boolean(task.worktree_merged && !task.worktree_has_unmerged);
+    const hasPostMergeChanges = Boolean(task.worktree_merged && task.worktree_has_unmerged);
     confirm({
-      title: alreadyMerged ? t("清理临时副本？") : t("放弃未合并的代码改动？"),
-      description: alreadyMerged
+      title: safeToClean ? t("清理临时副本？") : t("放弃未合并的代码改动？"),
+      description: safeToClean
         ? t("改动已合并回原项目，此操作只删除临时副本目录，不影响现有代码。")
-        : t("将删除此任务的独立副本及未合并改动，原项目文件不受影响。此操作无法撤销。"),
-      action: alreadyMerged ? t("清理副本") : t("放弃改动"),
-      variant: alreadyMerged ? "default" : "danger",
+        : hasPostMergeChanges
+          ? t("该副本此前虽已合并，但之后又产生了新的未合并改动。继续将永久删除这些新增改动，原项目文件不受影响。此操作无法撤销。")
+          : t("将删除此任务的独立副本及未合并改动，原项目文件不受影响。此操作无法撤销。"),
+      action: safeToClean ? t("清理副本") : t("放弃改动"),
+      variant: safeToClean ? "default" : "danger",
       execute: async () => {
         const res = await bridge.run(
           t("正在清理隔离副本"),
           "discard_task_worktree",
-          { taskId: task.task_id },
+          {
+            taskId: task.task_id,
+            forceUnmerged: !safeToClean,
+            expectedChangeSeq: task.last_change_seq,
+          },
           t("隔离副本已清理"),
         );
+        if (!res.ok) await refreshDetail(task.task_id);
         await loadTasks();
         return res.ok;
       },
@@ -918,6 +1284,219 @@ export default function TasksPage({
     const ts = Date.parse(c.last_seen_at);
     return Number.isFinite(ts) && serverNowMs - ts <= 15 * 60 * 1000;
   });
+  const awaitingReviewTasksInSpace = useMemo(
+    () =>
+      canvasTasks.filter(
+        (item) => item.status === "awaiting_review" && !isReverseHandoff(item),
+      ),
+    [canvasTasks],
+  );
+  const visibleSelectedEntries = useMemo(() => {
+    if (!batchAcceptDialog || batchAcceptDialog.resultSummary) return [];
+    const currentById = new Map(
+      awaitingReviewTasksInSpace.map((item) => [item.task_id, item]),
+    );
+    const out: Array<{
+      task_id: string;
+      expected_space_id: string;
+      expected_change_seq: number;
+    }> = [];
+    for (const [taskId, snap] of Object.entries(batchAcceptDialog.selected)) {
+      const cur = currentById.get(taskId);
+      if (
+        cur &&
+        cur.space_id === snap.spaceId &&
+        cur.last_change_seq === snap.lastChangeSeq
+      ) {
+        out.push({
+          task_id: taskId,
+          expected_space_id: snap.spaceId,
+          expected_change_seq: snap.lastChangeSeq,
+        });
+      }
+    }
+    return out;
+  }, [batchAcceptDialog, awaitingReviewTasksInSpace]);
+  const visibleSelectedIdSet = useMemo(
+    () => new Set(visibleSelectedEntries.map((item) => item.task_id)),
+    [visibleSelectedEntries],
+  );
+  const isBatchAcceptSubmitting = Boolean(batchAcceptDialog?.submitting);
+  const openBatchAcceptDialog = () => {
+    const selected: Record<string, { spaceId: string; lastChangeSeq: number }> = {};
+    for (const item of awaitingReviewTasksInSpace) {
+      const warnings = item.latest_result?.git_evidence?.drift_warnings;
+      if (
+        item.latest_result &&
+        Array.isArray(warnings) &&
+        warnings.length === 0 &&
+        typeof item.last_change_seq === "number"
+      ) {
+        selected[item.task_id] = {
+          spaceId: item.space_id,
+          lastChangeSeq: item.last_change_seq,
+        };
+      }
+    }
+    setBatchAcceptDialog({
+      spaceId: selectedSpaceId,
+      selected,
+      changedNotice: false,
+      submitting: false,
+      resultSummary: null,
+    });
+  };
+  useEffect(() => {
+    setBatchAcceptDialog((prev) => {
+      if (!prev || prev.submitting || prev.resultSummary) return prev;
+      if (prev.spaceId !== selectedSpaceId) return null;
+      const currentById = new Map(awaitingReviewTasksInSpace.map((item) => [item.task_id, item]));
+      const entries = Object.entries(prev.selected);
+      let pruned = false;
+      const nextSelected: Record<string, { spaceId: string; lastChangeSeq: number }> = {};
+      for (const [taskId, snap] of entries) {
+        const cur = currentById.get(taskId);
+        if (cur && cur.space_id === snap.spaceId && cur.last_change_seq === snap.lastChangeSeq) {
+          nextSelected[taskId] = snap;
+        } else {
+          pruned = true;
+        }
+      }
+      return pruned ? { ...prev, selected: nextSelected, changedNotice: true } : prev;
+    });
+  }, [awaitingReviewTasksInSpace, selectedSpaceId, isBatchAcceptSubmitting]);
+  const formatSkipReason = (reason: string) => {
+    switch (reason) {
+      case "space_changed":
+        return t("已移出原空间");
+      case "task_changed":
+        return t("内容已更新");
+      case "not_awaiting_review":
+        return t("状态已变化");
+      case "task_archived":
+        return t("已归档");
+      case "task_not_found":
+        return t("已不存在");
+      case "task_being_deleted":
+        return t("正在删除");
+      case "wrong_direction":
+        return t("方向不支持");
+      default:
+        return reason;
+    }
+  };
+  const confirmBatchAccept = async () => {
+    if (!batchAcceptDialog || batchAcceptDialog.submitting) return;
+    const items = visibleSelectedEntries;
+    if (items.length === 0) return;
+    const titleById = new Map(allTasks.map((item) => [item.task_id, item.spec.title]));
+    setBatchAcceptDialog((prev) => (prev ? { ...prev, submitting: true } : null));
+    const CHUNK_SIZE = 50;
+    const acceptedIds: string[] = [];
+    const allSkipped: BatchAcceptOutcome["skipped"] = [];
+    let failedChunkIndex: number | null = null;
+    let currentChunkIndex = 0;
+    let errorMessage: string | undefined;
+    const formatBatchError = (raw: string | undefined) => {
+      const trimmed = (raw ?? "").trim();
+      return trimmed ? diagnostic(trimmed) : t("请求失败");
+    };
+    try {
+      for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+        currentChunkIndex = i;
+        const chunk = items.slice(i, i + CHUNK_SIZE);
+        const res = await bridge.run<BatchAcceptOutcome>(
+          t("正在批量验收任务"),
+          "batch_accept_agent_tasks",
+          { items: chunk, note: null },
+          undefined,
+        );
+        if (!res.ok) {
+          failedChunkIndex = i;
+          errorMessage = formatBatchError(res.error);
+          break;
+        }
+        acceptedIds.push(...res.data.accepted_ids);
+        allSkipped.push(...res.data.skipped);
+      }
+    } catch (err) {
+      failedChunkIndex = currentChunkIndex;
+      errorMessage = formatBatchError(err instanceof Error ? err.message : String(err));
+    }
+    await loadTasks();
+    if (!mountedRef.current) return;
+    const accepted = acceptedIds.length;
+    const skippedEntries = allSkipped.map((s) => ({
+      taskId: s.task_id,
+      title: titleById.get(s.task_id) ?? s.task_id,
+      reason: formatSkipReason(s.reason),
+    }));
+    if (failedChunkIndex !== null) {
+      const uncertain = items
+        .slice(failedChunkIndex, failedChunkIndex + CHUNK_SIZE)
+        .map((it) => ({
+          taskId: it.task_id,
+          title: titleById.get(it.task_id) ?? it.task_id,
+        }));
+      const unsent = items.slice(failedChunkIndex + CHUNK_SIZE).map((it) => ({
+        taskId: it.task_id,
+        title: titleById.get(it.task_id) ?? it.task_id,
+      }));
+      toast.warning(
+        t(
+          "批量验收中断：已验收 {0} 条，跳过 {1} 条，未确认 {2} 条，未发送 {3} 条",
+          accepted,
+          skippedEntries.length,
+          uncertain.length,
+          unsent.length,
+        ),
+      );
+      setBatchAcceptDialog((prev) =>
+        prev
+          ? {
+              ...prev,
+              submitting: false,
+              resultSummary: {
+                acceptedCount: accepted,
+                skipped: skippedEntries,
+                uncertain,
+                unsent,
+                errorMessage,
+              },
+            }
+          : null,
+      );
+      return;
+    }
+    if (skippedEntries.length > 0) {
+      if (accepted === 0) {
+        toast.warning(
+          t("未能验收所选任务（跳过 {0} 条，请在弹窗查看完整明细）", skippedEntries.length),
+        );
+      } else {
+        toast.warning(
+          t("已验收 {0} 条任务，跳过 {1} 条，请在弹窗查看完整明细", accepted, skippedEntries.length),
+        );
+      }
+      setBatchAcceptDialog((prev) =>
+        prev
+          ? {
+              ...prev,
+              submitting: false,
+              resultSummary: {
+                acceptedCount: accepted,
+                skipped: skippedEntries,
+                uncertain: [],
+                unsent: [],
+              },
+            }
+          : null,
+      );
+      return;
+    }
+    toast.success(t("已验收 {0} 条任务", accepted));
+    setBatchAcceptDialog(null);
+  };
   const pendingApprovalTasksInSpace = useMemo(
     () => canvasTasks.filter((item) => item.status === "awaiting_approval"),
     [canvasTasks],
@@ -925,40 +1504,79 @@ export default function TasksPage({
   const handleBatchApprovePending = () => {
     const targets = pendingApprovalTasksInSpace;
     if (targets.length === 0) return;
+    let submitting = false;
     confirm({
       title: t("确认放行当前空间的全部 {0} 条待确认任务？", targets.length),
       description: t("确认后将依次放行这些任务（有前置依赖的会自动等待上游完成，反向交接将送达 Muse 收件箱）。"),
       action: t("全部确认（{0}）", targets.length),
       execute: async () => {
-        let okCount = 0;
-        for (const item of targets) {
-          const res = await bridge.run(
-            t("正在批量确认任务（{0}/{1}）", okCount + 1, targets.length),
-            "decide_agent_task_approval",
-            { taskId: item.task_id, approve: true, reason: null },
-            undefined,
-          );
-          if (res.ok) okCount += 1;
+        if (submitting) return false;
+        submitting = true;
+        try {
+          let okCount = 0;
+          for (const [index, item] of targets.entries()) {
+            const label = t("正在批量确认任务（{0}/{1}）", index + 1, targets.length);
+            if (await decideTask(item, true, label)) okCount += 1;
+          }
+          if (mountedRef.current) void loadTasks();
+          if (okCount > 0) toast.success(t("已确认 {0} 条任务", okCount));
+          return okCount > 0;
+        } finally {
+          submitting = false;
         }
-        await loadTasks();
-        if (okCount > 0) {
-          toast.success(t("已确认 {0} 条任务", okCount));
-        }
-        return okCount > 0;
       },
     });
   };
 
-  const handleRunWithCli = (task: TaskDetailView, tool: LocalCliTool) => {
-    const label = tool === "claude" ? "Claude Code" : "Codex";
-    void bridge
+  const savedModels = snap.desktop.agent_task_cli_models ?? {};
+  const savedEfforts = snap.desktop.agent_task_cli_efforts ?? {};
+  const handleOverrideWorker = async (
+    task: TaskDetailView,
+    newTool: TargetWorker | null,
+  ) => {
+    const label = newTool ? targetWorkerMeta(newTool).label : t("原定工具");
+    const result = await bridge.run(
+      t("正在改派执行工具"),
+      "override_agent_task_worker",
+      {
+        taskId: task.task_id,
+        newTool,
+        expectedChangeSeq: task.last_change_seq ?? 0,
+      },
+      newTool ? t("已改派给 {0}", label) : t("已恢复原定执行工具"),
+    );
+    if (result.ok) setNextRun(null);
+    void loadTasks();
+  };
+
+  const handleRunWithCli = async (
+    task: TaskDetailView,
+    tool?: LocalCliTool,
+    model?: string,
+    effort?: string,
+  ) => {
+    const resolvedTool =
+      tool ??
+      (isManagedCliTool(task.effective_target_worker) ? task.effective_target_worker : undefined) ??
+      defaultCliTool ??
+      "claude";
+    const label = cliToolMeta(resolvedTool).label;
+    const args: Record<string, unknown> = {
+      taskId: task.task_id,
+      model,
+      expectedChangeSeq: task.last_change_seq ?? 0,
+    };
+    if (tool !== undefined) args.tool = tool;
+    if (effort !== undefined) args.effort = effort;
+    const result = await bridge
       .run(
         t("正在启动 {0} 接手任务", label),
         "run_agent_task_with_cli",
-        { taskId: task.task_id, tool },
+        args,
         t("已启动 {0} 执行任务", label),
-      )
-      .then(() => void loadTasks());
+      );
+    if (result.ok) setNextRun(null);
+    void loadTasks();
   };
 
   const handleStopCliRun = (task: TaskDetailView) => {
@@ -988,7 +1606,7 @@ export default function TasksPage({
       onArchiveSpace={handleArchiveSpace}
       onDeleteSpace={(spaceId) => handleDeleteSpace(spaceId)}
       onSwitchViewMode={viewMode === "list" ? handleSwitchToCanvas : handleSwitchToList}
-      onRefresh={() => void loadTasks()}
+      onRefresh={() => void refreshTasks()}
       refreshing={loading}
       onBackToList={viewMode === "list" ? () => setMobileShowDetail(false) : undefined}
     />
@@ -1012,14 +1630,13 @@ export default function TasksPage({
     />
   );
 
-  const selectedTaskSpace = selectedTask
-    ? spaces.find((s) => s.space_id === selectedTask.space_id)
-    : currentSpace;
   const archivedSpaceIds = useMemo(
     () => new Set(spaces.filter((s) => s.archived).map((s) => s.space_id)),
     [spaces],
   );
-
+  const detailBusy = Boolean(
+    busy || (selectedTask && decidingTaskIds.includes(selectedTask.task_id)),
+  );
   const canvasInspectorNode = (
     <TaskDetail
       task={selectedTask}
@@ -1027,9 +1644,8 @@ export default function TasksPage({
       archivedSpaceIds={archivedSpaceIds}
       mode="canvas"
       spaceLabel={currentSpaceLabel}
-      spaceGuardrails={selectedTaskSpace?.guardrails ?? []}
       platform={snap.platform}
-      busy={busy}
+      busy={detailBusy}
       replyText={replyText}
       onReplyTextChange={setReplyText}
       messageText={messageText}
@@ -1046,9 +1662,18 @@ export default function TasksPage({
       onMergeWorktree={handleMergeWorktree}
       onDiscardWorktree={handleDiscardWorktree}
       onSelectDependencyTask={handleSelectTaskFromTree}
+      detectedCliTools={cliRunner?.detected_tools ?? []}
       availableCliTools={availableCliTools}
+      connectedMcpWorkers={connectedExternalMcpWorkers}
       defaultCliTool={defaultCliTool}
       cliRun={selectedCliRun}
+      approvalExpiresInSec={selectedTask ? approvalBaseExpiryMap.get(selectedTask.task_id) ?? null : null}
+      approvalReceivedTick={snap?.received_tick}
+      onOverrideWorker={handleOverrideWorker}
+      onChangeNextRun={setNextRun}
+      nextRun={nextRun}
+      savedModels={savedModels}
+      savedEfforts={savedEfforts}
       onRunWithCli={handleRunWithCli}
       onStopCliRun={handleStopCliRun}
       mcpClientsCount={mcpClientsCount}
@@ -1066,28 +1691,41 @@ export default function TasksPage({
       noConnectedAgent ||
       eligibleMuseCount === 0 ||
       showLegacyBriefNotice ||
-      pendingApprovalTasksInSpace.length >= 2 ? (
+      pendingApprovalTasksInSpace.length >= 2 ||
+      awaitingReviewTasksInSpace.length >= 2 ? (
         <div className="flex shrink-0 flex-col gap-2 border-b border-border bg-surface-rail px-4 py-2.5">
-          {pendingApprovalTasksInSpace.length >= 2 ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning/40 bg-banner-sandbox-bg/25 px-3 py-2 text-xs">
-              <span className="text-status-warning">
-                {t(
-                  "当前空间有 {0} 条待确认任务，超时未确认会自动过期。",
-                  pendingApprovalTasksInSpace.length,
-                )}
+          {awaitingReviewTasksInSpace.length >= 2 ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/50 px-3 py-2 text-xs">
+              <span className="text-foreground tabular-nums">
+                {t("当前空间有 {0} 条已完成交付待验收。", awaitingReviewTasksInSpace.length)}
               </span>
               <Button
                 size="sm"
                 variant="outline"
                 disabled={busy}
                 className="h-7 px-2.5 text-xs"
-                onClick={handleBatchApprovePending}
+                onClick={openBatchAcceptDialog}
               >
                 <CheckCircle2 data-icon="inline-start" className="size-3.5" />
-                {t("全部确认（{0}）", pendingApprovalTasksInSpace.length)}
+                {t("批量验收（{0}）", awaitingReviewTasksInSpace.length)}
               </Button>
             </div>
           ) : null}
+          {pendingApprovalTasksInSpace.length >= 2 ? (() => {
+            const expiryValues = pendingApprovalTasksInSpace
+              .map((item) => approvalBaseExpiryMap.get(item.task_id))
+              .filter((v): v is number => typeof v === "number");
+            const earliestBaseSec = expiryValues.length > 0 ? Math.min(...expiryValues) : null;
+            return (
+              <SpacePendingApprovalBanner
+                count={pendingApprovalTasksInSpace.length}
+                earliestBaseSec={earliestBaseSec}
+                receivedTick={snap?.received_tick}
+                disabled={busy || decidingTaskIds.length > 0}
+                onApproveAll={handleBatchApprovePending}
+              />
+            );
+          })() : null}
           {!enabled ? (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/30 px-3 py-2 text-xs">
               <span className="text-status-warning">
@@ -1240,9 +1878,8 @@ export default function TasksPage({
             topBar={topToolbarNode}
             spaceLabel={currentSpaceLabel}
             spaceDescription={currentSpace?.description}
-            spaceGuardrails={selectedTaskSpace?.guardrails ?? []}
             platform={snap.platform}
-            busy={busy}
+            busy={detailBusy}
             refreshing={loading}
             replyText={replyText}
             onReplyTextChange={setReplyText}
@@ -1260,16 +1897,25 @@ export default function TasksPage({
             onMergeWorktree={handleMergeWorktree}
             onDiscardWorktree={handleDiscardWorktree}
             onSelectDependencyTask={handleSelectTaskFromTree}
+            detectedCliTools={cliRunner?.detected_tools ?? []}
             availableCliTools={availableCliTools}
+            connectedMcpWorkers={connectedExternalMcpWorkers}
             defaultCliTool={defaultCliTool}
             cliRun={selectedCliRun}
+            approvalExpiresInSec={selectedTask ? approvalBaseExpiryMap.get(selectedTask.task_id) ?? null : null}
+            approvalReceivedTick={snap?.received_tick}
+            onOverrideWorker={handleOverrideWorker}
+            onChangeNextRun={setNextRun}
+            nextRun={nextRun}
+            savedModels={savedModels}
+            savedEfforts={savedEfforts}
             onRunWithCli={handleRunWithCli}
             onStopCliRun={handleStopCliRun}
             mcpClientsCount={mcpClientsCount}
             hasRecentMcpClient={hasRecentMcpClient}
             onEditSpaceContext={currentSpace ? () => openEditSpaceContext(currentSpace) : undefined}
             onSwitchToCanvas={handleSwitchToCanvas}
-            onRefresh={() => void loadTasks()}
+            onRefresh={() => void refreshTasks()}
             onOpenMcpModal={openMcp}
             onBackToList={() => setMobileShowDetail(false)}
             className={
@@ -1337,6 +1983,228 @@ export default function TasksPage({
                   {t("最多 2,000 字；本机 Agent 接取此空间内的任务时会自动带上，平时不填也可以。")}
                 </FieldDescription>
               </Field>
+              {spaceDialog.mode === "edit" ? (() => {
+                const draftPolicy = spaceDialog.policy;
+                const hasOverrides = normalizeSpacePolicy(draftPolicy) !== null;
+                const selectedWorker = draftPolicy.default_worker ?? null;
+                const workerNotAutoAllowed = Boolean(
+                  selectedWorker &&
+                    (!isManagedCliTool(selectedWorker) ||
+                      !cliRunner?.auto_run_enabled ||
+                      !(cliRunner?.allowed_auto_tools ?? []).includes(selectedWorker)),
+                );
+                return (
+                  <div className="flex flex-col gap-3 rounded-lg border border-border bg-muted/25 p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-foreground">
+                        {t("空间协作策略")}
+                      </span>
+                      {hasOverrides ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                          onClick={() =>
+                            setSpaceDialog((prev) => (prev ? { ...prev, policy: {} } : null))
+                          }
+                        >
+                          <RotateCcw className="size-3" />
+                          {t("恢复继承全局")}
+                        </Button>
+                      ) : null}
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <Field className="gap-1">
+                        <FieldLabel htmlFor="space-policy-worker" className="text-[11px]">
+                          {t("默认执行工具")}
+                        </FieldLabel>
+                        <Select
+                          value={draftPolicy.default_worker ?? INHERIT_VALUE}
+                          onValueChange={(val) =>
+                            setSpaceDialog((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    policy: {
+                                      ...prev.policy,
+                                      default_worker:
+                                        val === INHERIT_VALUE ? null : (val as TargetWorker),
+                                    },
+                                  }
+                                : null,
+                            )
+                          }
+                        >
+                          <SelectTrigger id="space-policy-worker" className="h-8 w-full text-xs">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value={INHERIT_VALUE}>
+                              {t("不指定（沿用全局默认）")}
+                            </SelectItem>
+                            {ALL_SPACE_POLICY_WORKERS.map((worker) => (
+                              <SelectItem key={worker} value={worker}>
+                                {targetWorkerMeta(worker).label}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </Field>
+
+                      <Field className="gap-1">
+                        <FieldLabel htmlFor="space-policy-inbox" className="text-[11px]">
+                          {t("收件确认方式")}
+                        </FieldLabel>
+                        <Select
+                          value={draftPolicy.inbox_mode ?? INHERIT_VALUE}
+                          onValueChange={(val) =>
+                            setSpaceDialog((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    policy: {
+                                      ...prev.policy,
+                                      inbox_mode:
+                                        val === INHERIT_VALUE ? null : (val as AgentTaskInboxMode),
+                                    },
+                                  }
+                                : null,
+                            )
+                          }
+                        >
+                          <SelectTrigger id="space-policy-inbox" className="h-8 w-full text-xs">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value={INHERIT_VALUE}>{t("继承全局设置")}</SelectItem>
+                            <SelectItem value="strict_approval">
+                              {t("每条任务先人工确认")}
+                            </SelectItem>
+                            <SelectItem value="notify_direct">
+                              {t("通知后直接入队")}
+                            </SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </Field>
+
+                      <Field className="gap-1">
+                        <FieldLabel htmlFor="space-policy-workspace" className="text-[11px]">
+                          {t("默认工作区")}
+                        </FieldLabel>
+                        <Select
+                          value={draftPolicy.workspace_mode ?? INHERIT_VALUE}
+                          onValueChange={(val) =>
+                            setSpaceDialog((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    policy: {
+                                      ...prev.policy,
+                                      workspace_mode:
+                                        val === INHERIT_VALUE ? null : (val as WorkspaceMode),
+                                    },
+                                  }
+                                : null,
+                            )
+                          }
+                        >
+                          <SelectTrigger id="space-policy-workspace" className="h-8 w-full text-xs">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value={INHERIT_VALUE}>{t("继承全局设置")}</SelectItem>
+                            <SelectItem value="managed_worktree">
+                              {t("独立副本（Worktree）")}
+                            </SelectItem>
+                            <SelectItem value="inplace">{t("原目录修改")}</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </Field>
+
+                      <Field className="gap-1">
+                        <FieldLabel htmlFor="space-policy-acceptance" className="text-[11px]">
+                          {t("验收方式")}
+                        </FieldLabel>
+                        <Select
+                          value={draftPolicy.acceptance_mode ?? INHERIT_VALUE}
+                          onValueChange={(val) =>
+                            setSpaceDialog((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    policy: {
+                                      ...prev.policy,
+                                      acceptance_mode:
+                                        val === INHERIT_VALUE ? null : (val as AcceptanceMode),
+                                    },
+                                  }
+                                : null,
+                            )
+                          }
+                        >
+                          <SelectTrigger id="space-policy-acceptance" className="h-8 w-full text-xs">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value={INHERIT_VALUE}>
+                              {t("默认（Muse 或人工均可验收）")}
+                            </SelectItem>
+                            <SelectItem value="user">{t("仅桌面人工验收")}</SelectItem>
+                            <SelectItem value="auto_when_clean">
+                              {t("干净时自动验收")}
+                            </SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </Field>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3 pt-0.5">
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-foreground">
+                          {t("强制先审方案")}
+                        </div>
+                        <div className="text-[11px] text-muted-foreground">
+                          {t("开启后，此空间内任务须先经方案批准才能提交交付结果。")}
+                        </div>
+                      </div>
+                      <Switch
+                        checked={draftPolicy.force_plan_review === true}
+                        onCheckedChange={(checked) =>
+                          setSpaceDialog((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  policy: {
+                                    ...prev.policy,
+                                    force_plan_review: checked ? true : null,
+                                  },
+                                }
+                              : null,
+                          )
+                        }
+                      />
+                    </div>
+
+                    {workerNotAutoAllowed ? (
+                      <p className="text-[11px] leading-relaxed text-muted-foreground">
+                        {t("所选工具当前未纳入全局自动启动白名单（或为仅认领客户端），将仅作定向待领，不会绕过全局开关自动启动。")}
+                      </p>
+                    ) : null}
+
+                    <p className="text-[11px] leading-relaxed text-muted-foreground">
+                      {t("空间策略适用于所有向此空间派单的 Muse；各 Muse 的文件授权与任务可见性仍保持彼此隔离。")}
+                    </p>
+
+                    {draftPolicy.acceptance_mode === "auto_when_clean" ? (
+                      <p className="text-[11px] leading-relaxed text-status-warning">
+                        {t("仅在仓库基线干净、Git 证据完整、零漂移/敏感/越界路径、无未通过自检项、零待验证项且无不可逆副作用时自动验收；任一不满足将回退人工复核。自动验收或桌面验收完成后，会保留待 Muse 确认收到记录。")}
+                      </p>
+                    ) : null}
+                  </div>
+                );
+              })() : null}
 
               <details
                 open={spaceDialog.governanceOpen}
@@ -1476,6 +2344,300 @@ export default function TasksPage({
         </DialogContent>
       </Dialog>
 
+      {/* 批量验收待审阅交付弹窗 */}
+      <Dialog
+        open={batchAcceptDialog !== null}
+        onOpenChange={(open) => {
+          if (!open && !batchAcceptDialog?.submitting) setBatchAcceptDialog(null);
+        }}
+      >
+        <DialogContent className="max-w-lg rounded-xl">
+          <DialogHeader>
+            <DialogTitle>
+              {batchAcceptDialog?.resultSummary
+                ? t("批量验收结果明细")
+                : t("批量验收待审阅交付")}
+            </DialogTitle>
+            <DialogDescription>
+              {batchAcceptDialog?.resultSummary
+                ? batchAcceptDialog.resultSummary.uncertain.length > 0 ||
+                  batchAcceptDialog.resultSummary.unsent.length > 0
+                  ? t(
+                      "已验收 {0} 条，跳过 {1} 条，结果未确认 {2} 条，未发送 {3} 条。未确认批次可能已部分生效，请先核对最新状态再决定是否重试。",
+                      batchAcceptDialog.resultSummary.acceptedCount,
+                      batchAcceptDialog.resultSummary.skipped.length,
+                      batchAcceptDialog.resultSummary.uncertain.length,
+                      batchAcceptDialog.resultSummary.unsent.length,
+                    )
+                  : t(
+                      "已验收 {0} 条，以下 {1} 条任务被跳过，请按任务编号核对原因：",
+                      batchAcceptDialog.resultSummary.acceptedCount,
+                      batchAcceptDialog.resultSummary.skipped.length,
+                    )
+                : t("勾选确认验收的任务；存在代码漂移警告的任务默认不勾选，建议先打开核对。")}
+            </DialogDescription>
+          </DialogHeader>
+          {batchAcceptDialog?.resultSummary ? (
+            <div className="flex flex-col gap-2">
+              {batchAcceptDialog.resultSummary.errorMessage ? (
+                <p role="alert" className="rounded-md border border-danger-border bg-danger-surface/60 px-2.5 py-1.5 text-[11px] break-all text-danger-foreground">
+                  {batchAcceptDialog.resultSummary.errorMessage}
+                </p>
+              ) : null}
+              <ScrollArea
+                type="always"
+                className="rounded-lg border border-border/70 bg-muted/15 [&>[data-slot=scroll-area-viewport]]:max-h-[min(52vh,420px)] [&>[data-slot=scroll-area-viewport]>div]:!block [&>[data-slot=scroll-area-viewport]>div]:w-full [&_[data-slot=scroll-area-thumb]]:bg-scrollbar-thumb-strong hover:[&_[data-slot=scroll-area-thumb]]:bg-scrollbar-thumb-strong-hover"
+              >
+                <div className="flex flex-col gap-1.5 p-2 pr-3" data-testid="batch-accept-skipped-list">
+                {batchAcceptDialog.resultSummary.skipped.map((entry) => (
+                  <div
+                    key={`skip-${entry.taskId}`}
+                    className="flex items-start justify-between gap-2 rounded-md border border-border bg-card/60 px-2.5 py-2 text-xs"
+                  >
+                    <div className="flex min-w-0 flex-col gap-0.5">
+                      <span className="truncate font-medium text-foreground">
+                        {entry.title}
+                      </span>
+                      <span className="font-mono text-[11px] break-all text-muted-foreground">
+                        {entry.taskId}
+                      </span>
+                    </div>
+                    <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
+                      {entry.reason}
+                    </Badge>
+                  </div>
+                ))}
+                {batchAcceptDialog.resultSummary.uncertain.map((entry) => (
+                  <div
+                    key={`uncertain-${entry.taskId}`}
+                    data-testid="batch-accept-uncertain-item"
+                    className="flex items-start justify-between gap-2 rounded-md border border-danger-border/60 bg-danger-surface/30 px-2.5 py-2 text-xs"
+                  >
+                    <div className="flex min-w-0 flex-col gap-0.5">
+                      <span className="truncate font-medium text-foreground">
+                        {entry.title}
+                      </span>
+                      <span className="font-mono text-[11px] break-all text-muted-foreground">
+                        {entry.taskId}
+                      </span>
+                    </div>
+                    <Badge variant="danger" className="shrink-0 px-1.5 py-0 text-[10px]">
+                      {t("结果未确认")}
+                    </Badge>
+                  </div>
+                ))}
+                {batchAcceptDialog.resultSummary.unsent.map((entry) => (
+                  <div
+                    key={`unsent-${entry.taskId}`}
+                    data-testid="batch-accept-unsent-item"
+                    className="flex items-start justify-between gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-2 text-xs"
+                  >
+                    <div className="flex min-w-0 flex-col gap-0.5">
+                      <span className="truncate font-medium text-foreground">
+                        {entry.title}
+                      </span>
+                      <span className="font-mono text-[11px] break-all text-muted-foreground">
+                        {entry.taskId}
+                      </span>
+                    </div>
+                    <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px]">
+                      {t("未发送")}
+                    </Badge>
+                  </div>
+                ))}
+                </div>
+              </ScrollArea>
+            </div>
+          ) : batchAcceptDialog ? (() => {
+            const totalCount = awaitingReviewTasksInSpace.length;
+            const selectableItems = awaitingReviewTasksInSpace.filter(
+              (item) => typeof item.last_change_seq === "number",
+            );
+            const cleanItems = selectableItems.filter(
+              (item) =>
+                item.latest_result &&
+                Array.isArray(item.latest_result.git_evidence?.drift_warnings) &&
+                item.latest_result.git_evidence.drift_warnings.length === 0,
+            );
+            const cleanIdSet = new Set(cleanItems.map((item) => item.task_id));
+            const flaggedCount = totalCount - cleanItems.length;
+            const selectedFlaggedCount = visibleSelectedEntries.filter(
+              (entry) => !cleanIdSet.has(entry.task_id),
+            ).length;
+            const allSelectableChecked =
+              selectableItems.length > 0 &&
+              visibleSelectedEntries.length >= selectableItems.length;
+            return (
+            <div className="flex flex-col gap-2">
+              {batchAcceptDialog.changedNotice ? (
+                <p role="status" className="rounded-md border border-status-warning/40 bg-banner-sandbox-bg/20 px-2.5 py-1.5 text-[11px] text-status-warning">
+                  {t("部分已选任务已更新或移出当前空间，已自动取消勾选，请核对后再验收。")}
+                </p>
+              ) : null}
+              <div className="flex flex-wrap items-center justify-between gap-2 px-0.5 text-[11px] text-muted-foreground">
+                <span className="tabular-nums">
+                  {t("共 {0} 条待验收", totalCount)}
+                  {flaggedCount > 0 ? (
+                    <>
+                      {" · "}
+                      <span className="text-status-warning">
+                        {t("含告警 {0} 条", flaggedCount)}
+                      </span>
+                    </>
+                  ) : null}
+                </span>
+                <div className="flex items-center gap-1">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 px-2 text-[11px]"
+                    disabled={batchAcceptDialog.submitting || cleanItems.length === 0}
+                    onClick={() =>
+                      setBatchAcceptDialog((prev) => {
+                        if (!prev) return prev;
+                        const next: Record<string, { spaceId: string; lastChangeSeq: number }> = {};
+                        for (const item of cleanItems) {
+                          if (typeof item.last_change_seq === "number") {
+                            next[item.task_id] = {
+                              spaceId: item.space_id,
+                              lastChangeSeq: item.last_change_seq,
+                            };
+                          }
+                        }
+                        return { ...prev, selected: next, changedNotice: false };
+                      })
+                    }
+                  >
+                    {t("仅选干净项")}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 px-2 text-[11px]"
+                    disabled={batchAcceptDialog.submitting || selectableItems.length === 0}
+                    onClick={() =>
+                      setBatchAcceptDialog((prev) => {
+                        if (!prev) return prev;
+                        if (allSelectableChecked) {
+                          return { ...prev, selected: {}, changedNotice: false };
+                        }
+                        const next: Record<string, { spaceId: string; lastChangeSeq: number }> = {};
+                        for (const item of selectableItems) {
+                          if (typeof item.last_change_seq === "number") {
+                            next[item.task_id] = {
+                              spaceId: item.space_id,
+                              lastChangeSeq: item.last_change_seq,
+                            };
+                          }
+                        }
+                        return { ...prev, selected: next, changedNotice: false };
+                      })
+                    }
+                  >
+                    {allSelectableChecked ? t("清空") : t("全选")}
+                  </Button>
+                </div>
+              </div>
+              <ScrollArea
+                type="always"
+                className="rounded-lg border border-border/70 bg-muted/15 [&>[data-slot=scroll-area-viewport]]:max-h-[min(52vh,420px)] [&>[data-slot=scroll-area-viewport]>div]:!block [&>[data-slot=scroll-area-viewport]>div]:w-full [&_[data-slot=scroll-area-thumb]]:bg-scrollbar-thumb-strong hover:[&_[data-slot=scroll-area-thumb]]:bg-scrollbar-thumb-strong-hover"
+              >
+                <div className="flex flex-col gap-1.5 p-2 pr-3">
+                  {awaitingReviewTasksInSpace.map((item) => {
+                    const checked = visibleSelectedIdSet.has(item.task_id);
+                    const missingResult = !item.latest_result;
+                    const missingSeq = typeof item.last_change_seq !== "number";
+                    const hasDrift =
+                      (item.latest_result?.git_evidence?.drift_warnings?.length ?? 0) > 0;
+                    return (
+                      <label
+                        key={item.task_id}
+                        className="flex cursor-pointer items-center justify-between gap-2 rounded-md border border-border bg-card/60 px-2.5 py-2 text-xs hover:bg-muted/40"
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={batchAcceptDialog.submitting || missingSeq}
+                            onChange={() =>
+                              setBatchAcceptDialog((prev) => {
+                                if (!prev || typeof item.last_change_seq !== "number") return prev;
+                                const next = { ...prev.selected };
+                                if (visibleSelectedIdSet.has(item.task_id)) {
+                                  delete next[item.task_id];
+                                } else {
+                                  next[item.task_id] = {
+                                    spaceId: item.space_id,
+                                    lastChangeSeq: item.last_change_seq,
+                                  };
+                                }
+                                return { ...prev, selected: next };
+                              })
+                            }
+                            className="size-3.5 shrink-0 cursor-pointer accent-checkbox-info"
+                          />
+                          <span className="truncate font-medium text-foreground">
+                            {item.spec.title}
+                          </span>
+                        </div>
+                        {missingSeq ? (
+                          <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
+                            {t("缺少版本序号")}
+                          </Badge>
+                        ) : missingResult ? (
+                          <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
+                            {t("缺少交付结果")}
+                          </Badge>
+                        ) : hasDrift ? (
+                          <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
+                            {t("含漂移警告")}
+                          </Badge>
+                        ) : null}
+                      </label>
+                    );
+                  })}
+                </div>
+              </ScrollArea>
+              {selectedFlaggedCount > 0 ? (
+                <p role="status" className="rounded-md border border-status-warning/40 bg-banner-sandbox-bg/20 px-2.5 py-1.5 text-[11px] text-status-warning">
+                  {t("已勾选 {0} 条含漂移警告或缺少交付结果的任务，请确认已逐项核对。", selectedFlaggedCount)}
+                </p>
+              ) : null}
+            </div>
+            );
+          })() : null}
+          <DialogFooter>
+            {batchAcceptDialog?.resultSummary ? (
+              <Button onClick={() => setBatchAcceptDialog(null)}>
+                {t("关闭")}
+              </Button>
+            ) : (
+              <>
+                <Button
+                  variant="outline"
+                  disabled={Boolean(batchAcceptDialog?.submitting)}
+                  onClick={() => setBatchAcceptDialog(null)}
+                >
+                  {t("取消")}
+                </Button>
+                <Button
+                  disabled={
+                    !batchAcceptDialog ||
+                    batchAcceptDialog.submitting ||
+                    visibleSelectedEntries.length === 0
+                  }
+                  onClick={() => void confirmBatchAccept()}
+                >
+                  {t("验收已选（{0}）", visibleSelectedEntries.length)}
+                </Button>
+              </>
+            )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       {/* 更换 Agent 接手弹窗（支持选填交接备注写入 progress_summary） */}
       <Dialog
         open={requeueDialog !== null}
@@ -1485,9 +2647,13 @@ export default function TasksPage({
       >
         <DialogContent className="max-w-lg rounded-xl">
           <DialogHeader>
-            <DialogTitle>{t("更换执行此任务的 Agent？")}</DialogTitle>
+            <DialogTitle>{requeueDialog?.task.cli_interrupted ? t("重新开放接手") : t("更换执行此任务的 Agent？")}</DialogTitle>
             <DialogDescription>
-              {t("会断开当前 Agent 的连接并重新开放接取；已有代码改动、方案与沟通记录会完整保留，方便新 Agent 接着做。")}
+              {requeueDialog?.task.cli_interrupted
+                ? cliRunner?.auto_run_enabled
+                  ? t("已有改动会保留。重新开放后不会自动启动。你可以立即执行、改派，或等待 Agent 领取。")
+                  : t("已有改动会保留。确认后可重新选择工具和模型执行。")
+                : t("会断开当前 Agent 的连接并重新开放接取；已有代码改动、方案与沟通记录会完整保留，方便新 Agent 接着做。")}
             </DialogDescription>
           </DialogHeader>
           {requeueDialog ? (
@@ -1499,7 +2665,7 @@ export default function TasksPage({
                         "任务状态或执行者刚刚发生变化（当前：{0}），请确认最新状态后再继续。",
                         [
                           getExternalAgentLabel(liveRequeueTask),
-                          statusMeta(t, liveRequeueTask.status).label,
+                          taskStatusMeta(t, liveRequeueTask).label,
                           (liveRequeueTask.handoff_count ?? 0) > 0
                             ? t(
                                 "交接 {0}/{1}",
@@ -1537,8 +2703,10 @@ export default function TasksPage({
                         (r) => r.task_id === requeueDialog.task.task_id,
                       ) ?? null;
                     const managedCliActive =
-                      requeueCliRun?.state === "starting" || requeueCliRun?.state === "running";
-                    if (!mayHaveActiveExternalAgent(requeueDialog.task, managedCliActive)) {
+                      requeueCliRun?.state === "starting" ||
+                      requeueCliRun?.state === "running" ||
+                      requeueCliRun?.state === "verifying";
+                    if (requeueDialog.task.cli_interrupted || !mayHaveActiveExternalAgent(requeueDialog.task, managedCliActive)) {
                       return null;
                     }
                     const externalAgentLabel = getExternalAgentLabel(requeueDialog.task);
@@ -1595,7 +2763,7 @@ export default function TasksPage({
                 disabled={busy || requeueTaskChanged}
                 onClick={() => void confirmRequeueDialog()}
               >
-                {t("确认更换")}
+                {requeueDialog?.task.cli_interrupted ? t("重新开放接手") : t("确认更换")}
               </Button>
             )}
           </DialogFooter>
@@ -1644,16 +2812,23 @@ export default function TasksPage({
       </Dialog>
 
       {/* 移至系统回收站 / 废纸篓确认弹窗 */}
-      <Dialog open={trashTarget !== null} onOpenChange={(open) => { if (!open) setTrashTarget(null); }}>
+      <Dialog open={trashTarget !== null} onOpenChange={(open) => { if (!open) closeTrashDialog(); }}>
         <DialogContent className="max-w-lg rounded-xl">
           <DialogHeader>
             <DialogTitle>{trash.confirmTaskTitle}</DialogTitle>
             <DialogDescription>{trash.confirmTaskDesc}</DialogDescription>
           </DialogHeader>
-          {trashTarget ? (
+          {trashTarget && trashNeedsRetry ? (
+            <div role="alert" className="flex items-center justify-between gap-3 text-sm">
+              {t("无法读取最新任务详情，请重试")}
+              <Button variant="outline" size="sm" onClick={() => void fetchTrashDetail(trashTarget)}>
+                {t("重试")}
+              </Button>
+            </div>
+          ) : trashTarget ? (
             <div className="flex flex-col gap-3 text-sm">
               <div className="rounded-md border bg-muted/30 px-3 py-2.5 text-xs text-muted-foreground">
-                {t(
+                {trashLoading ? t("正在加载") : t(
                   "任务记录 {0} · 交接文件 {1}",
                   formatBytes(trashTarget.disk_usage.record_bytes),
                   formatBytes(trashTarget.disk_usage.handoff_bytes),
@@ -1664,12 +2839,20 @@ export default function TasksPage({
                 <div className="flex flex-col gap-2 rounded-md border p-3">
                   <label className="flex cursor-pointer items-center justify-between gap-2 text-xs">
                     <span className="font-medium text-foreground">
-                      {t("同时清理隔离代码副本（释放 {0}）", formatBytes(trashTarget.disk_usage.worktree_bytes))}
+                      {trashLoading
+                        ? t("同时清理隔离代码副本")
+                        : t("同时清理隔离代码副本（释放 {0}）", formatBytes(trashTarget.disk_usage.worktree_bytes))}
                     </span>
-                    <Switch checked={trashIncludeWorktree} onCheckedChange={setTrashIncludeWorktree} />
+                    <Switch
+                      checked={trashIncludeWorktree}
+                      onCheckedChange={(checked) => {
+                        setTrashIncludeWorktree(checked);
+                        setTrashError(null);
+                      }}
+                    />
                   </label>
-                  {trashIncludeWorktree && trashTarget.worktree_has_unmerged ? (
-                    <div className="rounded-md border border-status-error/45 bg-status-error/10 p-2 text-xs text-status-error">
+                  {!trashLoading && trashIncludeWorktree && trashTarget.worktree_has_unmerged ? (
+                    <div className="rounded-md border border-status-warning/40 bg-banner-sandbox-bg/25 p-2 text-xs leading-relaxed text-status-warning">
                       {trash.unmergedPatchNote}
                     </div>
                   ) : null}
@@ -1679,13 +2862,38 @@ export default function TasksPage({
                   {t("此操作不会删除或修改你的原项目目录文件。")}
                 </p>
               )}
+
+              {trashError ? (
+                <div
+                  role="alert"
+                  className="flex flex-col gap-2 rounded-md border border-status-error/45 bg-status-error/10 p-2.5 text-xs text-status-error"
+                >
+                  <p className="whitespace-pre-wrap break-words leading-relaxed">{trashError}</p>
+                  {trashTarget.worktree_branch && !trashTarget.worktree_cleaned && trashIncludeWorktree ? (
+                    <div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 text-xs"
+                        onClick={() => {
+                          setTrashIncludeWorktree(false);
+                          setTrashError(null);
+                        }}
+                      >
+                        {t("改为仅移走任务记录")}
+                      </Button>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           ) : null}
           <DialogFooter>
-            <Button variant="outline" onClick={() => setTrashTarget(null)}>
+            <Button variant="outline" onClick={closeTrashDialog}>
               {t("取消")}
             </Button>
-            <Button variant="danger" disabled={busy} onClick={() => void confirmMoveToTrash()}>
+            <Button variant="danger" disabled={busy || trashLoading || trashNeedsRetry} onClick={() => void confirmMoveToTrash()}>
               <Trash2 data-icon="inline-start" />
               {trash.moveSystem}
             </Button>

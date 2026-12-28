@@ -363,20 +363,44 @@ $changelogLocaleSet = @($changelogs | ForEach-Object { $_.Locale })
 
 Write-Host ("Discovered changelog locales ({0}): {1}" -f $changelogs.Count, (($changelogs | ForEach-Object { "$($_.Locale) ($($_.FileName))" }) -join ', '))
 
-# Cross-check: every localized README.<locale>.md should have a matching CHANGELOG.<locale>.md.
-$missingLocaleChangelogs = @()
-foreach ($r in $readmeLocales) {
-    if ($r.Locale -notin $changelogLocaleSet) {
-        $missingLocaleChangelogs += "$($r.FileName) -> missing CHANGELOG.$($r.Locale).md"
+# Cross-check: official app locales must keep README and CHANGELOG paired strictly;
+# community README-only translations (e.g. README.es.md) are allowed without failing CI,
+# and once a CHANGELOG.<locale>.md is added it is automatically included in full sync checks.
+$officialAppLocales = @('zh-CN', 'en', 'ja', 'ko')
+$readmeLocaleSet = @($readmeLocales | ForEach-Object { $_.Locale })
+$missingOfficialPairs = @()
+foreach ($loc in $officialAppLocales) {
+    $expectedReadme = if ($loc -eq 'zh-CN') { 'README.md' } else { "README.$loc.md" }
+    $expectedChangelog = if ($loc -eq 'zh-CN') { 'CHANGELOG.md' } else { "CHANGELOG.$loc.md" }
+    if ($loc -notin $readmeLocaleSet) {
+        $missingOfficialPairs += "missing $expectedReadme"
+    }
+    if ($loc -notin $changelogLocaleSet) {
+        $missingOfficialPairs += "missing $expectedChangelog"
     }
 }
-if ($missingLocaleChangelogs.Count -gt 0) {
-    $msg = "Localized README files without matching CHANGELOG files: $($missingLocaleChangelogs -join '; ')"
-    if ($ValidateSync -and -not $AllowMissingChangelog) {
-        throw $msg
-    } else {
-        Write-Warning $msg
+if ($missingOfficialPairs.Count -gt 0 -and -not $AllowMissingChangelog) {
+    throw "Official locale documentation pair check failed: $($missingOfficialPairs -join '; ')"
+}
+
+$communityReadmeOnly = @()
+foreach ($r in $readmeLocales) {
+    if ($r.Locale -notin $changelogLocaleSet -and $r.Locale -notin $officialAppLocales) {
+        $communityReadmeOnly += "$($r.FileName) ($($r.Locale))"
     }
+}
+if ($communityReadmeOnly.Count -gt 0) {
+    Write-Host ("Community README-only locale(s) (no paired CHANGELOG, excluded from release notes): {0}" -f ($communityReadmeOnly -join ', '))
+}
+
+$orphanChangelogs = @()
+foreach ($entry in $changelogs) {
+    if ([string]::IsNullOrWhiteSpace($entry.ReadmeFileName)) {
+        $orphanChangelogs += "$($entry.FileName) -> missing README.$($entry.Locale).md"
+    }
+}
+if ($orphanChangelogs.Count -gt 0 -and $ValidateSync -and -not $AllowMissingChangelog) {
+    throw "Localized CHANGELOG files without matching README files: $($orphanChangelogs -join '; ')"
 }
 
 # Cross-check: all discovered CHANGELOG*.md files must share the exact same set of published versions.

@@ -7,7 +7,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { FieldError } from "@/components/ui/field";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { AppTooltip, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Input } from "@/components/ui/input";
 
 type Mount = [path: string, kind: string];
@@ -68,7 +68,9 @@ export function NetworkStatus({ path, network, volumes }: { path: string; networ
   const mounted = mounts?.some(([root]) => normalized === root.normalize() || normalized.startsWith(root.normalize() + "/"));
   return (
     <>
-      <span className="min-w-0 flex-1 truncate text-caption" title={path}>{path}</span>
+      <AppTooltip content={path} className="max-w-sm break-all">
+        <span className="min-w-0 flex-1 truncate text-caption">{path}</span>
+      </AppTooltip>
       <Badge variant="outline">
         {mounted !== undefined && (
           <span aria-hidden="true" className={`size-1.5 rounded-full ${mounted ? "bg-status-success" : "bg-status-warning"}`} />

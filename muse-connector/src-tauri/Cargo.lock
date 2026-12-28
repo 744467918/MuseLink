@@ -2239,7 +2239,7 @@ dependencies = [
 
 [[package]]
 name = "muse-connector"
-version = "0.7.2"
+version = "0.7.5"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2265,7 +2265,9 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "tauri-winrt-notification",
  "tokio",
+ "toml",
  "tower",
  "windows-sys 0.61.2",
 ]

@@ -1,3 +1,4 @@
+import { targetWorkerMeta } from "@/lib/cli-tools";
 import type { Language, Translate } from "@/lib/i18n";
 import type { AgentTaskStatus, TaskDetailView, TaskEndpoint } from "@/lib/use-bridge";
 
@@ -172,11 +173,21 @@ export function statusMeta(
   }
 }
 
+export function taskStatusMeta(t: Translate, task: TaskDetailView): ReturnType<typeof statusMeta> {
+  if (task.cli_interrupted) {
+    return { label: t("执行中断"), variant: "warning", textClass: "text-status-warning" };
+  }
+  if (task.previous_attempt && task.status === "queued") {
+    return { label: t("待接手"), variant: "warning", textClass: "text-status-warning" };
+  }
+  return statusMeta(t, task.status);
+}
+
 export function sortActiveTasks(tasks: TaskDetailView[]): TaskDetailView[] {
   const attention: TaskDetailView[] = [];
   const others: TaskDetailView[] = [];
   for (const task of tasks) {
-    if (needsUserAttention(task.status, task.host_restarted_stale)) attention.push(task);
+    if (task.cli_interrupted || needsUserAttention(task.status, task.host_restarted_stale)) attention.push(task);
     else others.push(task);
   }
   return [...attention, ...others];
@@ -214,6 +225,12 @@ export function formatEventKind(t: Translate, kind: string): string {
       return t("提交执行结果");
     case "accepted":
       return t("验收通过");
+    case "auto_accepted":
+      return t("自动验收通过");
+    case "auto_accept_fallback":
+      return t("已回退人工验收");
+    case "result_acked":
+      return t("Muse 已签收结果");
     case "revision_requested":
       return t("要求返工修改");
     case "escalated_to_user":
@@ -242,6 +259,8 @@ export function formatEventKind(t: Translate, kind: string): string {
       return t("已还原任务");
     case "space_restored":
       return t("已恢复任务空间");
+    case "worker_overridden":
+      return t("已改派执行工具");
     case "worker_released":
     case "claim_released":
     case "claim_requeued":
@@ -280,6 +299,7 @@ export function formatEventActor(t: Translate, actor: string): string {
   if (actor.startsWith("remote:") || actor.startsWith("remote_web:")) return t("远程审批台");
   if (actor.startsWith("muse:")) return actor.slice(5) || "Muse";
   if (actor.startsWith("worker:")) return actor.slice(7) || t("本机 Agent");
+  if (actor === "policy:auto_accept_when_clean") return t("自动验收策略");
   if (actor.startsWith("system:")) return t("系统");
   return actor;
 }
@@ -292,6 +312,20 @@ export function formatEventDetail(
 ): string {
   const trimmed = detail.trim();
   switch (trimmed) {
+    case "original":
+      return t("恢复原定工具");
+    case "claude":
+      return "Claude Code";
+    case "codex":
+      return "Codex";
+    case "antigravity":
+      return "Antigravity";
+    case "workbuddy":
+      return "WorkBuddy";
+    case "codebuddy":
+      return "CodeBuddy";
+    case "dsh":
+      return "DeepSeek Harness";
     case "completed":
       return t("已完成");
     case "failed":
@@ -312,6 +346,23 @@ export function formatEventDetail(
     case "awaiting local or remote approval before delivery to Muse":
       return t("等待本地或远程确认后送达 Muse");
     default: {
+      const reasonMap: Record<string, string> = {
+        git_unavailable: t("未检测到可用 Git 仓库"),
+        evidence_incomplete: t("Git 证据采集不完整"),
+        preexisting_dirty_baseline: t("仓库存在原有未提交改动"),
+        drift_warnings_present: t("存在代码漂移警告"),
+        sensitive_paths_touched: t("触及敏感路径"),
+        out_of_scope_paths_touched: t("改动超出约定范围"),
+        unverified_items_present: t("存在待验证项"),
+        checklist_not_passed: t("自检清单存在未通过项"),
+        irreversible_side_effects: t("存在不可逆副作用"),
+      };
+      if (trimmed && trimmed.split(",").every((part) => part.trim() in reasonMap)) {
+        return trimmed
+          .split(",")
+          .map((part) => reasonMap[part.trim()])
+          .join(" · ");
+      }
       const handoffLimit = /^max handoffs \((\d+)\) reached; escalated to user$/i.exec(trimmed);
       if (handoffLimit) {
         return t("任务已达到最大交接次数上限（{0} 次），已暂停自动转手，请确认是否继续或人工介入。", handoffLimit[1]);
@@ -353,11 +404,22 @@ export function buildAgentPickupPrompt(
   const displayCode = formatTaskShortCode(task.short_code);
   const codePrefix = displayCode ? `${displayCode} ` : "";
   const cwdHint = task.effective_cwd || task.source_cwd;
+  const targetWorker = task.effective_target_worker ?? task.spec.target_worker ?? null;
+  const targetWorkerLabel = targetWorker ? targetWorkerMeta(targetWorker).label : null;
+  const mustPlanFirst =
+    Boolean(task.effective_require_plan_review ?? task.spec.require_plan_review) &&
+    task.plan?.approved !== true;
   if (language === "en") {
     return [
       `Please claim and complete MuseLink task ${codePrefix}\`${task.task_id}\` ("${task.spec.title}") via the \`muselink\` MCP server.`,
       `- Space: ${spaceLabel}`,
+      targetWorkerLabel && targetWorker
+        ? `- Assigned tool: ${targetWorkerLabel} (must be claimed by a matching ${targetWorkerLabel} client with \`worker_kind: "${targetWorker}"\`; if you are not ${targetWorkerLabel}, do not call muselink_claim_task—tell the user this prompt was pasted into the wrong Agent or ask them to reassign it in MuseLink)`
+        : null,
       cwdHint ? `- Working directory: ${cwdHint}` : null,
+      mustPlanFirst
+        ? "- PLAN-FIRST: `effective_require_plan_review` is true. Call `muselink_submit_plan` and wait for approval before editing files."
+        : null,
       isResume
         ? worktreePreserved
           ? hasNotes
@@ -366,7 +428,7 @@ export function buildAgentPickupPrompt(
           : hasNotes
             ? "- Note: This task was handed off from a previous attempt. After calling `muselink_claim_task`, inspect `previous_attempt`, `failed_attempts`, `side_effects`, and verify the actual working directory and existing changes before continuing."
             : "- Note: This task was handed off from a previous attempt. After calling `muselink_claim_task`, inspect `previous_attempt` and verify the actual working directory and existing changes before continuing."
-        : "- Call `muselink_claim_task` directly with this `task_id`, follow `require_plan_review` and `out_of_scope` boundaries, and report results via `muselink_submit_result`.",
+        : "- Call `muselink_claim_task` directly with this `task_id`, follow `effective_require_plan_review` (unless a plan is already approved) and `out_of_scope` boundaries, and report results via `muselink_submit_result`.",
     ]
       .filter(Boolean)
       .join("\n");
@@ -375,7 +437,13 @@ export function buildAgentPickupPrompt(
     return [
       `\`muselink\` MCP サーバー経由で MuseLink タスク ${codePrefix}\`${task.task_id}\`（「${task.spec.title}」）を受注して進めてください。`,
       `- スペース: ${spaceLabel}`,
+      targetWorkerLabel && targetWorker
+        ? `- 指定ツール: ${targetWorkerLabel}（一致する ${targetWorkerLabel} クライアント専用です。受領時は \`worker_kind: "${targetWorker}"\` を渡してください。あなたが ${targetWorkerLabel} でない場合は muselink_claim_task を呼ばず、貼り付け先が違うこと、または MuseLink で担当ツールを変更できることをユーザーへ伝えてください）`
+        : null,
       cwdHint ? `- 作業ディレクトリ: ${cwdHint}` : null,
+      mustPlanFirst
+        ? "- PLAN-FIRST: `effective_require_plan_review` が有効です。ファイル編集前に `muselink_submit_plan` を呼んで承認を待ってください。"
+        : null,
       isResume
         ? worktreePreserved
           ? hasNotes
@@ -384,7 +452,7 @@ export function buildAgentPickupPrompt(
           : hasNotes
             ? "- 補足: 前任セッションからの引き継ぎタスクです。`muselink_claim_task` 後に `previous_attempt`、`failed_attempts`、`side_effects`、および実際の作業ディレクトリと既存変更を確認してから続行してください。"
             : "- 補足: 前任セッションからの引き継ぎタスクです。`muselink_claim_task` 後に `previous_attempt` と実際の作業ディレクトリ・既存変更を確認してから続行してください。"
-        : "- この `task_id` を指定して `muselink_claim_task` を呼び出し、`require_plan_review` と `out_of_scope` の境界を守って完了後に `muselink_submit_result` で報告してください。",
+        : "- この `task_id` を指定して `muselink_claim_task` を呼び出し、`effective_require_plan_review`（承認済みプランがない場合）と `out_of_scope` の境界を守って完了後に `muselink_submit_result` で報告してください。",
     ]
       .filter(Boolean)
       .join("\n");
@@ -393,7 +461,13 @@ export function buildAgentPickupPrompt(
     return [
       `\`muselink\` MCP 서버를 통해 MuseLink 작업 ${codePrefix}\`${task.task_id}\`("${task.spec.title}")을 수락하고 진행해 주세요.`,
       `- 스페이스: ${spaceLabel}`,
+      targetWorkerLabel && targetWorker
+        ? `- 지정 도구: ${targetWorkerLabel}(일치하는 ${targetWorkerLabel} 클라이언트 전용이며 수령 시 \`worker_kind: "${targetWorker}"\`를 전달하세요. 본인이 ${targetWorkerLabel}가 아니라면 muselink_claim_task를 호출하지 말고, 잘못된 Agent 창에 붙여넣었거나 MuseLink에서 도구를 변경해야 한다고 사용자에게 알려 주세요)`
+        : null,
       cwdHint ? `- 작업 디렉터리: ${cwdHint}` : null,
+      mustPlanFirst
+        ? "- PLAN-FIRST: `effective_require_plan_review`가 활성화되어 있습니다. 파일 수정 전에 `muselink_submit_plan`을 호출해 승인을 기다리세요."
+        : null,
       isResume
         ? worktreePreserved
           ? hasNotes
@@ -402,7 +476,7 @@ export function buildAgentPickupPrompt(
           : hasNotes
             ? "- 참고: 이전 세션에서 인계된 작업입니다. `muselink_claim_task` 호출 후 `previous_attempt`, `failed_attempts`, `side_effects`와 실제 작업 디렉터리의 기존 변경분을 확인하고 이어서 완료해 주세요."
             : "- 참고: 이전 세션에서 인계된 작업입니다. `muselink_claim_task` 호출 후 `previous_attempt`와 실제 작업 디렉터리의 기존 변경분을 확인하고 이어서 완료해 주세요."
-        : "- 이 `task_id`로 바로 `muselink_claim_task`를 호출하고 `require_plan_review`와 `out_of_scope` 경계를 지켜 완료 후 `muselink_submit_result`로 보고해 주세요.",
+        : "- 이 `task_id`로 바로 `muselink_claim_task`를 호출하고 `effective_require_plan_review`(승인된 계획이 없는 경우)와 `out_of_scope` 경계를 지켜 완료 후 `muselink_submit_result`로 보고해 주세요.",
     ]
       .filter(Boolean)
       .join("\n");
@@ -410,7 +484,13 @@ export function buildAgentPickupPrompt(
   return [
     `请通过 \`muselink\` MCP 接取并完成 MuseLink 任务 ${codePrefix}\`${task.task_id}\`（「${task.spec.title}」）。`,
     `- 所属空间：${spaceLabel}`,
+    targetWorkerLabel && targetWorker
+      ? `- 指定执行工具：${targetWorkerLabel}（仅限 ${targetWorkerLabel} 客户端认领，认领时 \`worker_kind\` 请传 \`"${targetWorker}"\`；如果你不是 ${targetWorkerLabel}，请不要调用 muselink_claim_task，直接提醒用户发错了窗口或到 MuseLink 改派执行工具）`
+      : null,
     cwdHint ? `- 目标目录：${cwdHint}` : null,
+    mustPlanFirst
+      ? "- PLAN-FIRST：`effective_require_plan_review` 为 true；修改文件前请先调用 `muselink_submit_plan` 并等待确认通过。"
+      : null,
     isResume
       ? worktreePreserved
         ? hasNotes
@@ -419,7 +499,7 @@ export function buildAgentPickupPrompt(
         : hasNotes
           ? "- 说明：这是前任会话交接的任务；请先调用 `muselink_claim_task` 查看 `previous_attempt`、`failed_attempts`、`side_effects`、历史往来消息，并核对实际工作目录与已有改动后再继续完成。"
           : "- 说明：这是前任会话交接的任务；请先调用 `muselink_claim_task` 查看 `previous_attempt`、历史往来消息，并核对实际工作目录与已有改动后再继续完成。"
-      : "- 请直接传入此 `task_id` 调用 `muselink_claim_task`，遵守 `require_plan_review` 与 `out_of_scope` 边界，完成后调用 `muselink_submit_result` 提交结果。",
+      : "- 请直接传入此 `task_id` 调用 `muselink_claim_task`，遵守 `effective_require_plan_review`（若已有批准方案则无需重复提交）与 `out_of_scope` 边界，完成后调用 `muselink_submit_result` 提交结果。",
   ]
     .filter(Boolean)
     .join("\n");
@@ -752,8 +832,8 @@ export function trashCopy(t: Translate, platform?: string | null) {
       ? t("任务记录与交接文件将移入系统废纸篓（可随时找回），审计日志不受影响。")
       : t("任务记录与交接文件将移入系统回收站（可随时找回），审计日志不受影响。"),
     unmergedPatchNote: isMac
-      ? t("注意：该隔离副本尚有未合并改动。清理前会自动导出 unmerged-changes.patch 补丁随任务包一起移入系统废纸篓，以便事后找回。")
-      : t("注意：该隔离副本尚有未合并改动。清理前会自动导出 unmerged-changes.patch 补丁随任务包一起移入系统回收站，以便事后找回。"),
+      ? t("该副本还有未合并的代码改动。清理前会先将改动备份为补丁文件，一并放进系统废纸篓；如果包含新建文件、图片或其他无法打包的内容，会自动停止清理并保留副本，不会丢失文件。")
+      : t("该副本还有未合并的代码改动。清理前会先将改动备份为补丁文件，一并放进系统回收站；如果包含新建文件、图片或其他无法打包的内容，会自动停止清理并保留副本，不会丢失文件。"),
     confirmSpaceTitle: isMac
       ? t("将此已归档空间移至系统废纸篓？")
       : t("将此已归档空间移至系统回收站？"),

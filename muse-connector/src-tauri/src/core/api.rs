@@ -38,8 +38,8 @@ use super::agent_tasks::{
 };
 use super::agent_tokens::{AgentPrincipal, IdentityUpdateError};
 use super::audit::{
-    AgentLogKind, Audit, AuditEntry, DEFAULT_AGENT_LOGS_LIMIT, MAX_AGENT_LOGS_LIMIT, now_iso,
-    query_agent_logs,
+    AgentLogKind, Audit, AuditEntry, DEFAULT_AGENT_LOGS_LIMIT, MAX_AGENT_LOGS_LIMIT,
+    RuntimeLogCategory, now_iso, query_agent_logs,
 };
 use super::config::BridgeConfig;
 use super::exec_policy::ExecRequest;
@@ -210,7 +210,17 @@ fn edit_version(bytes: &[u8]) -> String {
     format!("sha256-{:x}", Sha256::digest(bytes))
 }
 
+#[derive(Default)]
+pub(crate) struct AgentTaskCapabilities {
+    pub enabled: bool,
+    pub default_worker: Option<super::cli_runner::LocalCliTool>,
+    pub available_workers: Vec<super::cli_runner::LocalCliTool>,
+    pub connected_mcp_workers: Vec<super::cli_runner::TargetWorker>,
+}
+type CapabilityReader = Arc<dyn Fn() -> AgentTaskCapabilities + Send + Sync>;
+
 struct Inner {
+    task_capabilities: std::sync::OnceLock<CapabilityReader>,
     paths: BridgePaths,
     token: RwLock<String>,
     config: RwLock<BridgeConfig>,
@@ -267,6 +277,7 @@ impl ApiState {
                     control_jobs: Arc::new(Semaphore::new(4)),
                     access: std::sync::OnceLock::new(),
                     exec: std::sync::OnceLock::new(),
+                    task_capabilities: std::sync::OnceLock::new(),
                     agent_tasks: std::sync::OnceLock::new(),
                     remote_approval: std::sync::OnceLock::new(),
                     remote_state_revision: Mutex::new(0),
@@ -307,6 +318,7 @@ impl ApiState {
                     control_jobs: Arc::new(Semaphore::new(4)),
                     access: std::sync::OnceLock::new(),
                     exec: std::sync::OnceLock::new(),
+                    task_capabilities: std::sync::OnceLock::new(),
                     agent_tasks: std::sync::OnceLock::new(),
                     remote_approval: std::sync::OnceLock::new(),
                     remote_state_revision: Mutex::new(0),
@@ -361,6 +373,10 @@ impl ApiState {
     pub(crate) fn attach_exec(&self, exec: Arc<ExecRuntime>) {
         let _ = self.inner.exec.set(exec);
     }
+    pub(crate) fn attach_task_capabilities(&self, reader: CapabilityReader) {
+        let _ = self.inner.task_capabilities.set(reader);
+    }
+
     pub(crate) fn attach_agent_tasks(&self, tasks: Arc<AgentTaskRuntime>) {
         let _ = self.inner.agent_tasks.set(tasks);
     }
@@ -884,8 +900,17 @@ pub fn router(state: ApiState) -> Router {
         .route("/exec/{job_id}", get(agent_exec_status))
         .route("/exec/{job_id}/cancel", post(agent_exec_cancel))
         .route("/agent-tasks", post(agent_task_submit).get(agent_task_list))
+        .route("/agent-tasks/capabilities", get(agent_task_capabilities))
         .route("/agent-tasks/spaces", get(agent_task_spaces))
         .route("/agent-tasks/feed", get(agent_task_feed))
+        .route(
+            "/agent-tasks/pending-results",
+            get(agent_task_pending_results),
+        )
+        .route(
+            "/agent-tasks/{task_id}/result-ack",
+            post(agent_task_result_ack),
+        )
         .route("/agent-tasks/{task_id}/ack", post(agent_task_ack))
         .route(
             "/agent-tasks/{task_id}/muse-result",
@@ -2426,13 +2451,61 @@ fn task_error_response(
 }
 
 enum TaskInspection {
+    PendingResults,
     List,
     Spaces,
     Feed,
 }
 
+async fn agent_task_capabilities(State(state): State<ApiState>, request: Request) -> Response {
+    let (parts, _) = request.into_parts();
+    blocking_response(state.inner.control_jobs.clone(), move || {
+        // The normal gate persists first/last use. Capability polling only
+        // authenticates against the current in-memory Agent token store.
+        let _guard = state.access_guard();
+        let Some(principal) = state.agent_principal(auth_header(&parts)) else {
+            state.hit(false);
+            return if allow_unauth(&state, &client_of(&parts)) {
+                exec_no_store_response(401, &json!({"error":"unauthorized"}))
+            } else {
+                exec_no_store_response(429, &json!({"error":"rate limit exceeded"}))
+            };
+        };
+        state.hit(true);
+        if !principal.allows_agent_tasks()
+            || !state.agent_tasks().is_some_and(|tasks| tasks.is_enabled())
+        {
+            return exec_no_store_response(
+                403,
+                &json!({"error":"agent_tasks_disabled","message":"agent tasks are disabled"}),
+            );
+        }
+        let caps = state
+            .inner
+            .task_capabilities
+            .get()
+            .map(|read| read())
+            .unwrap_or_default();
+        exec_no_store_response(
+            200,
+            &json!({
+                "protocol_version": 1,
+                "features": {"target_worker": true, "space_policy": true, "pending_results": true, "result_ack": true},
+                "auto_dispatch_enabled": caps.enabled,
+                "default_worker": caps.default_worker,
+                "available_workers": caps.available_workers,
+                "connected_mcp_workers": caps.connected_mcp_workers,
+            }),
+        )
+    })
+    .await
+}
+
 async fn agent_task_list(State(state): State<ApiState>, request: Request) -> Response {
     inspect_agent_tasks(state, request, TaskInspection::List).await
+}
+async fn agent_task_pending_results(State(state): State<ApiState>, request: Request) -> Response {
+    inspect_agent_tasks(state, request, TaskInspection::PendingResults).await
 }
 async fn agent_task_spaces(State(state): State<ApiState>, request: Request) -> Response {
     inspect_agent_tasks(state, request, TaskInspection::Spaces).await
@@ -2489,6 +2562,12 @@ async fn inspect_agent_tasks(state: ApiState, request: Request, mode: TaskInspec
             Ok(q) => q,
             Err(e) => return task_error_response(&state, &parts, None, TaskError::Invalid(e)),
         };
+        if matches!(mode, TaskInspection::PendingResults) {
+            return exec_no_store_response(
+                200,
+                &tasks.pending_results(&principal.token_id, q.space_id.as_deref(), q.limit),
+            );
+        }
         let feed = matches!(mode, TaskInspection::Feed);
         // Keep one of the four control slots free for replies/cancellation. Never
         // hold the access read guard across a poll that could delay revocation.
@@ -2528,6 +2607,23 @@ async fn agent_task_ack(
     AxumPath(task_id): AxumPath<String>,
     request: Request,
 ) -> Response {
+    acknowledge_task(state, task_id, request, false).await
+}
+
+async fn agent_task_result_ack(
+    State(state): State<ApiState>,
+    AxumPath(task_id): AxumPath<String>,
+    request: Request,
+) -> Response {
+    acknowledge_task(state, task_id, request, true).await
+}
+
+async fn acknowledge_task(
+    state: ApiState,
+    task_id: String,
+    request: Request,
+    result_ack: bool,
+) -> Response {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Ack {
@@ -2549,6 +2645,15 @@ async fn agent_task_ack(
         let Some(tasks) = state.agent_tasks_for(&principal) else {
             return task_error_response(&state, &parts, Some(&task_id), TaskError::Disabled);
         };
+        if result_ack {
+            return match tasks.ack_result(&principal.token_id, &task_id, req.note.as_deref()) {
+                Ok(view) => exec_no_store_response(200, &view),
+                Err(TaskError::Internal(_)) => {
+                    exec_no_store_response(500, &json!({"error":"result_ack_failed"}))
+                }
+                Err(e) => task_error_response(&state, &parts, Some(&task_id), e),
+            };
+        }
         match tasks.ack_task(&principal.token_id, &task_id, req.note.as_deref()) {
             Ok(view) => exec_no_store_response(200, &view),
             Err(e) => task_error_response(&state, &parts, Some(&task_id), e),
@@ -3176,6 +3281,49 @@ fn reject_read_only(
     }
 }
 
+fn truncate_diag_preview(raw: &str, max_chars: usize) -> String {
+    let mut iter = raw.char_indices();
+    let Some((cut_byte, _)) = iter.nth(max_chars) else {
+        return raw.to_owned();
+    };
+    let dropped = 1 + iter.count();
+    format!("{}...[+{dropped}]", &raw[..cut_byte])
+}
+
+fn log_file_access_denied(
+    state: &ApiState,
+    parts: &axum::http::request::Parts,
+    reason_code: &'static str,
+    operation: Operation,
+    root: &str,
+    relative: &str,
+    token_id: Option<&str>,
+) {
+    let Some(logs) = state.runtime_logs() else {
+        return;
+    };
+    let endpoint = parts
+        .extensions
+        .get::<OriginalUri>()
+        .map_or(parts.uri.path(), |original| original.0.path());
+    let op_str = match operation {
+        Operation::Search => "search",
+        Operation::Read => "read",
+        Operation::Write => "write",
+    };
+    let has_query = parts.uri.query().is_some_and(|q| !q.is_empty());
+    let root_preview = truncate_diag_preview(root, 128);
+    let path_preview = truncate_diag_preview(relative, 240);
+    let token_part = token_id.unwrap_or("legacy");
+    logs.runtime_event(
+        RuntimeLogCategory::Internal,
+        "warning",
+        &format!(
+            "file access denied (403): endpoint={endpoint} op={op_str} reason={reason_code} has_query={has_query} token={token_part} root={root_preview:?} path={path_preview:?}"
+        ),
+    );
+}
+
 fn resolve_file_request(
     state: &ApiState,
     parts: &axum::http::request::Parts,
@@ -3197,8 +3345,27 @@ fn resolve_file_request(
             });
         match result {
             Err(
-                ERR_NOT_AUTHORIZED | ERR_PROTECTED | ERR_REPARSE | path_guard::ERR_UNKNOWN_ROOT,
+                reason @ (ERR_NOT_AUTHORIZED
+                | ERR_PROTECTED
+                | ERR_REPARSE
+                | path_guard::ERR_UNKNOWN_ROOT),
             ) => {
+                let reason_code = match reason {
+                    ERR_NOT_AUTHORIZED => "not_authorized",
+                    ERR_PROTECTED => "protected_path",
+                    ERR_REPARSE => "reparse_point",
+                    path_guard::ERR_UNKNOWN_ROOT => "unknown_root",
+                    _ => "denied",
+                };
+                log_file_access_denied(
+                    state,
+                    parts,
+                    reason_code,
+                    operation,
+                    root,
+                    relative,
+                    Some(&principal.token_id),
+                );
                 return Err(access_denied(state, parts));
             }
             Err(path_guard::ERR_ROOT_UNAVAILABLE) => {
@@ -3226,6 +3393,15 @@ fn resolve_file_request(
             .as_ref()
             .is_ok_and(|path| !state.permits_target(&path.path, writing))
         {
+            log_file_access_denied(
+                state,
+                parts,
+                "legacy_policy",
+                operation,
+                root,
+                relative,
+                None,
+            );
             return Err(access_denied(state, parts));
         }
         result
@@ -5262,6 +5438,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_unicode_alias_and_path_are_decoded_once() {
+        use super::super::access::{AccessPolicy, GrantScope, ScopeMode};
+        use crate::profile::{ProfileKind, RuntimeProfile};
+
+        let e = setup(false, default_opts());
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: e.root.parent().unwrap().join("agent-encoding"),
+            onboarding_qa: false,
+        };
+        let aliases = ["仕事", "项目 文档"];
+        let dir = "中文/資料 +%";
+        let name = "中 日+%.txt";
+        let mut policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            read: GrantScope::Folders,
+            ..Default::default()
+        };
+        for alias in aliases {
+            let root = profile.home.join(alias);
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join(name), alias).unwrap();
+            policy.roots.insert(alias.to_owned(), root);
+        }
+        let (access, error) = AccessRuntime::open(&profile);
+        assert!(error.is_none());
+        e.state.attach_access(access.clone());
+        access.validate(&policy).unwrap();
+        access.save(policy, false).unwrap();
+        let token = access
+            .issue_agent_token(|key| e.state.audit().protect_secret(key))
+            .unwrap();
+        let auth = Some(token.as_str());
+
+        for alias in aliases {
+            for space in ["%20", "+"] {
+                let encode = |text: &str| urlencode(text).replace("%20", space);
+                let root = encode(alias);
+                let directory = encode(dir);
+                let file = format!("{directory}%2F{}", encode(name));
+                assert!(file.contains("%2B%25"));
+                let list = format!("/agent/v1/list?root={root}&path={directory}");
+                let (code, body, _) = call(&e.app, "GET", &list, auth, "").await;
+                assert_eq!(code, 200, "{body}");
+                assert_eq!(body["entries"].as_array().unwrap().len(), 1);
+                assert_eq!(body["entries"][0]["name"], name);
+
+                let read = format!("/agent/v1/read?root={root}&path={file}");
+                let (code, body, _) = call(&e.app, "GET", &read, auth, "").await;
+                assert_eq!(code, 200, "{body}");
+                assert_eq!(body["content"], alias);
+                let malformed = format!("{read}&raw=invalid");
+                assert_eq!(call(&e.app, "GET", &malformed, auth, "").await.0, 400);
+                let req = Request::builder()
+                    .uri(format!("{read}&raw=1"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap();
+                let resp = e.app.clone().oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), 200);
+                assert_eq!(
+                    to_bytes(resp.into_body(), 1024).await.unwrap().as_ref(),
+                    alias.as_bytes()
+                );
+
+                for (endpoint, path) in [
+                    ("list?", directory.as_str()),
+                    ("read?", &file),
+                    ("read?raw=1&", &file),
+                ] {
+                    let prefix = format!("/agent/v1/{endpoint}root=");
+                    let denied = format!("{prefix}{}&path={path}", urlencode(&root));
+                    let (code, body, _) = call(&e.app, "GET", &denied, auth, "").await;
+                    assert_eq!(code, 403);
+                    assert_eq!(body, json!({"error":"file access denied"}));
+                    for (bad, expected) in [
+                        (path.replacen("%E4%B8%AD", "%25E4%25B8%25AD", 1), 404),
+                        ("%2E%2E%2Foutside".to_owned(), 400),
+                        ("%00".to_owned(), 400),
+                    ] {
+                        let uri = format!("{prefix}{root}&path={bad}");
+                        let (code, body, _) = call(&e.app, "GET", &uri, auth, "").await;
+                        assert_eq!(code, expected, "{uri}: {body}");
+                    }
+                }
+            }
+        }
+        // v0.7.3 exposes raw bytes through read?raw=1 only.
+        let req = Request::builder()
+            .uri(format!(
+                "/agent/v1/raw?root={}&path={}",
+                urlencode(aliases[0]),
+                urlencode(&format!("{dir}/{name}"))
+            ))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(e.app.clone().oneshot(req).await.unwrap().status(), 404);
+    }
+
+    #[tokio::test]
     async fn both_file_apis_support_long_unicode_paths() {
         let e = setup(false, default_opts());
         let agent = setup(false, default_opts());
@@ -6487,6 +6764,7 @@ mod tests {
     }
 
     struct CollaborationEnv {
+        readonly: crate::core::agent_tokens::IssuedAgentToken,
         env: Env,
         mcp: Router,
         local: String,
@@ -6546,7 +6824,7 @@ mod tests {
             };
             let a = issue("Muse A", true);
             let b = issue("Muse B", true);
-            let _readonly = issue("Read only", false);
+            let readonly = issue("Read only", false);
             env.state.attach_access(access.clone());
             let tasks = AgentTaskRuntime::new(
                 &home,
@@ -6560,6 +6838,7 @@ mod tests {
             let local = mcp_state.token_secret();
             Self {
                 env,
+                readonly,
                 mcp: mcp_server::router(mcp_state),
                 local,
                 a,
@@ -6616,6 +6895,636 @@ mod tests {
             self.http(&self.a.secret,"",Some(json!({"title":"Private task","goal":"Inspect workspace","root":"work","cwd":"repo",
                 "acceptance_criteria":["ok"],"out_of_scope":["no network"],"require_plan_review":false,
                 "workspace_mode":"inplace","space":"Private space","idempotency_key":key,"depends_on":deps})),202).await
+        }
+    }
+
+    #[tokio::test]
+    async fn v075_user_review_and_token_scoped_result_ack_http() {
+        use crate::core::agent_tasks::model::{AcceptanceMode, SpacePolicy};
+        let e = CollaborationEnv::new();
+        let a = &e.a.secret;
+        let b = &e.b.secret;
+        let task = e.submit("review", json!([])).await;
+        let id = task["task_id"].as_str().unwrap();
+        let sid = task["space_id"].as_str().unwrap();
+        let tasks = e.env.state.agent_tasks().unwrap();
+        tasks
+            .set_space_policy(
+                sid,
+                Some(SpacePolicy {
+                    acceptance_mode: Some(AcceptanceMode::User),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        let spaces = e.http(a, "/spaces", None, 200).await;
+        assert!(spaces["spaces"].as_array().unwrap().iter().any(|s| s["space_id"]==sid && s["effective_policy"]["acceptance_mode"]=="user"));
+        assert!(
+            !e.http(b, "/spaces", None, 200)
+                .await
+                .to_string()
+                .contains(sid)
+        );
+        let ack = format!("/{id}/result-ack");
+        e.http(a, &ack, Some(Value::Null), 409).await;
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id":id,"worker_id":"worker","worker_kind":"codex"}),
+            true,
+        )
+        .await;
+        let submit = json!({"task_id":id,"worker_id":"worker","summary":"checked","self_reported_usage":{"model":"private-model"}});
+        e.rpc("muselink_submit_result", submit.clone(), true).await;
+        let list = e.http(a, "", None, 200).await;
+        assert_eq!(
+            list["tasks"][0]["available_actions"],
+            json!(["request_revision", "comment"])
+        );
+        let reply = format!("/{id}/reply");
+        let blocked = e
+            .http(a, &reply, Some(json!({"action":"accept"})), 409)
+            .await;
+        assert_eq!(
+            blocked["error"],
+            "space policy requires desktop user acceptance"
+        );
+        assert_eq!(
+            e.http(a, &format!("/{id}"), None, 200).await["status"],
+            "awaiting_review"
+        );
+        for action in ["comment", "request_revision"] {
+            e.http(
+                a,
+                &reply,
+                Some(json!({"action":action,"message":"review"})),
+                200,
+            )
+            .await;
+        }
+        e.rpc("muselink_submit_result", submit, true).await;
+        let done = tasks
+            .reply_task(
+                None,
+                "desktop",
+                id,
+                serde_json::from_value(json!({"action":"accept"})).unwrap(),
+            )
+            .unwrap();
+        assert!(done.result_ack_required && done.result_acked_at.is_none());
+        let pending = "/pending-results";
+        let page = e
+            .http(a, &format!("{pending}?limit=200&space_id={sid}"), None, 200)
+            .await;
+        assert_eq!(page["pending_results"][0]["task_id"], id);
+        assert_eq!(page["pending_results"][0]["summary"], "checked");
+        assert_eq!(page["pending_results"][0]["auto_accepted"], false);
+        for private in [
+            "private-model",
+            "effective_cwd",
+            "source_cwd",
+            "external_ref",
+            "full_log_rel_path",
+        ] {
+            assert!(!page.to_string().contains(private));
+        }
+        assert_eq!(e.http(b, pending, None, 200).await["total_pending"], 0);
+        e.http(&e.readonly.secret, pending, None, 403).await;
+        e.http(&e.readonly.secret, &ack, Some(Value::Null), 403)
+            .await;
+        let missing = e.http(b, &ack, Some(Value::Null), 404).await;
+        assert_eq!(
+            missing,
+            e.http(b, "/absent/result-ack", Some(Value::Null), 404)
+                .await
+        );
+        let feed = e.http(a, "/feed", None, 200).await;
+        assert_eq!(feed["items"][0]["result_summary"], "checked");
+        assert_eq!(feed["items"][0]["pending_result_ack"], true);
+        let first = e
+            .http(
+                a,
+                &ack,
+                Some(json!({"note":format!("ok{}{}",char::from(1),"中".repeat(510))})),
+                200,
+            )
+            .await;
+        assert_eq!(first["already_acked"], false);
+        let again = e.http(a, &ack, Some(Value::Null), 200).await;
+        assert_eq!(again["already_acked"], true);
+        assert_eq!(again["result_acked_at"], first["result_acked_at"]);
+        let events = tasks.get_task_detail(id).unwrap().events;
+        let detail = events.last().unwrap().detail.as_deref().unwrap();
+        assert_eq!(detail.chars().count(), 500);
+        assert!(!detail.chars().any(char::is_control));
+        assert_eq!(e.http(a, pending, None, 200).await["total_pending"], 0);
+        tasks.reserve_delete_for_test(id);
+        e.http(a, &ack, Some(Value::Null), 409).await;
+        e.http(b, &ack, Some(Value::Null), 404).await;
+    }
+
+    #[tokio::test]
+    async fn v075_extended_remote_full_requires_configured_and_valid_pin() {
+        use crate::core::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+        use crate::core::remote_approval::{APPROVAL_COOKIE_NAME, RemoteApprovalMode};
+        let e = CollaborationEnv::new();
+        let access = e.env.state.access().unwrap().clone();
+        let token = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "extended".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: true,
+                        exec: true,
+                        agent_tasks: false,
+                    },
+                    ..Default::default()
+                },
+                true,
+                |_| {},
+            )
+            .unwrap()
+            .token;
+        let exec = ExecRuntime::new(&e.env.dir, true, access.clone());
+        e.env.state.attach_exec(exec.clone());
+        let (remote, err) = RemoteApprovalRuntime::open(
+            &e.env.dir.join("remote-approval"),
+            true,
+            RemoteApprovalMode::Both,
+        );
+        assert!(err.is_none());
+        e.env.state.attach_remote_approval(remote.clone());
+        let app = router(e.env.state.clone());
+        let code = remote.create_pairing_code("Phone").unwrap();
+        let (device, secret) = remote
+            .redeem_pairing_code(&code.code, Some("Phone"), None, |_| {})
+            .unwrap();
+        let version = access
+            .agent_token_views(true)
+            .into_iter()
+            .find(|t| t.id == token.id)
+            .unwrap()
+            .grant_version;
+        let request = |duration: u64, pin: Option<&str>, grant_id: Option<&str>| {
+            let payload = json!({
+                "token_id":token.id, "tier":"full", "confirmed":true, "duration_sec":duration, "pin":pin,
+                "expected":{"run_id":exec.run_id,"targets":{(token.id.clone()):{"grant_version":version,"grant_id":grant_id}}}
+            });
+            app.clone().oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/approval/api/timed-grants")
+                    .header("host", "127.0.0.1:18790")
+                    .header("origin", "http://127.0.0.1:18790")
+                    .header("content-type", "application/json")
+                    .header(header::COOKIE, format!("{APPROVAL_COOKIE_NAME}={secret}"))
+                    .header("x-muselink-csrf", &device.csrf_token)
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+        };
+        let first = request(86400, None, None).await.unwrap();
+        assert_eq!(first.status(), 200);
+        let prior = exec.active_timed_grants()[0].grant_id.clone();
+        for (set, pin, code) in [
+            (false, Some("9527"), "pin_required"),
+            (true, None, "pin_required"),
+            (true, Some("0000"), "pin_invalid"),
+        ] {
+            if set && !remote.has_pin() {
+                remote.set_pin("9527").unwrap();
+            }
+            let response = request(86401, pin, Some(&prior)).await.unwrap();
+            assert_eq!(response.status(), 403);
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["error"], code);
+            assert_eq!(exec.active_timed_grants()[0].grant_id, prior);
+        }
+        let extended = request(72 * 3600, Some("9527"), Some(&prior))
+            .await
+            .unwrap();
+        assert_eq!(extended.status(), 200);
+        assert_eq!(exec.active_timed_grants()[0].duration_sec, 72 * 3600);
+    }
+
+    #[tokio::test]
+    async fn v075_paired_remote_repeated_missing_and_deleting_approval_http() {
+        let e = CollaborationEnv::new();
+        let (remote, err) = RemoteApprovalRuntime::open(
+            &e.env.dir.join("remote-approval"),
+            true,
+            crate::core::remote_approval::RemoteApprovalMode::Both,
+        );
+        assert!(err.is_none());
+        e.env.state.attach_remote_approval(remote.clone());
+        let tasks = e.env.state.agent_tasks().unwrap();
+        tasks.set_inbox_mode(crate::core::agent_tokens::AgentTaskInboxMode::StrictApproval);
+        let task = e.submit("remote", json!([])).await;
+        let id = task["task_id"].as_str().unwrap();
+        let app = router(e.env.state.clone());
+        let issue = remote.create_pairing_code("Phone").unwrap();
+        let post = |path: &str| {
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("host", "127.0.0.1:18790")
+                .header("origin", "http://127.0.0.1:18790")
+                .header("content-type", "application/json")
+        };
+        let paired = app
+            .clone()
+            .oneshot(
+                post("/approval/api/pair")
+                    .body(Body::from(
+                        json!({"code":issue.code,"label":"Phone"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(paired.status(), 200);
+        let cookie = paired.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let state: Value =
+            serde_json::from_slice(&to_bytes(paired.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        for (target, status, code) in [
+            (id, 200, ""),
+            (id, 409, "task_not_awaiting_approval"),
+            ("absent", 404, "task_not_found"),
+            (id, 409, "task_being_deleted"),
+        ] {
+            if code == "task_being_deleted" {
+                tasks.reserve_delete_for_test(id);
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    post(&format!("/approval/api/task-approvals/{target}/decide"))
+                        .header(header::COOKIE, &cookie)
+                        .header("x-muselink-csrf", state["csrf_token"].as_str().unwrap())
+                        .body(Body::from(json!({"decision":"approve"}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let actual = response.status().as_u16();
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(actual, status, "{body}");
+            assert_eq!(body["state"]["authenticated"], true);
+            if status != 200 {
+                assert_eq!(body["error"], code);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn p2_capabilities_only_publish_permitted_cached_ids() {
+        use crate::core::cli_runner::{CliRunner, LocalCliTool::*};
+        let e = CollaborationEnv::new();
+        let mut runner = CliRunner::new(Default::default(), Arc::new(|| {}));
+        runner.install_test_cache(&[Claude, Codex]);
+        let runner = Arc::new(runner);
+        let reader = runner.clone();
+        let desktop = crate::profile::DesktopState {
+            agent_task_auto_run_enabled: true,
+            agent_task_auto_run_tool: Some(Claude),
+            agent_task_allowed_auto_tools: Some([Claude, Antigravity].into()),
+            ..Default::default()
+        };
+        e.env
+            .state
+            .attach_task_capabilities(Arc::new(move || reader.capabilities(&desktop)));
+        let tokens = e.env.state.access().unwrap().agent_tokens_path();
+        let before = std::fs::read(tokens).unwrap();
+        let path = "/capabilities";
+        let mut expected = json!({"protocol_version":1,"features":{"target_worker":true,"space_policy":true,"pending_results":true,"result_ack":true},
+            "auto_dispatch_enabled":true,"default_worker":"claude","available_workers":["claude"],
+            "connected_mcp_workers":[]});
+        assert_eq!(e.http(&e.a.secret, path, None, 200).await, expected);
+        runner.set_test_cooldown(
+            Claude,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        );
+        expected["default_worker"] = Value::Null;
+        expected["available_workers"] = json!([]);
+        assert_eq!(e.http(&e.a.secret, path, None, 200).await, expected);
+        e.http(&e.readonly.secret, path, None, 403).await;
+        e.http("invalid", path, None, 401).await;
+        e.env.state.agent_tasks().unwrap().set_enabled(false);
+        e.http(&e.a.secret, path, None, 403).await;
+        assert!(std::fs::read(tokens).unwrap() == before);
+    }
+
+    fn p2_target_request(key: &str, target: &str) -> Value {
+        json!({"title":"Targeted task","goal":"Inspect workspace","root":"work","cwd":"repo",
+            "acceptance_criteria":["ok"],"out_of_scope":["no network"],"require_plan_review":false,
+            "workspace_mode":"inplace","idempotency_key":key,"target_worker":target})
+    }
+
+    #[tokio::test]
+    async fn p2_target_validation_and_idempotency_conflict() {
+        let e = CollaborationEnv::new();
+        let a = &e.a.secret;
+        for invalid in [
+            "",
+            "   ",
+            "claude\n",
+            "c:\u{5c}codex.exe",
+            "other",
+            "codex\u{0}",
+            &"a".repeat(33),
+        ] {
+            e.http(a, "", Some(p2_target_request("bad", invalid)), 400)
+                .await;
+        }
+        let task = e
+            .http(
+                a,
+                "",
+                Some(p2_target_request("route", " CLAUDE-code ")),
+                202,
+            )
+            .await;
+        assert_eq!(task["target_worker"], "claude");
+        let retry = e
+            .http(a, "", Some(p2_target_request("route", "claude_code")), 202)
+            .await;
+        assert_eq!(task["task_id"], retry["task_id"]);
+        let conflict = e
+            .http(a, "", Some(p2_target_request("route", "codex")), 409)
+            .await;
+        assert_eq!(
+            conflict["error"],
+            "idempotency_key already exists with a different target_worker"
+        );
+        let agy = e
+            .http(a, "", Some(p2_target_request("agy", "AGY")), 202)
+            .await;
+        assert_eq!(agy["target_worker"], "antigravity");
+    }
+
+    #[tokio::test]
+    async fn p2_mcp_filters_and_enforces_assignment_before_claim() {
+        let e = CollaborationEnv::new();
+        let task = e
+            .http(
+                &e.a.secret,
+                "",
+                Some(p2_target_request("route", "claude")),
+                202,
+            )
+            .await;
+        let id = task["task_id"].as_str().unwrap();
+        let generic = e.submit("generic", json!([])).await;
+        let all = e.rpc("muselink_list_tasks", json!({}), true).await;
+        assert_eq!(all["count"], 2);
+        assert!(
+            all["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["task_id"] == id
+                    && t["target_worker"] == "claude"
+                    && t["effective_target_worker"] == "claude")
+        );
+        let tasks = e.env.state.agent_tasks().unwrap();
+        let before = tasks.get_task_detail(id).unwrap();
+        for kind in ["codex", "unknown"] {
+            let filtered = e
+                .rpc("muselink_list_tasks", json!({"worker_kind":kind}), true)
+                .await;
+            assert_eq!(filtered["count"], 1);
+            assert_eq!(filtered["tasks"][0]["task_id"], generic["task_id"]);
+            e.rpc(
+                "muselink_claim_task",
+                json!({"task_id":id,"worker_id":"wrong","worker_kind":kind}),
+                false,
+            )
+            .await;
+        }
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id":id,"worker_id":"wrong","worker_kind":"claude","cli_run_id":"foreign"}),
+            false,
+        )
+        .await;
+        let after = tasks.get_task_detail(id).unwrap();
+        assert_eq!(before.last_change_seq, after.last_change_seq);
+        assert_eq!(before.event_seq, after.event_seq);
+        assert_eq!(before.status, after.status);
+        assert!(after.worker.is_none() && after.worktree_branch.is_none());
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id":id,"worker_id":"right","worker_kind":"claude_code"}),
+            true,
+        )
+        .await;
+        assert_eq!(
+            tasks.get_task_detail(id).unwrap().worker.unwrap().worker_id,
+            "right"
+        );
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id":generic["task_id"],"worker_id":"external","worker_kind":"unknown"}),
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn issue71_target_agent_alias_external_mcp_routing_and_connected_capabilities() {
+        let e = CollaborationEnv::new();
+        let a = &e.a.secret;
+
+        // 1. `target_agent` alias is accepted and normalized, including external MCP clients like `cursor` and `omp`.
+        let cursor_req = json!({
+            "title": "Cursor diagram task",
+            "goal": "Render diagram via Cursor",
+            "root": "work",
+            "cwd": "repo",
+            "acceptance_criteria": ["ok"],
+            "out_of_scope": ["no network"],
+            "require_plan_review": false,
+            "workspace_mode": "inplace",
+            "idempotency_key": "issue71-cursor",
+            "target_agent": "Cursor-IDE"
+        });
+        let cursor_task = e.http(a, "", Some(cursor_req), 202).await;
+        let cursor_id = cursor_task["task_id"].as_str().unwrap();
+        assert_eq!(cursor_task["target_worker"], "cursor");
+        assert_eq!(cursor_task["effective_target_worker"], "cursor");
+
+        let omp_req = json!({
+            "title": "OMP task",
+            "goal": "Run via omp MCP",
+            "root": "work",
+            "cwd": "repo",
+            "acceptance_criteria": ["ok"],
+            "out_of_scope": ["no network"],
+            "require_plan_review": false,
+            "workspace_mode": "inplace",
+            "idempotency_key": "issue71-omp",
+            "target_agent": "oh-my-pi"
+        });
+        let omp_task = e.http(a, "", Some(omp_req), 202).await;
+        assert_eq!(omp_task["target_worker"], "omp");
+
+        // Supplying both `target_worker` and `target_agent` is rejected cleanly with 400.
+        let both_req = json!({
+            "title": "Duplicate fields",
+            "goal": "Reject conflicting aliases",
+            "root": "work",
+            "cwd": "repo",
+            "acceptance_criteria": ["ok"],
+            "out_of_scope": ["no network"],
+            "idempotency_key": "issue71-dup",
+            "target_worker": "codex",
+            "target_agent": "cursor"
+        });
+        e.http(a, "", Some(both_req), 400).await;
+
+        // 2. Non-target workers (codex / antigravity) cannot see or steal the Cursor task.
+        for wrong in ["codex", "antigravity"] {
+            let filtered = e
+                .rpc("muselink_list_tasks", json!({"worker_kind": wrong}), true)
+                .await;
+            assert_eq!(filtered["count"], 0);
+            e.rpc(
+                "muselink_claim_task",
+                json!({"task_id": cursor_id, "worker_id": "stealer", "worker_kind": wrong}),
+                false,
+            )
+            .await;
+        }
+        let cursor_list = e
+            .rpc(
+                "muselink_list_tasks",
+                json!({"worker_kind": "cursor"}),
+                true,
+            )
+            .await;
+        assert_eq!(cursor_list["count"], 1);
+        assert_eq!(cursor_list["tasks"][0]["task_id"], cursor_id);
+
+        // Passing an arbitrary cli_run_id to an external MCP targeted task is rejected.
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id": cursor_id, "worker_id": "cur-1", "worker_kind": "cursor", "cli_run_id": "run_fake"}),
+            false,
+        )
+        .await;
+
+        // Matching Cursor client claims successfully.
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id": cursor_id, "worker_id": "cur-1", "worker_kind": "cursor-ide"}),
+            true,
+        )
+        .await;
+
+        // 3. capabilities exposes abstract `connected_mcp_workers` without leaking unknown client names.
+        let tasks = e.env.state.agent_tasks().unwrap();
+        tasks.record_mcp_client_activity(Some("cursor-vscode"), Some("1.9.0"), None);
+        tasks.record_mcp_client_activity(Some("omp"), Some("19.8.11"), Some("omp"));
+        tasks.record_mcp_client_activity(Some("private-internal-secret-client"), Some("9.9"), None);
+        let tasks_ref = tasks.clone();
+        e.env.state.attach_task_capabilities(Arc::new(move || {
+            crate::core::api::AgentTaskCapabilities {
+                enabled: false,
+                default_worker: None,
+                available_workers: Vec::new(),
+                connected_mcp_workers: tasks_ref.connected_mcp_workers(),
+            }
+        }));
+        let caps = e.http(a, "/capabilities", None, 200).await;
+        assert_eq!(
+            caps["connected_mcp_workers"],
+            json!(["codex", "antigravity", "cursor", "omp"])
+        );
+        assert!(!caps.to_string().contains("private-internal-secret-client"));
+    }
+
+    #[tokio::test]
+    async fn issue75_workbuddy_codebuddy_dsh_routing_capabilities_and_anti_misclaim() {
+        let e = CollaborationEnv::new();
+        let a = &e.a.secret;
+
+        for (target_in, expected_id) in [
+            ("workbuddy", "workbuddy"),
+            ("codebuddy", "codebuddy"),
+            ("deepseek-harness", "dsh"),
+        ] {
+            let task = e
+                .http(
+                    a,
+                    "",
+                    Some(json!({
+                        "title": format!("Task for {expected_id}"),
+                        "goal": "Run claim-only task",
+                        "root": "work",
+                        "cwd": "repo",
+                        "acceptance_criteria": ["ok"],
+                        "out_of_scope": ["no extra changes"],
+                        "require_plan_review": false,
+                        "workspace_mode": "inplace",
+                        "idempotency_key": format!("issue75-{expected_id}"),
+                        "target_worker": target_in
+                    })),
+                    202,
+                )
+                .await;
+            let id = task["task_id"].as_str().unwrap();
+            assert_eq!(task["target_worker"], expected_id);
+            assert_eq!(task["effective_target_worker"], expected_id);
+
+            // Wrong worker cannot claim a workbuddy/codebuddy/dsh-targeted task.
+            e.rpc(
+                "muselink_claim_task",
+                json!({"task_id": id, "worker_id": "stealer", "worker_kind": "claude"}),
+                false,
+            )
+            .await;
+
+            // Matching worker claims cleanly.
+            e.rpc(
+                "muselink_claim_task",
+                json!({"task_id": id, "worker_id": format!("w-{expected_id}"), "worker_kind": expected_id}),
+                true,
+            )
+            .await;
+        }
+
+        let tasks = e.env.state.agent_tasks().unwrap();
+        tasks.record_mcp_client_activity(Some("WorkBuddy/1.2.0"), Some("1.2.0"), None);
+        tasks.record_mcp_client_activity(Some("CodeBuddy"), Some("0.8.0"), None);
+        tasks.record_mcp_client_activity(Some("deepseek-harness/0.5.0"), Some("0.5.0"), None);
+        let tasks_ref = tasks.clone();
+        e.env.state.attach_task_capabilities(Arc::new(move || {
+            crate::core::api::AgentTaskCapabilities {
+                enabled: false,
+                default_worker: None,
+                available_workers: Vec::new(),
+                connected_mcp_workers: tasks_ref.connected_mcp_workers(),
+            }
+        }));
+        let caps = e.http(a, "/capabilities", None, 200).await;
+        let connected = caps["connected_mcp_workers"].as_array().unwrap();
+        for expected in ["workbuddy", "codebuddy", "dsh"] {
+            assert!(
+                connected.iter().any(|v| v == expected),
+                "expected {expected} in {connected:?}"
+            );
         }
     }
 
@@ -8191,5 +9100,255 @@ mod tests {
         assert_eq!(recent[0]["outcome"], "completed");
         assert_eq!(recent[0]["summary"], "All done");
         assert_eq!(recent[0]["summary_truncated"], false);
+    }
+
+    #[tokio::test]
+    async fn agent_file_access_denied_records_internal_diagnostic_without_exposing_to_agent_logs() {
+        use super::super::access::{AccessPolicy, GrantScope, ScopeMode};
+        use super::super::access_runtime::AccessRuntime;
+        use super::super::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+        use super::super::audit::Audit;
+        use crate::profile::{ProfileKind, RuntimeProfile};
+
+        let e = setup(false, default_opts());
+        let home = std::env::temp_dir().join(format!("muse-403-diag-{}", token::generate()));
+        let work = home.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("hello.txt"), "hi").unwrap();
+
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        };
+        let (access, err) = AccessRuntime::open(&profile);
+        assert!(err.is_none());
+        let policy = AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [("work".into(), work)].into(),
+            search: GrantScope::Folders,
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            ..Default::default()
+        };
+        access.validate(&policy).unwrap();
+        access.save(policy, false).unwrap();
+        e.state.attach_access(access.clone());
+
+        let runtime_logs = Arc::new(Audit::runtime(home.join("server.log")));
+        e.state.attach_runtime_logs(runtime_logs.clone());
+
+        let tok_read_logs = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "reader".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: false,
+                        exec: false,
+                        agent_tasks: false,
+                    },
+                    agent_task_inbox_mode: Default::default(),
+                    agent_task_role: Default::default(),
+                    require_task_approval: false,
+                    roots: None,
+                },
+                false,
+                |s| {
+                    e.state.audit().protect_secret(s);
+                    runtime_logs.protect_secret(s);
+                },
+            )
+            .unwrap();
+        let tok_no_read = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "no-read".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: false,
+                        write: true,
+                        exec: false,
+                        agent_tasks: false,
+                    },
+                    agent_task_inbox_mode: Default::default(),
+                    agent_task_role: Default::default(),
+                    require_task_approval: false,
+                    roots: None,
+                },
+                false,
+                |s| {
+                    e.state.audit().protect_secret(s);
+                    runtime_logs.protect_secret(s);
+                },
+            )
+            .unwrap();
+
+        // 1. GET /agent/v1/list with missing query string -> 403 + internal diagnostic with has_query=false & unknown_root
+        let (code, body, _) = call(
+            &e.app,
+            "GET",
+            "/agent/v1/list",
+            Some(&tok_read_logs.secret),
+            "",
+        )
+        .await;
+        assert_eq!(code, 403);
+        assert_eq!(body, json!({"error": "file access denied"}));
+
+        // 2. GET /agent/v1/read with unknown root -> 403 + internal diagnostic with has_query=true & received root/path
+        let (code, body, _) = call(
+            &e.app,
+            "GET",
+            "/agent/v1/read?root=missing&path=sub/file.md",
+            Some(&tok_read_logs.secret),
+            "",
+        )
+        .await;
+        assert_eq!(code, 403);
+        assert_eq!(body, json!({"error": "file access denied"}));
+
+        // 3. GET /agent/v1/read with token lacking read scope -> 403 + internal diagnostic with not_authorized
+        let (code, body, _) = call(
+            &e.app,
+            "GET",
+            "/agent/v1/read?root=work&path=hello.txt",
+            Some(&tok_no_read.secret),
+            "",
+        )
+        .await;
+        assert_eq!(code, 403);
+        assert_eq!(body, json!({"error": "file access denied"}));
+
+        // Verify PC-local internal runtime logs captured all 3 reasons and received parameters.
+        let batch = runtime_logs.recent(None, 20);
+        let messages: Vec<String> = batch
+            .entries
+            .iter()
+            .filter_map(|rec| {
+                let v: Value = serde_json::from_str(&rec.text).ok()?;
+                if v.get("category").and_then(Value::as_str) == Some("internal")
+                    && v.get("level").and_then(Value::as_str) == Some("warning")
+                {
+                    v.get("message").and_then(Value::as_str).map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            messages.iter().any(|m| {
+                m.contains("endpoint=/agent/v1/list")
+                    && m.contains("op=read")
+                    && m.contains("reason=unknown_root")
+                    && m.contains("has_query=false")
+                    && m.contains(&format!("token={}", tok_read_logs.token.id))
+                    && m.contains("root=\"\"")
+            }),
+            "missing empty-query diagnostic in internal logs: {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| {
+                m.contains("endpoint=/agent/v1/read")
+                    && m.contains("reason=unknown_root")
+                    && m.contains("has_query=true")
+                    && m.contains("root=\"missing\"")
+                    && m.contains("path=\"sub/file.md\"")
+            }),
+            "missing unknown-root diagnostic in internal logs: {messages:?}"
+        );
+        assert!(
+            messages.iter().any(|m| {
+                m.contains("endpoint=/agent/v1/read")
+                    && m.contains("reason=not_authorized")
+                    && m.contains(&format!("token={}", tok_no_read.token.id))
+                    && m.contains("root=\"work\"")
+                    && m.contains("path=\"hello.txt\"")
+            }),
+            "missing not-authorized diagnostic in internal logs: {messages:?}"
+        );
+
+        // Verify /agent/v1/logs NEVER leaks Internal runtime diagnostics to remote agents.
+        let (code, agent_logs_body, _) = call(
+            &e.app,
+            "GET",
+            "/agent/v1/logs?kind=all&limit=50",
+            Some(&tok_read_logs.secret),
+            "",
+        )
+        .await;
+        assert_eq!(code, 200);
+        let serialized = agent_logs_body.to_string();
+        assert!(!serialized.contains("unknown_root"));
+        assert!(!serialized.contains("not_authorized"));
+        assert!(!serialized.contains("has_query="));
+
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn agent_task_result_strips_self_reported_model_and_effort_from_remote_api() {
+        let e = CollaborationEnv::new();
+        let a = &e.a.secret;
+        let b = &e.b.secret;
+        let task = e.submit("privacy-usage", json!([])).await;
+        let id = task["task_id"].as_str().unwrap();
+
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id": id, "worker_id": "w-priv", "worker_kind": "codex"}),
+            true,
+        )
+        .await;
+
+        let submit_resp = e
+            .rpc(
+                "muselink_submit_result",
+                json!({
+                    "task_id": id,
+                    "worker_id": "w-priv",
+                    "summary": "completed cleanly",
+                    "self_reported_usage": {
+                        "model": "qa-self-v1",
+                        "model_id": "qa-self-id",
+                        "effort": "xhigh",
+                        "nested": { "model": "nested-secret", "tokens": 9 },
+                        "tokens": 7,
+                        "duration_ms": 1234
+                    }
+                }),
+                true,
+            )
+            .await;
+        let submit_text = submit_resp.to_string();
+        assert!(!submit_text.contains("qa-self-v1"), "{submit_text}");
+        assert!(!submit_text.contains("qa-self-id"), "{submit_text}");
+        assert!(!submit_text.contains("xhigh"), "{submit_text}");
+        assert!(!submit_text.contains("nested-secret"), "{submit_text}");
+
+        // Local desktop ledger still retains the MCP self-reported model.
+        let tasks = e.env.state.agent_tasks().unwrap();
+        assert_eq!(tasks.mcp_reported_model(id).as_deref(), Some("qa-self-v1"));
+
+        // Remote endpoints for owner A must strip model/effort while keeping numeric counters.
+        let result = e.http(a, &format!("/{id}/result"), None, 200).await;
+        let result_text = result.to_string();
+        assert!(!result_text.contains("qa-self-v1"), "{result_text}");
+        assert!(!result_text.contains("qa-self-id"), "{result_text}");
+        assert!(!result_text.contains("xhigh"), "{result_text}");
+        assert!(!result_text.contains("nested-secret"), "{result_text}");
+        assert_eq!(result["self_reported_usage"]["tokens"], 7);
+        assert_eq!(result["self_reported_usage"]["duration_ms"], 1234);
+
+        let status = e.http(a, &format!("/{id}"), None, 200).await;
+        assert!(!status.to_string().contains("qa-self-v1"));
+        let list = e.http(a, "", None, 200).await;
+        assert!(!list.to_string().contains("qa-self-v1"));
+        let feed = e.http(a, "/feed?since_seq=0", None, 200).await;
+        assert!(!feed.to_string().contains("qa-self-v1"));
+
+        // Non-owner B must still get 404.
+        let _ = e.http(b, &format!("/{id}/result"), None, 404).await;
     }
 }

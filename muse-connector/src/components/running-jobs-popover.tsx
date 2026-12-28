@@ -4,6 +4,7 @@ import { Check, Clock, Copy, Folder, Square, Terminal } from "lucide-react";
 import { toast } from "sonner";
 import { useLanguage } from "@/lib/i18n";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { AppTooltip } from "@/components/ui/tooltip";
 import type { BridgeModel, TimedGrantView } from "@/lib/use-bridge";
 
 function formatElapsed(ms: number) {
@@ -185,10 +186,12 @@ export default function RunningJobsPopover({
                   {(job.workspace_path || job.started_at_ms > 0) ? (
                     <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-muted-foreground">
                       {job.workspace_path ? (
-                        <span className="inline-flex min-w-0 max-w-full items-center gap-1.5" title={job.workspace_path}>
-                          <Folder className="size-3 shrink-0" aria-hidden="true" />
-                          <span className="truncate">{job.workspace_path}</span>
-                        </span>
+                        <AppTooltip content={job.workspace_path} className="max-w-sm break-all">
+                          <span className="inline-flex min-w-0 max-w-full items-center gap-1.5">
+                            <Folder className="size-3 shrink-0" aria-hidden="true" />
+                            <span className="truncate">{job.workspace_path}</span>
+                          </span>
+                        </AppTooltip>
                       ) : null}
                       {job.started_at_ms > 0 ? (
                         <span className="inline-flex shrink-0 items-center gap-1.5 tabular-nums">

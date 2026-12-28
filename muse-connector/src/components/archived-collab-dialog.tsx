@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { Archive, FolderKanban, Search } from "lucide-react";
+import { Archive, FolderKanban, RefreshCw, Search, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { useLanguage } from "@/lib/i18n";
 import type { Confirmation } from "@/components/feedback";
@@ -71,27 +71,45 @@ export default function ArchivedCollabDialog({
   const [spaceFilter, setSpaceFilter] = useState<string>("all");
   const [query, setQuery] = useState("");
 
+  const requestSeq = useRef(0);
+  const isOpen = useRef(false);
   const loadTasks = useCallback(async () => {
+    if (!isOpen.current) return;
+    const seq = ++requestSeq.current;
     if (!isTauri()) {
+      setLoading(false);
       setAllTasks([]);
       return;
     }
     setLoading(true);
     try {
-      const list = await invoke<TaskDetailView[]>("list_agent_tasks", { spaceId: null });
-      setAllTasks(list);
+      const list = await invoke<TaskDetailView[]>("list_agent_tasks", {
+        spaceId: null,
+        includeArchived: true,
+        includeDiskUsage: true,
+      });
+      if (seq === requestSeq.current) setAllTasks(list);
     } catch (err) {
+      if (seq !== requestSeq.current) return;
+      setAllTasks([]);
       toast.error(diagnostic(err instanceof Error ? err.message : String(err)));
     } finally {
-      setLoading(false);
+      if (seq === requestSeq.current) setLoading(false);
     }
   }, [diagnostic]);
 
+  const archiveSummaryKey = spaces
+    .map((sp) => `${sp.space_id}:${sp.archived ? 1 : 0}:${sp.archived_tasks}:${sp.total_tasks}`)
+    .join("|");
+
   useEffect(() => {
-    if (open) {
-      void loadTasks();
-    }
-  }, [open, s?.revision, loadTasks]);
+    isOpen.current = open;
+    if (open) void loadTasks();
+    return () => {
+      isOpen.current = false;
+      requestSeq.current += 1;
+    };
+  }, [open, archiveSummaryKey, loadTasks]);
 
   const rawGroups = useMemo<ArchiveGroup[]>(() => {
     const groups: ArchiveGroup[] = [];
@@ -279,20 +297,23 @@ export default function ArchivedCollabDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[86vh] max-w-3xl flex-col gap-0 overflow-hidden rounded-2xl p-0">
-        <DialogHeader className="border-b px-6 py-5 pr-12 text-left">
-          <DialogTitle className="text-base">{t("已归档的协作")}</DialogTitle>
-          <DialogDescription className="text-xs">
+      <DialogContent
+        onOpenAutoFocus={(e) => e.preventDefault()}
+        className="flex max-h-[84vh] max-w-2xl flex-col gap-0 overflow-hidden rounded-2xl border-border/80 bg-background p-0 shadow-2xl"
+      >
+        <DialogHeader className="border-b border-border/70 px-5 py-4 pr-12 text-left">
+          <DialogTitle className="text-[15px] font-semibold">{t("已归档的协作")}</DialogTitle>
+          <DialogDescription className="text-xs leading-relaxed text-muted-foreground">
             {trash.isMac
               ? t("查找已归档的任务空间和任务，可随时恢复到协作列表，或移至系统废纸篓释放空间。")
               : t("查找已归档的任务空间和任务，可随时恢复到协作列表，或移至系统回收站释放空间。")}
           </DialogDescription>
         </DialogHeader>
 
-        {/* 筛选与搜索栏（严格按 Figma 顺序：类型 → 空间 → 搜索框） */}
-        <div className="flex flex-wrap items-center gap-2 border-b px-6 py-3.5">
+        {/* 筛选与搜索栏（等高统一：类型 → 空间 → 搜索框 → 刷新） */}
+        <div className="flex flex-wrap items-center gap-2 border-b border-border/70 bg-muted/15 px-5 py-3">
           <Select value={typeFilter} onValueChange={(v) => setTypeFilter(v as TypeFilter)}>
-            <SelectTrigger className="h-8 w-36 text-xs">
+            <SelectTrigger className="h-8 w-32 border-border/70 bg-background/70 text-xs">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -303,7 +324,7 @@ export default function ArchivedCollabDialog({
           </Select>
 
           <Select value={spaceFilter} onValueChange={setSpaceFilter}>
-            <SelectTrigger className="h-8 w-36 text-xs">
+            <SelectTrigger className="h-8 w-32 border-border/70 bg-background/70 text-xs">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -316,20 +337,30 @@ export default function ArchivedCollabDialog({
             </SelectContent>
           </Select>
 
-          <div className="relative min-w-[200px] flex-1">
+          <div className="relative min-w-[180px] flex-1">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
             <Input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder={t("搜索已归档的空间或任务…")}
-              className="h-8 pl-8 text-xs"
+              className="h-8 border-border/70 bg-background/70 pl-8 text-xs"
             />
           </div>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={loading || busy}
+            className="h-8 gap-1.5 border-border/70 bg-background/70 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+            onClick={() => void loadTasks()}
+          >
+            <RefreshCw className={loading ? "size-3.5 animate-spin" : "size-3.5"} />
+            {t("刷新")}
+          </Button>
         </div>
 
-        {/* 归档分组列表（匹配 Figma 07c：每个空间头与下属任务合为一张完整圆角边框卡片） */}
-        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-6 py-4">
-          {loading && allTasks.length === 0 ? (
+        {/* 归档分组列表 */}
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-5 py-4">
+          {loading ? (
             <div className="flex flex-1 items-center justify-center py-12 text-xs text-muted-foreground">
               {t("正在加载")}
             </div>
@@ -344,34 +375,38 @@ export default function ArchivedCollabDialog({
             </div>
           ) : (
             filteredGroups.map((group) => (
-              <div key={group.space.space_id} className="flex flex-col overflow-hidden rounded-xl border border-border">
+              <div
+                key={group.space.space_id}
+                className="flex shrink-0 flex-col overflow-hidden rounded-xl border border-border/70 bg-card/40"
+              >
                 {/* 空间分组头 */}
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/45 px-3.5 py-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-muted/25 px-3.5 py-2">
                   <div className="flex min-w-0 items-center gap-2">
-                    <FolderKanban className="size-4 shrink-0 text-muted-foreground" />
+                    <FolderKanban className="size-3.5 shrink-0 text-muted-foreground" />
                     <span className="truncate text-xs font-medium text-foreground">
                       {group.spaceLabel}
                     </span>
-                    <span className="text-caption tabular-nums text-muted-foreground">
+                    <span className="text-[11px] tabular-nums text-muted-foreground/80">
                       {t("{0} 项任务 · {1}", group.tasks.length, formatBytes(group.totalBytes))}
                     </span>
                   </div>
                   {group.space.archived ? (
-                    <div className="flex shrink-0 items-center gap-1.5">
+                    <div className="flex shrink-0 items-center gap-1">
                       <Button
                         size="sm"
                         variant="ghost"
                         disabled={busy}
-                        className="h-7 px-2.5 text-xs text-status-error hover:text-status-error"
+                        className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:bg-status-error/10 hover:text-status-error"
                         onClick={() => handleTrashSpace(group.space)}
                       >
+                        <Trash2 className="size-3" />
                         {trash.moveShort}
                       </Button>
                       <Button
                         size="sm"
                         variant="outline"
                         disabled={busy}
-                        className="h-7 px-2.5 text-xs"
+                        className="h-7 border-border/70 bg-background/60 px-2.5 text-xs hover:bg-accent"
                         onClick={() => handleRestoreSpace(group.space, group.spaceLabel)}
                       >
                         {t("恢复空间")}
@@ -382,11 +417,11 @@ export default function ArchivedCollabDialog({
 
                 {/* 空间下的任务行 */}
                 {group.tasks.length === 0 ? (
-                  <p className="bg-background/60 px-3.5 py-3 text-caption text-muted-foreground">
+                  <p className="px-3.5 py-3 text-caption text-muted-foreground">
                     {t("此空间下暂无归档任务。")}
                   </p>
                 ) : (
-                  <div className="flex flex-col divide-y divide-border/70 bg-background/60">
+                  <div className="flex flex-col divide-y divide-border/50">
                     {group.tasks.map((task) => {
                       const meta = statusMeta(t, task.status);
                       const originLabel =
@@ -397,7 +432,7 @@ export default function ArchivedCollabDialog({
                       return (
                         <div
                           key={task.task_id}
-                          className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5"
+                          className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 transition-colors hover:bg-muted/20"
                         >
                           <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                             <div className="flex flex-wrap items-center gap-1.5">
@@ -410,26 +445,27 @@ export default function ArchivedCollabDialog({
                                 </Badge>
                               ) : null}
                             </div>
-                            <span className="text-caption tabular-nums text-muted-foreground">
+                            <span className="text-[11px] tabular-nums text-muted-foreground/80">
                               {`${dateText} · ${meta.label} · ${originLabel} · ${formatBytes(task.disk_usage.total_bytes)}`}
                             </span>
                           </div>
 
-                          <div className="flex shrink-0 items-center gap-1.5">
+                          <div className="flex shrink-0 items-center gap-1">
                             <Button
                               size="sm"
                               variant="ghost"
                               disabled={busy}
-                              className="h-7 px-2.5 text-xs text-status-error hover:text-status-error"
+                              className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:bg-status-error/10 hover:text-status-error"
                               onClick={() => handleTrashTask(task)}
                             >
+                              <Trash2 className="size-3" />
                               {trash.moveShort}
                             </Button>
                             <Button
                               size="sm"
                               variant="outline"
                               disabled={busy}
-                              className="h-7 px-2.5 text-xs"
+                              className="h-7 border-border/70 bg-background/60 px-2.5 text-xs hover:bg-accent"
                               onClick={() => handleRestoreTask(task)}
                             >
                               {t("取消归档")}
@@ -446,19 +482,25 @@ export default function ArchivedCollabDialog({
         </div>
 
         {/* 底部操作栏 */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t px-6 py-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/70 bg-muted/15 px-5 py-3">
           <span className="text-caption text-muted-foreground">{trash.archiveFooterHint}</span>
           <div className="flex shrink-0 items-center gap-2">
             <Button
               size="sm"
               variant="ghost"
-              disabled={busy || !hasAnyArchived}
-              className="text-xs text-status-error hover:text-status-error"
+              disabled={busy || loading || !hasAnyArchived}
+              className="h-8 gap-1.5 px-2.5 text-xs text-status-error hover:bg-status-error/10 hover:text-status-error"
               onClick={handlePurgeAll}
             >
+              <Trash2 className="size-3.5" />
               {trash.moveAllShort}
             </Button>
-            <Button size="sm" variant="outline" className="text-xs" onClick={() => onOpenChange(false)}>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8 border-border/70 bg-background/70 px-3 text-xs"
+              onClick={() => onOpenChange(false)}
+            >
               {t("关闭")}
             </Button>
           </div>

@@ -462,6 +462,8 @@ pub struct DesktopState {
     pub close_to_tray: bool,
     #[serde(default = "default_true")]
     pub update_notifications_enabled: bool,
+    #[serde(default = "default_true")]
+    pub task_notifications_enabled: bool,
     #[serde(default = "default_language")]
     pub language: Language,
     pub device_name: String,
@@ -475,10 +477,17 @@ pub struct DesktopState {
     pub agent_task_inbox_mode: crate::core::agent_tokens::AgentTaskInboxMode,
     #[serde(default)]
     pub agent_task_auto_run_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_task_allowed_auto_tools:
+        Option<std::collections::BTreeSet<crate::core::cli_runner::LocalCliTool>>,
     #[serde(default)]
     pub agent_task_auto_run_tool: Option<crate::core::cli_runner::LocalCliTool>,
     #[serde(default)]
     pub agent_task_cli_permission_mode: crate::core::cli_runner::CliPermissionMode,
+    #[serde(default)]
+    pub agent_task_cli_models: BTreeMap<crate::core::cli_runner::LocalCliTool, String>,
+    #[serde(default)]
+    pub agent_task_cli_efforts: BTreeMap<crate::core::cli_runner::LocalCliTool, String>,
     #[serde(default)]
     pub agent_task_cli_paths: BTreeMap<crate::core::cli_runner::LocalCliTool, String>,
     pub remote_approval_enabled: bool,
@@ -490,6 +499,21 @@ pub struct DesktopState {
     #[serde(default)]
     pub search_backend: SearchBackendSettings,
 }
+impl DesktopState {
+    pub(crate) fn effective_allowed_auto_tools(
+        &self,
+    ) -> std::collections::BTreeSet<crate::core::cli_runner::LocalCliTool> {
+        self.agent_task_allowed_auto_tools
+            .clone()
+            .unwrap_or_else(|| {
+                self.agent_task_auto_run_tool
+                    .filter(|_| self.agent_task_auto_run_enabled)
+                    .into_iter()
+                    .collect()
+            })
+    }
+}
+
 impl Default for DesktopState {
     fn default() -> Self {
         Self {
@@ -500,6 +524,7 @@ impl Default for DesktopState {
             start_minimized: false,
             close_to_tray: true,
             update_notifications_enabled: true,
+            task_notifications_enabled: true,
             language: default_language(),
             device_name: String::new(),
             device_name_update: None,
@@ -508,8 +533,11 @@ impl Default for DesktopState {
             agent_task_workspace_mode: crate::core::agent_tasks::WorkspaceMode::default(),
             agent_task_inbox_mode: crate::core::agent_tokens::AgentTaskInboxMode::default(),
             agent_task_auto_run_enabled: false,
+            agent_task_allowed_auto_tools: None,
             agent_task_auto_run_tool: None,
             agent_task_cli_permission_mode: crate::core::cli_runner::CliPermissionMode::default(),
+            agent_task_cli_models: BTreeMap::new(),
+            agent_task_cli_efforts: BTreeMap::new(),
             agent_task_cli_paths: BTreeMap::new(),
             remote_approval_enabled: false,
             remote_approval_mode: crate::core::remote_approval::RemoteApprovalMode::default(),
@@ -859,6 +887,48 @@ fn same_location(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v073_desktop_settings_round_trip() {
+        let snapshot = serde_json::json!({
+            "schema_version": 1, "device_name": "demo", "desired_enabled": true,
+            "agent_tasks_enabled": true, "agent_task_auto_run_enabled": true,
+            "agent_task_auto_run_tool": "claude", "agent_task_workspace_mode": "managed_worktree",
+            "agent_task_cli_paths": {"claude": "/demo/bin/claude", "codex": "/demo/bin/codex"},
+            "agent_task_cli_models": {"claude": "demo-model", "codex": "demo-other"},
+            "agent_task_cli_efforts": {"claude": "high", "codex": "medium"},
+            "agent_task_cli_permission_mode": "tool_default",
+            "agent_token_ref": "demo-token-hash", "legacy_api_enabled": true
+        });
+        let state: DesktopState = serde_json::from_value(snapshot.clone()).unwrap();
+        let saved = serde_json::to_value(&state).unwrap();
+        for (key, value) in snapshot.as_object().unwrap() {
+            assert_eq!(saved.get(key), Some(value), "{key}");
+        }
+        let reloaded: DesktopState = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(serde_json::to_value(reloaded).unwrap(), saved);
+    }
+
+    #[test]
+    fn p2_legacy_auto_tools_never_expand() {
+        use crate::core::cli_runner::LocalCliTool;
+        let mut state: DesktopState = serde_json::from_str(
+            r#"{"agent_task_auto_run_tool":"claude","agent_task_auto_run_enabled":false}"#,
+        )
+        .unwrap();
+        assert!(state.effective_allowed_auto_tools().is_empty());
+        state.agent_task_auto_run_enabled = true;
+        assert_eq!(
+            state.effective_allowed_auto_tools(),
+            [LocalCliTool::Claude].into()
+        );
+        state.agent_task_allowed_auto_tools = Some(Default::default());
+        assert!(state.effective_allowed_auto_tools().is_empty());
+        state.agent_task_allowed_auto_tools = None;
+        state.agent_task_auto_run_tool = None;
+        assert!(state.effective_allowed_auto_tools().is_empty());
+    }
+
     #[test]
     fn msgf_substitutes_positionally_per_language() {
         let args: &[&dyn std::fmt::Display] = &[&8443, &"x"];
@@ -1264,6 +1334,7 @@ mod tests {
         assert!(!DesktopState::default().start_minimized);
         assert!(DesktopState::default().close_to_tray);
         assert!(DesktopState::default().update_notifications_enabled);
+        assert!(DesktopState::default().task_notifications_enabled);
         std::fs::write(
             profile.state_path(),
             r#"{"close_to_tray":false,"provider":{"kind":"cloudflare_quick"}}"#,
@@ -1272,6 +1343,7 @@ mod tests {
         let legacy = profile.load_desktop().unwrap();
         assert!(!legacy.close_to_tray);
         assert!(legacy.update_notifications_enabled);
+        assert!(legacy.task_notifications_enabled);
         assert_eq!(legacy.provider.kind, ProviderKind::Tailscale);
         std::fs::write(
             profile.state_path(),

@@ -1102,9 +1102,12 @@ impl TunnelManager {
             ),
         )
     }
-    async fn verify_tailscale_https_ready(&self) -> Result<(), String> {
+    async fn verify_tailscale_https_ready(&self) -> Result<(), TailscaleHttpsReadyError> {
         let exe = self.tailscale_exe_for_diagnostics().await;
-        let raw = self.tailscale_cli(&["status", "--json"]).await?;
+        let raw = self
+            .tailscale_cli(&["status", "--json"])
+            .await
+            .map_err(TailscaleHttpsReadyError::Transient)?;
         let node = parse_tailscale_json(
             exe.as_deref(),
             &raw,
@@ -1114,8 +1117,9 @@ impl TunnelManager {
                 "ノード状態の解析に失敗しました",
                 "노드 상태를 구문 분석하지 못했습니다",
             ),
-        )?;
-        check_tailscale_https_ready(&node)
+        )
+        .map_err(TailscaleHttpsReadyError::Transient)?;
+        check_tailscale_https_ready_kind(&node)
     }
     fn forget_owner(&self) -> Result<(), String> {
         match std::fs::remove_file(self.owner_path()) {
@@ -1192,9 +1196,12 @@ impl TunnelManager {
                         self.usage = TunnelUse::Borrowed;
                     }
                 } else {
-                    self.verify_tailscale_https_ready()
-                        .await
-                        .inspect_err(|_| self.configuration_conflict = true)?;
+                    if let Err(err) = self.verify_tailscale_https_ready().await {
+                        if err.is_configuration_conflict() {
+                            self.configuration_conflict = true;
+                        }
+                        return Err(err.into_message());
+                    }
                     self.usage = TunnelUse::Idle;
                     self.remember(&effective_settings, port, None)?;
                     let flag = format!("--https={https_port}");
@@ -1741,29 +1748,61 @@ pub async fn probe_tailscale_preflight() -> TailscalePreflight {
     }
 }
 
-fn check_tailscale_https_ready(node: &Value) -> Result<(), String> {
-    if let Some(state) = node.get("BackendState").and_then(Value::as_str)
-        && state != "Running"
-    {
-        return Err(crate::profile::msg(
+enum TailscaleHttpsReadyError {
+    Transient(String),
+    ConfigurationConflict(String),
+}
+
+impl TailscaleHttpsReadyError {
+    fn is_configuration_conflict(&self) -> bool {
+        matches!(self, Self::ConfigurationConflict(_))
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::Transient(msg) | Self::ConfigurationConflict(msg) => msg,
+        }
+    }
+}
+
+fn check_tailscale_https_ready_kind(node: &Value) -> Result<(), TailscaleHttpsReadyError> {
+    let backend_state = node.get("BackendState").and_then(Value::as_str);
+    if backend_state != Some("Running") {
+        return Err(TailscaleHttpsReadyError::Transient(crate::profile::msg(
             "Tailscale 尚未登录或未运行，请先在 Tailscale 客户端完成登录后重试",
             "Tailscale is not signed in or not running; sign in in the Tailscale client first, then retry",
             "Tailscale にサインインしていないか起動していません。先に Tailscale クライアントでサインインしてから再試行してください",
             "Tailscale에 로그인되어 있지 않거나 실행 중이 아닙니다. 먼저 Tailscale 클라이언트에서 로그인한 뒤 다시 시도하세요",
-        ));
+        )));
     }
     if !has_valid_cert_domain(node) {
-        return Err(
+        let node_online = node
+            .get("Self")
+            .and_then(|self_node| self_node.get("Online"))
+            .and_then(Value::as_bool);
+        if node_online != Some(true) {
+            return Err(TailscaleHttpsReadyError::Transient(crate::profile::msg(
+                "Tailscale 节点正在重连，等待恢复在线后将自动重试",
+                "Tailscale node is reconnecting; MuseLink will retry automatically once it is back online",
+                "Tailscale ノードは再接続中です。オンラインに復帰すると自動で再試行します",
+                "Tailscale 노드가 다시 연결 중입니다. 온라인으로 복구되면 자동으로 다시 시도합니다",
+            )));
+        }
+        return Err(TailscaleHttpsReadyError::ConfigurationConflict(
             crate::profile::msg(
-            "Tailnet 尚未启用 HTTPS Certificates，无法为 Serve/Funnel 签发证书；请先在 Tailscale 管理控制台 DNS 页面开启 HTTPS Certificates 后重试",
-            "HTTPS Certificates are not enabled for this tailnet, so no certificate can be issued for Serve/Funnel; enable HTTPS Certificates on the DNS page of the Tailscale admin console first, then retry",
-            "この Tailnet では HTTPS Certificates が有効になっていないため、Serve/Funnel 用の証明書を発行できません。先に Tailscale 管理コンソールの DNS ページで HTTPS Certificates を有効にしてから再試行してください",
-            "이 Tailnet에서 HTTPS Certificates가 활성화되어 있지 않아 Serve/Funnel 인증서를 발급할 수 없습니다. 먼저 Tailscale 관리 콘솔의 DNS 페이지에서 HTTPS Certificates를 켠 뒤 다시 시도하세요",
-        )
-                .into(),
-        );
+                "Tailnet 尚未启用 HTTPS Certificates，无法为 Serve/Funnel 签发证书；请先在 Tailscale 管理控制台 DNS 页面开启 HTTPS Certificates 后重试",
+                "HTTPS Certificates are not enabled for this tailnet, so no certificate can be issued for Serve/Funnel; enable HTTPS Certificates on the DNS page of the Tailscale admin console first, then retry",
+                "この Tailnet では HTTPS Certificates が有効になっていないため、Serve/Funnel 用の証明書を発行できません。先に Tailscale 管理コンソールの DNS ページで HTTPS Certificates を有効にしてから再試行してください",
+                "이 Tailnet에서 HTTPS Certificates가 활성화되어 있지 않아 Serve/Funnel 인증서를 발급할 수 없습니다. 먼저 Tailscale 관리 콘솔의 DNS 페이지에서 HTTPS Certificates를 켠 뒤 다시 시도하세요",
+            ),
+        ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn check_tailscale_https_ready(node: &Value) -> Result<(), String> {
+    check_tailscale_https_ready_kind(node).map_err(TailscaleHttpsReadyError::into_message)
 }
 
 // Keep the whole selected listener, including host names and handler options. Other
@@ -3110,6 +3149,7 @@ exec /bin/sleep 15
         assert!(
             check_tailscale_https_ready(&json!({
                 "BackendState": "Running",
+                "Self": { "Online": true },
                 "CertDomains": []
             }))
             .unwrap_err()
@@ -3118,6 +3158,7 @@ exec /bin/sleep 15
         assert!(
             check_tailscale_https_ready(&json!({
                 "BackendState": "Running",
+                "Self": { "Online": true },
                 "CertDomains": null
             }))
             .unwrap_err()
@@ -3230,6 +3271,7 @@ exec /bin/sleep 15
         for cert_domains in [json!([""]), json!(["  "]), json!("host.ts.net"), json!(123)] {
             let err = check_tailscale_https_ready(&json!({
                 "BackendState": "Running",
+                "Self": { "Online": true },
                 "CertDomains": cert_domains
             }))
             .unwrap_err();
@@ -3247,6 +3289,98 @@ exec /bin/sleep 15
             }))
             .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn issue76_tailscale_transient_outage_does_not_freeze_conflict_and_recovers() {
+        // Regression test for #76: during an in-place Tailscale update, `status --json`
+        // may transiently report Stopped/Starting, fail IPC, or report Online=false with
+        // unhydrated CertDomains. None of these are permanent configuration conflicts;
+        // `configuration_conflict` must remain false so the supervisor keeps retrying and
+        // recovers automatically once Tailscale is back online.
+        let profile = RuntimeProfile {
+            kind: crate::profile::ProfileKind::Production,
+            onboarding_qa: false,
+            home: std::env::temp_dir().join(crate::core::token::generate()),
+        };
+        std::fs::create_dir(&profile.home).unwrap();
+
+        let phase = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let phase_cli = phase.clone();
+        let serve_cfg = json!({
+            "Web": { "demo.tailnet.ts.net:8443": { "Handlers": { "/": { "Proxy": "http://127.0.0.1:18790" } } } },
+            "TCP": { "8443": { "HTTPS": true } },
+            "AllowFunnel": { "demo.tailnet.ts.net:8443": false }
+        });
+        let serve_cfg_cli = serve_cfg.clone();
+
+        let mut manager = TunnelManager::new(profile.clone());
+        manager.test_cli = Some(Box::new(move |args| {
+            let p = phase_cli.load(std::sync::atomic::Ordering::SeqCst);
+            if args == ["status", "--json"] {
+                return match p {
+                    0 => Ok(json!({ "BackendState": "Stopped", "CertDomains": [] }).to_string()),
+                    1 => Err("failed to connect to local tailscaled".into()),
+                    2 => Ok(json!({
+                        "BackendState": "Running",
+                        "Self": { "Online": false },
+                        "CertDomains": []
+                    })
+                    .to_string()),
+                    3 => Ok(json!({
+                        "BackendState": "Running",
+                        "Self": null,
+                        "CertDomains": []
+                    })
+                    .to_string()),
+                    4 => Ok(json!({
+                        "BackendState": "Running",
+                        "Self": { "Online": null },
+                        "CertDomains": []
+                    })
+                    .to_string()),
+                    _ => Ok(json!({
+                        "BackendState": "Running",
+                        "Self": { "Online": true },
+                        "CertDomains": ["demo.tailnet.ts.net"]
+                    })
+                    .to_string()),
+                };
+            }
+            if args.get(1) == Some(&"status") {
+                return if p < 5 {
+                    Ok(json!({}).to_string())
+                } else {
+                    Ok(serve_cfg_cli.to_string())
+                };
+            }
+            Ok(String::new())
+        }));
+
+        let settings = ProviderSettings {
+            kind: ProviderKind::TailscaleServe,
+            https_port: 8443,
+            ..Default::default()
+        };
+
+        for p in 0..5 {
+            phase.store(p, std::sync::atomic::Ordering::SeqCst);
+            let err = manager.start(&settings, 18790, false).await.unwrap_err();
+            assert!(!err.is_empty(), "phase {p} must return an error");
+            assert!(
+                !manager.configuration_conflict,
+                "phase {p} transient Tailscale outage must not set configuration_conflict"
+            );
+        }
+
+        // Tailscale finishes updating and comes back online -> start recovers cleanly.
+        phase.store(5, std::sync::atomic::Ordering::SeqCst);
+        let obs = manager.start(&settings, 18790, false).await.unwrap();
+        assert!(obs.configured);
+        assert!(obs.online);
+        assert!(!manager.configuration_conflict);
+
+        let _ = std::fs::remove_dir_all(&profile.home);
     }
 
     #[test]

@@ -21,6 +21,9 @@ pub struct TaskQuery {
 
 #[derive(Serialize)]
 struct AgentTaskListItem<'a> {
+    target_worker: Option<TargetWorker>,
+    effective_target_worker: Option<TargetWorker>,
+    routing_generation: u64,
     task_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     short_code: Option<&'a str>,
@@ -35,6 +38,8 @@ struct AgentTaskListItem<'a> {
     event_seq: u64,
     last_change_seq: u64,
     needs_attention: bool,
+    result_ack_required: bool,
+    result_acked_at: Option<&'a str>,
     host_restarted_stale: bool,
     available_actions: Vec<&'static str>,
     pending_question: Option<&'a ClarificationQuestion>,
@@ -58,6 +63,15 @@ struct AgentTaskListItem<'a> {
 impl TaskRecord {
     fn list_item(&self, st: &RuntimeState) -> AgentTaskListItem<'_> {
         let mut available_actions = self.status.available_actions();
+        if self.status == AgentTaskStatus::AwaitingReview
+            && effective_policy_for_space(st, &self.space_id).acceptance_mode
+                == AcceptanceMode::User
+        {
+            available_actions.retain(|action| *action != "accept");
+        }
+        if self.needs_result_ack() {
+            available_actions.push("result_ack");
+        }
         if (self.host_restarted_stale && self.status.is_active())
             || (self.direction != TaskDirection::AgentToMuse
                 && matches!(
@@ -82,6 +96,9 @@ impl TaskRecord {
             .filter(|_| self.direction == TaskDirection::AgentToMuse);
         let summary = handoff.map(|r| (truncate_utf8_bytes(&r.summary, MAX_LIST_SUMMARY_BYTES), r));
         AgentTaskListItem {
+            target_worker: self.spec.target_worker,
+            effective_target_worker: self.effective_target_worker(),
+            routing_generation: self.routing_generation,
             host_restarted_stale: self.host_restarted_stale,
             task_id: &self.task_id,
             short_code: self.short_code.as_deref(),
@@ -96,6 +113,8 @@ impl TaskRecord {
             event_seq: self.event_seq,
             last_change_seq: self.last_change_seq,
             needs_attention: self.needs_attention(),
+            result_ack_required: self.result_ack_required,
+            result_acked_at: self.result_acked_at.as_deref(),
             available_actions,
             pending_question: (self.status == AgentTaskStatus::NeedsInput)
                 .then(|| {
@@ -158,9 +177,11 @@ impl TaskRecord {
                 .filter(|_| self.status == AgentTaskStatus::AwaitingPlanReview)
                 .map(|p| &p.summary)
         );
+        item["pending_result_ack"] = json!(self.needs_result_ack());
         item["result_summary"] = json!(
             result
                 .filter(|_| self.status == AgentTaskStatus::AwaitingReview
+                    || self.needs_result_ack()
                     || self.direction == TaskDirection::AgentToMuse)
                 .map(|r| &r.summary)
         );
@@ -180,6 +201,49 @@ impl TaskRecord {
 }
 
 impl AgentTaskRuntime {
+    pub fn pending_results(
+        &self,
+        token: &str,
+        space_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> Value {
+        let limit = limit.unwrap_or(50).clamp(1, 100);
+        let st = self.current_state();
+        let mut pending: Vec<_> = st
+            .tasks
+            .values()
+            .filter(|t| {
+                t.visible_for(token)
+                    && t.needs_result_ack()
+                    && space_id.is_none_or(|id| id == t.space_id)
+                    && !st.is_effectively_archived(t)
+                    && !st.deleting.contains(&t.task_id)
+            })
+            .collect();
+        pending.sort_unstable_by_key(|t| (&t.updated_at, &t.task_id));
+        let total = pending.len();
+        // Only project result fields intended for Muse. Do not serialize the
+        // record, worker identity, execution history or local workspace paths.
+        let items: Vec<_> = pending
+            .into_iter()
+            .take(limit)
+            .map(|t| {
+                let result = t.latest_result.as_ref();
+                json!({
+                    "task_id": t.task_id, "short_code": t.short_code, "space_id": t.space_id,
+                    "title": t.spec.title, "status": t.status, "auto_accepted": t.auto_accepted,
+                    "summary": result.map(|r| &r.summary),
+                    "summary_truncated": result.is_some_and(|r| r.summary_truncated),
+                    "git_evidence": result.map(|r| &r.git_evidence),
+                    "handoff_files": result.map(|r| r.handoff_files.as_slice()).unwrap_or_default(),
+                    "completed_at": t.completed_at.as_ref().unwrap_or(&t.updated_at),
+                    "result_acked_at": t.result_acked_at,
+                })
+            })
+            .collect();
+        json!({"pending_results":items, "total_pending":total, "has_more":total > limit})
+    }
+
     pub fn spaces_for(&self, token: &str) -> Value {
         let st = self.current_state();
         let spaces: Vec<_> = st
@@ -210,6 +274,11 @@ impl AgentTaskRuntime {
                     "space_id": space.space_id,
                     "name": space.name,
                     "description": space.description,
+                    "effective_policy": EffectivePolicy::resolve(
+                        st.inbox_mode,
+                        st.default_workspace_mode,
+                        space.policy.as_ref(),
+                    ),
                     "default_out_of_scope": space.default_out_of_scope,
                     "default_max_handoffs": space.default_max_handoffs,
                     "default_max_revisions": space.default_max_revisions,

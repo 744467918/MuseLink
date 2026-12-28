@@ -270,6 +270,12 @@
           <p id="tm-duration-error" role="alert" class="warn-hint tiny hidden"></p>
         </div>
 
+        <!-- Network Exposure Callout (Full tier) -->
+        <div id="tm-exposure-callout" class="exposure-callout hidden" role="note">
+          <div class="exposure-callout-title" id="tm-exposure-title"></div>
+          <div class="exposure-callout-desc" id="tm-exposure-desc"></div>
+        </div>
+
         <!-- Structured Risk Capability Card -->
         <div class="risk-panel" id="tm-risk-panel">
           <div class="risk-item">
@@ -320,6 +326,8 @@
           <span id="tm-pin-label" class="field-label"></span>
           <input id="tm-pin-input" class="input input-mono" type="password" autocomplete="off" />
         </label>
+
+        <p id="tm-pin-missing-notice" role="alert" class="warn-hint tiny hidden"></p>
 
         <div id="tm-error" role="alert" class="alert alert-danger hidden"></div>
       </div>

@@ -323,6 +323,7 @@ impl TaskStore {
             spaces.insert(
                 0,
                 TaskSpace {
+                    policy: None,
                     space_id: DEFAULT_SPACE_ID.to_owned(),
                     name: "Default".to_owned(),
                     description: None,

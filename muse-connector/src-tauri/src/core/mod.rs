@@ -4,6 +4,8 @@ pub(crate) mod agent_tasks;
 pub(crate) mod agent_tokens;
 pub mod api;
 pub mod audit;
+pub(crate) mod cli_adapters;
+pub(crate) mod cli_model;
 pub(crate) mod cli_runner;
 pub mod config;
 pub(crate) mod env_scrub;

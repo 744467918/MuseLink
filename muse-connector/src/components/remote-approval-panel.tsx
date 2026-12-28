@@ -18,6 +18,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
+import { AppTooltip } from "@/components/ui/tooltip";
 import type { Confirmation } from "@/components/feedback";
 import { publicAddress } from "@/lib/setup-progress";
 import {
@@ -372,14 +373,15 @@ export default function RemoteApprovalPanel({
                 </div>
                 {approvalUrl ? (
                   <div className="flex min-w-0 items-center gap-2">
-                    <button
-                      type="button"
-                      title={approvalUrl}
-                      onClick={() => void openApprovalInBrowser()}
-                      className="h-9 min-w-0 flex-1 cursor-pointer truncate rounded-md border border-input bg-background/70 px-3 text-left font-mono text-xs text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground"
-                    >
-                      {approvalUrl}
-                    </button>
+                    <AppTooltip content={approvalUrl} className="max-w-sm break-all">
+                      <button
+                        type="button"
+                        onClick={() => void openApprovalInBrowser()}
+                        className="h-9 min-w-0 flex-1 cursor-pointer truncate rounded-md border border-input bg-background/70 px-3 text-left font-mono text-xs text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground"
+                      >
+                        {approvalUrl}
+                      </button>
+                    </AppTooltip>
                     <Button
                       type="button"
                       size="icon-sm"
@@ -468,18 +470,19 @@ export default function RemoteApprovalPanel({
             <CardHeader>
               <div className="flex items-center gap-1.5">
                 <CardTitle>{t("我的远程设备（{0}）", remote.devices.length)}</CardTitle>
-                <Button
-                  type="button"
-                  size="icon-sm"
-                  variant="ghost"
-                  disabled={busy || refreshingList}
-                  aria-label={t("刷新设备列表")}
-                  title={t("刷新设备列表")}
-                  className="size-7"
-                  onClick={() => void refreshDevices()}
-                >
-                  <RefreshCw className={`size-3.5 text-muted-foreground ${refreshingList ? "animate-spin" : ""}`} />
-                </Button>
+                <AppTooltip content={t("刷新设备列表")}>
+                  <Button
+                    type="button"
+                    size="icon-sm"
+                    variant="ghost"
+                    disabled={busy || refreshingList}
+                    aria-label={t("刷新设备列表")}
+                    className="size-7"
+                    onClick={() => void refreshDevices()}
+                  >
+                    <RefreshCw className={`size-3.5 text-muted-foreground ${refreshingList ? "animate-spin" : ""}`} />
+                  </Button>
+                </AppTooltip>
               </div>
               <CardAction>
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -575,39 +578,41 @@ export default function RemoteApprovalPanel({
                           </div>
                         </div>
                         <div className="flex shrink-0 items-center gap-1">
-                          <Button
-                            type="button"
-                            size="icon-sm"
-                            variant="ghost"
-                            disabled={busy}
-                            aria-label={t("编辑设备 {0}", dev.label)}
-                            title={t("编辑设备")}
-                            onClick={() => {
-                              setEditingDevice(dev);
-                              setEditingNote(dev.note);
-                              setEditingIcon(dev.icon ?? inferDeviceIcon(dev.platform, dev.label));
-                            }}
-                          >
-                            <Pencil className="size-3.5 text-muted-foreground hover:text-foreground" />
-                          </Button>
-                          <Button
-                            type="button"
-                            size="icon-sm"
-                            variant="ghost"
-                            disabled={busy}
-                            aria-label={t("解绑设备 {0}", dev.label)}
-                            title={t("解绑设备")}
-                            onClick={() =>
-                              void bridge.run(
-                                t("正在解绑远程审批设备"),
-                                "revoke_remote_approval_device",
-                                { deviceId: dev.id },
-                                t("已解绑该远程审批设备"),
-                              )
-                            }
-                          >
-                            <Trash2 className="size-3.5 text-muted-foreground hover:text-status-error" />
-                          </Button>
+                          <AppTooltip content={t("编辑设备")}>
+                            <Button
+                              type="button"
+                              size="icon-sm"
+                              variant="ghost"
+                              disabled={busy}
+                              aria-label={t("编辑设备 {0}", dev.label)}
+                              onClick={() => {
+                                setEditingDevice(dev);
+                                setEditingNote(dev.note);
+                                setEditingIcon(dev.icon ?? inferDeviceIcon(dev.platform, dev.label));
+                              }}
+                            >
+                              <Pencil className="size-3.5 text-muted-foreground hover:text-foreground" />
+                            </Button>
+                          </AppTooltip>
+                          <AppTooltip content={t("解绑设备")}>
+                            <Button
+                              type="button"
+                              size="icon-sm"
+                              variant="ghost"
+                              disabled={busy}
+                              aria-label={t("解绑设备 {0}", dev.label)}
+                              onClick={() =>
+                                void bridge.run(
+                                  t("正在解绑远程审批设备"),
+                                  "revoke_remote_approval_device",
+                                  { deviceId: dev.id },
+                                  t("已解绑该远程审批设备"),
+                                )
+                              }
+                            >
+                              <Trash2 className="size-3.5 text-muted-foreground hover:text-status-error" />
+                            </Button>
+                          </AppTooltip>
                         </div>
                       </div>
                     );
@@ -666,20 +671,21 @@ export default function RemoteApprovalPanel({
             <div className="flex w-full flex-col items-center justify-center gap-2 rounded-xl border border-border bg-muted px-4 py-5">
               {issuedCode ? (
                 <>
-                  <code
-                    className={`font-mono text-2xl leading-8 font-bold tracking-[0.1em] ${
-                      codeExpired
-                        ? "text-muted-foreground line-through"
-                        : "cursor-pointer select-all text-foreground"
-                    }`}
-                    title={codeExpired ? undefined : t("点击复制配对码")}
-                    onClick={() => {
-                      if (codeExpired) return;
-                      void copyText(issuedCode.code, () => toast.success(t("配对码已复制")));
-                    }}
-                  >
-                    {issuedCode.code}
-                  </code>
+                  <AppTooltip content={codeExpired ? undefined : t("点击复制配对码")}>
+                    <code
+                      className={`font-mono text-2xl leading-8 font-bold tracking-[0.1em] ${
+                        codeExpired
+                          ? "text-muted-foreground line-through"
+                          : "cursor-pointer select-all text-foreground"
+                      }`}
+                      onClick={() => {
+                        if (codeExpired) return;
+                        void copyText(issuedCode.code, () => toast.success(t("配对码已复制")));
+                      }}
+                    >
+                      {issuedCode.code}
+                    </code>
+                  </AppTooltip>
                   {codeExpired ? (
                     <div className="flex items-center gap-2 text-caption">
                       <span className="text-muted-foreground">{t("配对码已过期")}</span>

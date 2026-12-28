@@ -776,6 +776,38 @@ select,
   color: var(--danger-foreground);
 }
 
+.exposure-callout {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  line-height: 1.45;
+  border: 1px solid var(--border);
+}
+
+.exposure-callout-public {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger-foreground);
+}
+
+.exposure-callout-tailnet {
+  background: var(--warn-soft);
+  border-color: var(--warn-pill-border);
+  color: var(--warn-text);
+}
+
+.exposure-callout-title {
+  font-weight: 600;
+}
+
+.exposure-callout-desc {
+  color: var(--foreground);
+  opacity: 0.88;
+}
+
 .empty-state {
   padding: 20px 12px;
   text-align: center;
