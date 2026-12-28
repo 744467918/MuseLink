@@ -198,7 +198,13 @@ export function TaskDetail({
   onApproval: (task: TaskDetailView, approve: boolean) => void;
   onReply: (
     taskId: string,
-    action: "answer" | "approve_plan" | "reject_plan" | "accept" | "request_revision",
+    action:
+      | "answer"
+      | "approve_plan"
+      | "reject_plan"
+      | "accept"
+      | "request_revision"
+      | "evaluate_advice",
     message?: string,
     selectedOptionIndex?: number,
   ) => void;
@@ -251,6 +257,7 @@ export function TaskDetail({
   const [troubleshootCopied, setTroubleshootCopied] = useState(false);
   const [rejectionCopied, setRejectionCopied] = useState(false);
   const [summaryExpanded, setSummaryExpanded] = useState(false);
+  const [dismissedAdviceId, setDismissedAdviceId] = useState<string | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [selectedClarification, setSelectedClarification] = useState<{
     questionId: string;
@@ -275,6 +282,7 @@ export function TaskDetail({
 
   useEffect(() => {
     setSummaryExpanded(false);
+    setDismissedAdviceId(null);
     setOverrideOpen(false);
   }, [taskIdForReset, task?.latest_result?.revision]);
 
@@ -996,6 +1004,26 @@ export function TaskDetail({
                 ? t("{0} 已签收结果", museLabel)
                 : t("等待 {0} 签收结果", museLabel)}
             </Badge>
+          ) : null}
+          {task.latest_result.git_evidence.server_finalized_commit ? (
+            <AppTooltip
+              content={t("已由 MuseLink 在独立副本分支安全提交，未合并到主分支")}
+              side="bottom"
+            >
+              <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+                {t("已本地提交")}
+              </Badge>
+            </AppTooltip>
+          ) : null}
+          {task.latest_result.git_evidence.has_uncommitted_changes ? (
+            <AppTooltip
+              content={t("当前副本仍有未提交改动，待人工审阅或合并时定稿")}
+              side="bottom"
+            >
+              <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                {t("含未提交改动")}
+              </Badge>
+            </AppTooltip>
           ) : null}
         </div>
         {resultGitHeader ? (
@@ -2449,7 +2477,7 @@ export function TaskDetail({
       {clarificationFocusSection}
       {isResultFocus ? resultSection : null}
 
-      {/* 2.5 Muse 助理意见（紧跟核心对象与底部操作栏之间；仅需留意/存在偏差时展开，建议通过则折叠为 1 行） */}
+      {/* 2.5 Muse 助理意见（方向 A：完整建议 + 一键转交执行 Agent 核实，不阻断主人直接决定） */}
       {(() => {
         const advices = task.assistant_advices ?? [];
         if (advices.length === 0) return null;
@@ -2460,11 +2488,14 @@ export function TaskDetail({
         const adviceStageLabel = latestAdvice.task_status
           ? statusMeta(t, latestAdvice.task_status).label
           : null;
+        const canForwardAdvice =
+          task.status === "awaiting_plan_review" || task.status === "awaiting_review";
+        const adviceEvalLimitReached = (task.advice_eval_count ?? 0) >= 6;
         const hasReplyInput =
-          task.status === "awaiting_plan_review" ||
-          task.status === "needs_input" ||
-          task.status === "awaiting_review";
+          canForwardAdvice || task.status === "needs_input";
+        const isDismissed = dismissedAdviceId === latestAdvice.id;
         const shouldExpandAdvice =
+          !isDismissed &&
           adviceMatchesCurrentStage &&
           latestAdvice.stance !== "support" &&
           (hasReplyInput || task.status === "escalated_to_user");
@@ -2474,19 +2505,38 @@ export function TaskDetail({
             : latestAdvice.stance === "caution"
               ? { variant: "warning" as const, label: t("需留意") }
               : { variant: "secondary" as const, label: t("建议通过") };
+        const adviceSourceLabel = formatEventActor(t, latestAdvice.actor);
+        const forwardTargetLabel =
+          task.worker?.worker_name ??
+          task.worker?.worker_kind ??
+          effectiveTargetMeta?.label ??
+          t("执行 Agent");
 
         const adviceBody = (
           <div className="flex min-w-0 flex-col gap-2 text-xs">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <MuseLogo className="size-3.5 shrink-0" />
-              <span className="font-medium text-foreground">{t("Muse 助理意见")}</span>
-              <Badge variant={stanceBadge.variant} className="px-1.5 py-0 text-[10px]">
-                {stanceBadge.label}
-              </Badge>
-              {!adviceMatchesCurrentStage && adviceStageLabel ? (
-                <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
-                  {adviceStageLabel}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                <MuseLogo className="size-3.5 shrink-0" />
+                <span className="font-medium text-foreground">
+                  {t("{0} 助理参考意见（不阻断你的决定）", adviceSourceLabel)}
+                </span>
+                <Badge variant={stanceBadge.variant} className="px-1.5 py-0 text-[10px]">
+                  {stanceBadge.label}
                 </Badge>
+                {!adviceMatchesCurrentStage && adviceStageLabel ? (
+                  <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                    {adviceStageLabel}
+                  </Badge>
+                ) : null}
+              </div>
+              {shouldExpandAdvice ? (
+                <button
+                  type="button"
+                  onClick={() => setDismissedAdviceId(latestAdvice.id)}
+                  className="shrink-0 cursor-pointer rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                >
+                  {t("收起/忽略")}
+                </button>
               ) : null}
             </div>
 
@@ -2495,29 +2545,26 @@ export function TaskDetail({
               className="text-xs leading-[18px] text-foreground/95"
             />
 
-            {latestAdvice.suggested_options && latestAdvice.suggested_options.length > 0 ? (
-              <div className="flex flex-wrap gap-1.5 pt-0.5">
-                {latestAdvice.suggested_options.map((opt, idx) =>
-                  hasReplyInput ? (
-                    <button
-                      key={idx}
-                      type="button"
-                      disabled={busy}
-                      title={t("点击填入下方回复框")}
-                      onClick={() => onReplyTextChange(opt)}
-                      className="cursor-pointer rounded-md border border-border bg-background/80 px-2 py-1 text-left text-[11px] text-foreground transition-colors hover:bg-muted disabled:pointer-events-none disabled:opacity-50"
-                    >
-                      {opt}
-                    </button>
-                  ) : (
-                    <span
-                      key={idx}
-                      className="rounded-md border border-border/70 bg-muted/35 px-2 py-1 text-[11px] text-muted-foreground"
-                    >
-                      {opt}
-                    </span>
-                  ),
-                )}
+            {canForwardAdvice ? (
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={busy || adviceEvalLimitReached}
+                  className="h-7 gap-1.5 px-2.5 text-xs"
+                  onClick={() =>
+                    onReply(task.task_id, "evaluate_advice", latestAdvice.summary)
+                  }
+                >
+                  <Send data-icon="inline-start" className="size-3" />
+                  <span>{t("转交 {0} 核实", forwardTargetLabel)}</span>
+                </Button>
+                {adviceEvalLimitReached ? (
+                  <span className="text-[11px] text-muted-foreground">
+                    {t("本任务转交核实已达上限，可直接决定或要求修订")}
+                  </span>
+                ) : null}
               </div>
             ) : null}
 
@@ -2571,7 +2618,7 @@ export function TaskDetail({
               <span className="inline-flex items-center gap-1.5">
                 <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
                 <MuseLogo className="size-3.5 shrink-0" />
-                <span>{t("Muse 助理意见")}</span>
+                <span>{t("{0} 助理参考意见（不阻断你的决定）", adviceSourceLabel)}</span>
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <Badge variant={stanceBadge.variant} className="px-1.5 py-0 text-[10px]">

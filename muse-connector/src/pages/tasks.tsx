@@ -100,6 +100,7 @@ const ALL_SPACE_POLICY_WORKERS: TargetWorker[] = [
   "cline",
 ];
 const INHERIT_VALUE = "__inherit__";
+const CLAIM_ONLY_VALUE = "__claim_only__";
 
 function normalizeSpacePolicy(policy: SpacePolicy | null | undefined): SpacePolicy | null {
   if (!policy) return null;
@@ -109,6 +110,7 @@ function normalizeSpacePolicy(policy: SpacePolicy | null | undefined): SpacePoli
   if (policy.default_worker) next.default_worker = policy.default_worker;
   if (policy.acceptance_mode) next.acceptance_mode = policy.acceptance_mode;
   if (policy.force_plan_review === true) next.force_plan_review = true;
+  if (policy.disable_auto_cli === true) next.disable_auto_cli = true;
   return Object.keys(next).length > 0 ? next : null;
 }
 
@@ -120,6 +122,7 @@ function spacePolicyKey(policy: SpacePolicy | null | undefined): string {
     n?.default_worker ?? null,
     n?.acceptance_mode ?? null,
     n?.force_plan_review ?? null,
+    n?.disable_auto_cli ?? null,
   ]);
 }
 
@@ -1024,7 +1027,13 @@ export default function TasksPage({
 
   const handleReply = (
     taskId: string,
-    action: "answer" | "approve_plan" | "reject_plan" | "accept" | "request_revision",
+    action:
+      | "answer"
+      | "approve_plan"
+      | "reject_plan"
+      | "accept"
+      | "request_revision"
+      | "evaluate_advice",
     message?: string,
     selectedOptionIndex?: number,
   ) => {
@@ -1042,10 +1051,10 @@ export default function TasksPage({
               typeof selectedOptionIndex === "number" ? selectedOptionIndex : null,
           },
         },
-        t("已更新任务状态"),
+        action === "evaluate_advice" ? t("已转交执行 Agent 核实") : t("已更新任务状态"),
       )
       .then((res) => {
-        if (res.ok) setReplyText("");
+        if (res.ok && action !== "evaluate_advice") setReplyText("");
         void loadTasks();
       });
   };
@@ -2021,17 +2030,29 @@ export default function TasksPage({
                           {t("默认执行工具")}
                         </FieldLabel>
                         <Select
-                          value={draftPolicy.default_worker ?? INHERIT_VALUE}
+                          value={
+                            draftPolicy.disable_auto_cli === true
+                              ? CLAIM_ONLY_VALUE
+                              : (draftPolicy.default_worker ?? INHERIT_VALUE)
+                          }
                           onValueChange={(val) =>
                             setSpaceDialog((prev) =>
                               prev
                                 ? {
                                     ...prev,
-                                    policy: {
-                                      ...prev.policy,
-                                      default_worker:
-                                        val === INHERIT_VALUE ? null : (val as TargetWorker),
-                                    },
+                                    policy:
+                                      val === CLAIM_ONLY_VALUE
+                                        ? {
+                                            ...prev.policy,
+                                            disable_auto_cli: true,
+                                            default_worker: null,
+                                          }
+                                        : {
+                                            ...prev.policy,
+                                            disable_auto_cli: null,
+                                            default_worker:
+                                              val === INHERIT_VALUE ? null : (val as TargetWorker),
+                                          },
                                   }
                                 : null,
                             )
@@ -2043,6 +2064,9 @@ export default function TasksPage({
                           <SelectContent>
                             <SelectItem value={INHERIT_VALUE}>
                               {t("不指定（沿用全局默认）")}
+                            </SelectItem>
+                            <SelectItem value={CLAIM_ONLY_VALUE}>
+                              {t("仅等待外部认领（不自动启动 CLI）")}
                             </SelectItem>
                             {ALL_SPACE_POLICY_WORKERS.map((worker) => (
                               <SelectItem key={worker} value={worker}>

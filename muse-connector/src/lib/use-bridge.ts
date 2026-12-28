@@ -210,6 +210,7 @@ export interface SpacePolicy {
   default_worker?: TargetWorker | null;
   acceptance_mode?: AcceptanceMode | null;
   force_plan_review?: boolean | null;
+  disable_auto_cli?: boolean | null;
 }
 export interface EffectivePolicy {
   inbox_mode: AgentTaskInboxMode;
@@ -217,6 +218,7 @@ export interface EffectivePolicy {
   default_worker?: TargetWorker | null;
   acceptance_mode: AcceptanceMode;
   force_plan_review: boolean;
+  disable_auto_cli?: boolean;
 }
 export interface BatchAcceptSkipped {
   task_id: string;
@@ -443,6 +445,8 @@ export interface RevisionFeedback {
 }
 export interface GitEvidence {
   git_available: boolean;
+  has_uncommitted_changes?: boolean;
+  server_finalized_commit?: boolean;
   workspace_mode: WorkspaceMode;
   branch?: string | null;
   base_commit?: string | null;
@@ -616,6 +620,7 @@ export interface TaskDetailView {
   assistant_advices?: AssistantAdvice[];
   revisions: RevisionFeedback[];
   latest_result?: TaskResult | null;
+  advice_eval_count?: number;
   auto_continue_count?: number;
   auto_continue_pending?: boolean;
   last_claim_drift_notices?: string[];

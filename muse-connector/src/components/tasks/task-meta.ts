@@ -229,6 +229,10 @@ export function formatEventKind(t: Translate, kind: string): string {
       return t("自动验收通过");
     case "auto_accept_fallback":
       return t("已回退人工验收");
+    case "advice_forwarded":
+      return t("已转交执行 Agent 核实助理意见");
+    case "worktree_server_committed":
+      return t("已由 MuseLink 在独立副本分支本地提交");
     case "result_acked":
       return t("Muse 已签收结果");
     case "revision_requested":
@@ -349,6 +353,7 @@ export function formatEventDetail(
       const reasonMap: Record<string, string> = {
         git_unavailable: t("未检测到可用 Git 仓库"),
         evidence_incomplete: t("Git 证据采集不完整"),
+        uncommitted_changes_pending_finalization: t("存在未提交改动待人工定稿"),
         preexisting_dirty_baseline: t("仓库存在原有未提交改动"),
         drift_warnings_present: t("存在代码漂移警告"),
         sensitive_paths_touched: t("触及敏感路径"),
@@ -429,6 +434,7 @@ export function buildAgentPickupPrompt(
             ? "- Note: This task was handed off from a previous attempt. After calling `muselink_claim_task`, inspect `previous_attempt`, `failed_attempts`, `side_effects`, and verify the actual working directory and existing changes before continuing."
             : "- Note: This task was handed off from a previous attempt. After calling `muselink_claim_task`, inspect `previous_attempt` and verify the actual working directory and existing changes before continuing."
         : "- Call `muselink_claim_task` directly with this `task_id`, follow `effective_require_plan_review` (unless a plan is already approved) and `out_of_scope` boundaries, and report results via `muselink_submit_result`.",
+      "- If a managed worktree sandbox blocks `git commit` (`index.lock`), do not release the task—keep verified edits and call `muselink_submit_result` directly.",
     ]
       .filter(Boolean)
       .join("\n");
@@ -453,6 +459,7 @@ export function buildAgentPickupPrompt(
             ? "- 補足: 前任セッションからの引き継ぎタスクです。`muselink_claim_task` 後に `previous_attempt`、`failed_attempts`、`side_effects`、および実際の作業ディレクトリと既存変更を確認してから続行してください。"
             : "- 補足: 前任セッションからの引き継ぎタスクです。`muselink_claim_task` 後に `previous_attempt` と実際の作業ディレクトリ・既存変更を確認してから続行してください。"
         : "- この `task_id` を指定して `muselink_claim_task` を呼び出し、`effective_require_plan_review`（承認済みプランがない場合）と `out_of_scope` の境界を守って完了後に `muselink_submit_result` で報告してください。",
+      "- 独立コピー（Worktree）のサンドボックスで `git commit`（`index.lock`）が拒否された場合はタスクを解放せず、検証済みの変更を残してそのまま `muselink_submit_result` を呼び出してください。",
     ]
       .filter(Boolean)
       .join("\n");
@@ -477,6 +484,7 @@ export function buildAgentPickupPrompt(
             ? "- 참고: 이전 세션에서 인계된 작업입니다. `muselink_claim_task` 호출 후 `previous_attempt`, `failed_attempts`, `side_effects`와 실제 작업 디렉터리의 기존 변경분을 확인하고 이어서 완료해 주세요."
             : "- 참고: 이전 세션에서 인계된 작업입니다. `muselink_claim_task` 호출 후 `previous_attempt`와 실제 작업 디렉터리의 기존 변경분을 확인하고 이어서 완료해 주세요."
         : "- 이 `task_id`로 바로 `muselink_claim_task`를 호출하고 `effective_require_plan_review`(승인된 계획이 없는 경우)와 `out_of_scope` 경계를 지켜 완료 후 `muselink_submit_result`로 보고해 주세요.",
+      "- 독립 복사본(Worktree) 샌드박스에서 `git commit`(`index.lock`)이 차단되면 작업을 해제하지 말고 검증된 변경 사항을 유지한 채 바로 `muselink_submit_result`를 호출하세요.",
     ]
       .filter(Boolean)
       .join("\n");
@@ -500,6 +508,7 @@ export function buildAgentPickupPrompt(
           ? "- 说明：这是前任会话交接的任务；请先调用 `muselink_claim_task` 查看 `previous_attempt`、`failed_attempts`、`side_effects`、历史往来消息，并核对实际工作目录与已有改动后再继续完成。"
           : "- 说明：这是前任会话交接的任务；请先调用 `muselink_claim_task` 查看 `previous_attempt`、历史往来消息，并核对实际工作目录与已有改动后再继续完成。"
       : "- 请直接传入此 `task_id` 调用 `muselink_claim_task`，遵守 `effective_require_plan_review`（若已有批准方案则无需重复提交）与 `out_of_scope` 边界，完成后调用 `muselink_submit_result` 提交结果。",
+    "- 若独立副本（Worktree）中沙箱拦截 `git commit`（`index.lock`），请勿释放任务，保留已验证的修改直接调用 `muselink_submit_result`。",
   ]
     .filter(Boolean)
     .join("\n");

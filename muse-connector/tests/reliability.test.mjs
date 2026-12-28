@@ -2974,3 +2974,141 @@ test("v0.7.5 mesh safety notice: layered Connection checklist, per-OS help toolt
   assert.ok(svDesc.includes("Tailnet"));
   assert.ok(svDesc.includes("文件共享或远程桌面"));
 });
+
+test("v0.8.0 Phase 1b: Direction A advice card hides suggested_options, forwards evaluate_advice, and never blocks approve/accept", async t => {
+  const advisedTask = {
+    ...modelTask,
+    task_id: "tsk_adv_1",
+    status: "awaiting_review",
+    worker: { worker_kind: "codex", worker_id: "w1", worker_name: "Codex" },
+    assistant_advices: [
+      {
+        id: "adv_1",
+        actor: "muse:Blue",
+        stance: "caution",
+        summary: "Please double-check edge case handling.",
+        referenced_guardrails: [],
+        suggested_options: ["Draft Choice A", "Draft Choice B"],
+        task_status: "awaiting_review",
+        created_at: "2026-12-28T00:00:00Z",
+      },
+    ],
+    advice_eval_count: 0,
+    latest_result: {
+      task_id: "tsk_adv_1",
+      status: "awaiting_review",
+      revision: 1,
+      git_evidence: {
+        git_available: true,
+        server_finalized_commit: true,
+        has_uncommitted_changes: false,
+        workspace_mode: "managed_worktree",
+        branch: "muselink/tsk_adv_1",
+        base_commit: "aaa111",
+        head_commit: "bbb222",
+        new_commits: [],
+        task_changed_files: [],
+        preexisting_dirty_files: [],
+        sensitive_paths_touched: [],
+        out_of_scope_paths_touched: [],
+        diff_stat: "",
+        drift_warnings: [],
+        evidence_complete: true,
+      },
+      verification_runs: [],
+      checklist: [],
+      summary: "Done.",
+      summary_truncated: false,
+      submitted_at: "2026-12-28T00:00:00Z",
+    },
+  };
+  const { page, calls } = await setup(t, false, {
+    ...modelState,
+    language: "zh-CN",
+    view: "page",
+    taskRows: [advisedTask],
+    taskDetails: { tsk_adv_1: advisedTask },
+  });
+
+  // Source label + stance are shown; misleading suggested_options buttons are gone.
+  await page.getByText("Blue 助理参考意见（不阻断你的决定）").waitFor();
+  assert.equal(await page.getByRole("button", { name: "Draft Choice A" }).count(), 0);
+  assert.equal(await page.getByRole("button", { name: "Draft Choice B" }).count(), 0);
+
+  // Server-finalized commit badge is visible.
+  await page.getByText("已本地提交", { exact: true }).waitFor();
+
+  // Accept button stays enabled right away without dismissing advice.
+  const acceptBtn = page.getByRole("button", { name: "验收通过" });
+  assert.equal(await acceptBtn.isDisabled(), false);
+
+  // Forwarding advice sends reply_agent_task with action: "evaluate_advice".
+  await page.getByRole("button", { name: "转交 Codex 核实" }).click();
+  await page.waitForFunction(
+    () => window.calls.some((c) => c.command === "reply_agent_task"),
+  );
+  const replyCall = (await calls()).find((c) => c.command === "reply_agent_task");
+  assert.equal(replyCall.args.taskId, "tsk_adv_1");
+  assert.equal(replyCall.args.req.action, "evaluate_advice");
+  assert.equal(replyCall.args.req.message, "Please double-check edge case handling.");
+
+  // Dismissing advice collapses it cleanly.
+  await page.getByRole("button", { name: "收起/忽略" }).click();
+  assert.equal(await page.getByRole("button", { name: "收起/忽略" }).count(), 0);
+});
+
+test("v0.8.0 Phase 1b: space editor supports claim-only pool (disable_auto_cli) and result shows uncommitted badge", async t => {
+  const uncommittedTask = {
+    ...modelTask,
+    task_id: "tsk_unc_1",
+    status: "awaiting_review",
+    latest_result: {
+      task_id: "tsk_unc_1",
+      status: "awaiting_review",
+      revision: 1,
+      git_evidence: {
+        git_available: true,
+        server_finalized_commit: false,
+        has_uncommitted_changes: true,
+        workspace_mode: "managed_worktree",
+        new_commits: [],
+        task_changed_files: [],
+        preexisting_dirty_files: [],
+        sensitive_paths_touched: [],
+        out_of_scope_paths_touched: [],
+        diff_stat: "",
+        drift_warnings: [],
+        evidence_complete: true,
+      },
+      verification_runs: [],
+      checklist: [],
+      summary: "Edited file, pending commit.",
+      summary_truncated: false,
+      submitted_at: "2026-12-28T00:00:00Z",
+    },
+  };
+  const { page, calls } = await setup(t, false, {
+    ...modelState,
+    language: "zh-CN",
+    view: "page",
+    taskRows: [uncommittedTask],
+    taskDetails: { tsk_unc_1: uncommittedTask },
+  });
+
+  // Uncommitted changes warning badge is visible.
+  await page.getByText("含未提交改动", { exact: true }).waitFor();
+
+  // Open Edit Space dialog and pick claim-only mode.
+  await page.getByRole("button", { name: "空间操作" }).first().click();
+  await page.getByText("编辑空间", { exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.locator("#space-policy-worker").click();
+  await page.getByRole("option", { name: "仅等待外部认领（不自动启动 CLI）" }).click();
+  await dialog.getByRole("button", { name: "保存设置" }).click();
+  await page.waitForFunction(
+    () => window.calls.some((c) => c.command === "update_task_space"),
+  );
+  const updateCall = (await calls()).find((c) => c.command === "update_task_space");
+  assert.equal(updateCall.args.policy?.disable_auto_cli, true);
+  assert.equal(updateCall.args.policy?.default_worker ?? null, null);
+});

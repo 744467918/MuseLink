@@ -839,7 +839,7 @@ export default function AgentConnection({
                       token.agent_task_role === "dispatch_only" ||
                       token.require_task_approval
                     ) {
-                      caps.push(t("协作（本机确认）"));
+                      caps.push(t("协作（需人工确认）"));
                     } else {
                       caps.push(t("协作"));
                     }
@@ -1129,10 +1129,10 @@ export default function AgentConnection({
                     <label className="flex cursor-pointer items-center justify-between gap-3 rounded-md border bg-muted/25 px-3 py-2 text-sm">
                       <div className="flex min-w-0 flex-col gap-0.5">
                         <span className="text-xs font-medium text-foreground">
-                          {t("审批与验收仅限本机确认")}
+                          {t("审批与验收需人工确认")}
                         </span>
                         <span className="text-[11px] text-muted-foreground">
-                          {t("允许此 Muse 派单与回复，但入箱审批、方案批准与最终验收需在本机确认。")}
+                          {t("允许此 Muse 派单与回复，但入箱审批、方案批准与最终验收需由你确认（桌面端或远程审批台）。")}
                         </span>
                       </div>
                       <Switch
