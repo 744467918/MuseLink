@@ -15,9 +15,10 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Notice, type Confirmation } from "@/components/feedback";
 import DeviceNameField from "@/components/device-name-field";
 import AgentConnection from "@/components/agent-connection";
+import TailscaleMeshAuditDialog from "@/components/tailscale-mesh-audit-dialog";
 import type { DeviceNameModel } from "@/lib/use-device-name";
 import { extractTailscaleAuthUrl, needsTailscaleAclHelp } from "@/lib/setup-progress";
-import { providerLabels, type BridgeModel, type ProviderKind, type ProviderSettings } from "@/lib/use-bridge";
+import { providerLabels, type BridgeModel, type MeshAuditReport, type ProviderKind, type ProviderSettings } from "@/lib/use-bridge";
 
 const tailscalePresetPorts = [443, 8443, 10000] as const;
 const isPresetPort = (port: number) => (tailscalePresetPorts as readonly number[]).includes(port);
@@ -94,6 +95,9 @@ export default function Connection({
   const [routed, setRouted] = useState(false);
   const [refreshingTools, setRefreshingTools] = useState(false);
   const [meshChecklistOpen, setMeshChecklistOpen] = useState(false);
+  const [meshAuditOpen, setMeshAuditOpen] = useState(false);
+  const [meshAuditReport, setMeshAuditReport] = useState<MeshAuditReport | null>(null);
+  const [auditingMesh, setAuditingMesh] = useState(false);
   const [renameCopied, setRenameCopied] = useState(false);
   const renameCopyTimer = useRef<number | null>(null);
   useEffect(() => () => {
@@ -130,6 +134,24 @@ export default function Connection({
       if (usesTailscale && !development) await bridge.checkTailscalePreflight(true);
     } finally {
       setRefreshingTools(false);
+    }
+  };
+  const runMeshAudit = async () => {
+    setAuditingMesh(true);
+    try {
+      const result = await run<MeshAuditReport>(
+        t("正在执行组网只读自查"),
+        "run_tailscale_mesh_audit",
+        undefined,
+        undefined,
+        true,
+      );
+      if (result.ok) {
+        setMeshAuditReport(result.data);
+        setMeshAuditOpen(true);
+      }
+    } finally {
+      setAuditingMesh(false);
     }
   };
   const errors = validate(t, draft);
@@ -704,16 +726,29 @@ export default function Connection({
                     </TooltipContent>
                   </Tooltip>
                 </p>
-                <button
-                  type="button"
-                  aria-expanded={meshChecklistOpen}
-                  aria-controls="tailscale-mesh-checklist"
-                  onClick={() => setMeshChecklistOpen((open) => !open)}
-                  className="inline-flex w-fit cursor-pointer items-center gap-1 text-xs font-medium text-foreground underline decoration-border underline-offset-4 transition-colors hover:opacity-80 focus-visible:outline focus-visible:outline-ring"
-                >
-                  {meshChecklistOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
-                  <span>{meshChecklistOpen ? t("收起自查清单") : t("查看端口与自查清单")}</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    aria-expanded={meshChecklistOpen}
+                    aria-controls="tailscale-mesh-checklist"
+                    onClick={() => setMeshChecklistOpen((open) => !open)}
+                    className="inline-flex w-fit cursor-pointer items-center gap-1 text-xs font-medium text-foreground underline decoration-border underline-offset-4 transition-colors hover:opacity-80 focus-visible:outline focus-visible:outline-ring"
+                  >
+                    {meshChecklistOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+                    <span>{meshChecklistOpen ? t("收起自查清单") : t("查看端口与自查清单")}</span>
+                  </button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-2.5 text-xs"
+                    disabled={!!busy || auditingMesh}
+                    onClick={() => void runMeshAudit()}
+                  >
+                    <ShieldCheck data-icon="inline-start" className="size-3.5" />
+                    {auditingMesh ? t("正在自查…") : t("一键只读自查")}
+                  </Button>
+                </div>
               </div>
             </div>
             {meshChecklistOpen ? (
@@ -754,5 +789,13 @@ export default function Connection({
         confirm={confirm}
       />
     ) : null}
+
+    <TailscaleMeshAuditDialog
+      open={meshAuditOpen}
+      onOpenChange={setMeshAuditOpen}
+      report={meshAuditReport}
+      running={auditingMesh}
+      onRerun={() => void runMeshAudit()}
+    />
   </div>;
 }

@@ -187,6 +187,17 @@ function TaskTreeItem({
             </TooltipTrigger>
             <TooltipContent side="right">{t("应用或电脑曾重启，原 Agent 会话可能已断开")}</TooltipContent>
           </Tooltip>
+        ) : task.attention_reason === "queued_unclaimed_timeout" ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span className="ml-auto inline-flex items-center text-status-warning">
+                <AlertTriangle className="size-3.5" />
+              </span>
+            </TooltipTrigger>
+            <TooltipContent side="right">
+              {t("排队超过 3 分钟仍未被认领，请检查目标 Agent 或空间配置")}
+            </TooltipContent>
+          </Tooltip>
         ) : pendingMerge ? (
           <Tooltip>
             <TooltipTrigger asChild>

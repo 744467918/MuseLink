@@ -330,6 +330,68 @@ export interface ConnectedMcpClient {
   last_seen_at: string;
   request_count: number;
 }
+export interface DiscoveredMcpClientView {
+  slug: string;
+  client_name: string;
+  version?: string | null;
+  last_seen_at: string;
+  request_count: number;
+  exposed_to_muse: boolean;
+}
+export type MeshAuditSeverity = "ok" | "info" | "warning";
+export interface MeshAuditPortFinding {
+  port: number;
+  service: string;
+  exposed_non_loopback: boolean;
+  bind_summary: string;
+}
+export interface MeshAuditCommandHint {
+  title: string;
+  description: string;
+  command: string;
+}
+export interface MeshAuditReport {
+  platform: string;
+  checked_at: string;
+  severity: MeshAuditSeverity;
+  tailscale_installed: boolean;
+  tailscale_running: boolean;
+  exposure_mode: string;
+  peer_count: number;
+  health_warnings: string[];
+  risky_ports: MeshAuditPortFinding[];
+  hints: MeshAuditCommandHint[];
+}
+export type EnqueueHookAction =
+  | { kind: "loopback_webhook"; url: string }
+  | { kind: "local_command"; program: string; args: string[] };
+export interface EnqueueHookRule {
+  id: string;
+  label: string;
+  enabled: boolean;
+  space_ids: string[];
+  target_workers: string[];
+  cooldown_sec: number;
+  action: EnqueueHookAction;
+}
+export interface EnqueueHooksConfig {
+  enabled: boolean;
+  rules: EnqueueHookRule[];
+}
+export interface EnqueueHookRunView {
+  rule_id: string;
+  rule_label: string;
+  task_id: string;
+  event: string;
+  status: string;
+  duration_ms: number;
+  detail?: string | null;
+  triggered_at: string;
+}
+export interface EnqueueHooksSnapshot {
+  config: EnqueueHooksConfig;
+  recent_runs: EnqueueHookRunView[];
+}
 export type LocalCliTool = "claude" | "codex" | "antigravity";
 export type TargetWorker =
   | LocalCliTool
@@ -381,6 +443,7 @@ export interface AgentTasksSnapshot {
   mcp_last_seen_at?: string | null;
   mcp_last_auth_error_at?: string | null;
   mcp_clients?: ConnectedMcpClient[];
+  discovered_mcp_clients?: DiscoveredMcpClientView[];
   connected_mcp_workers?: TargetWorker[];
   default_workspace_mode: WorkspaceMode;
   inbox_mode?: AgentTaskInboxMode;
@@ -626,6 +689,8 @@ export interface TaskDetailView {
   last_claim_drift_notices?: string[];
   last_claim_stale_context_refs?: string[];
   terminal_reason?: string | null;
+  needs_attention?: boolean;
+  attention_reason?: string | null;
   events: TaskEvent[];
   created_at: string;
   updated_at: string;
@@ -850,12 +915,13 @@ export interface Snapshot {
   exec_sessions: SessionGrantView[];
   timed_grants: TimedGrantView[];
   scheduled_grants?: ScheduledGrantsSnapshot;
+  enqueue_hooks?: EnqueueHooksSnapshot;
   recent_execs: RecentExecView[];
   agent_tasks?: AgentTasksSnapshot;
   cli_runner?: CliRunnerSnapshot;
   remote_approval: RemoteApprovalSnapshot;
   home: string; config: BridgeConfig;
-  desktop: { desired_enabled: boolean; provider: ProviderSettings; saved_cloudflare?: SavedCloudflareSettings | null; start_minimized: boolean; close_to_tray: boolean; update_notifications_enabled?: boolean; task_notifications_enabled?: boolean; permission_mode: string; language: Language; device_name: string; device_name_update?: DeviceNameUpdate | null; exec_enabled?: boolean; agent_tasks_enabled?: boolean; agent_task_workspace_mode?: WorkspaceMode; agent_task_inbox_mode?: AgentTaskInboxMode; agent_task_auto_run_enabled?: boolean; agent_task_allowed_auto_tools?: LocalCliTool[] | null; agent_task_auto_run_tool?: LocalCliTool | null; agent_task_cli_permission_mode?: CliPermissionMode; agent_task_cli_models?: Partial<Record<LocalCliTool, string>>; agent_task_cli_efforts?: Partial<Record<LocalCliTool, string>>; agent_task_cli_paths?: Partial<Record<LocalCliTool, string>>; remote_approval_enabled?: boolean; remote_approval_mode?: RemoteApprovalMode; legacy_api_enabled?: boolean; search_backend?: SearchBackendSettings };
+  desktop: { desired_enabled: boolean; provider: ProviderSettings; saved_cloudflare?: SavedCloudflareSettings | null; start_minimized: boolean; close_to_tray: boolean; update_notifications_enabled?: boolean; task_notifications_enabled?: boolean; permission_mode: string; language: Language; device_name: string; device_name_update?: DeviceNameUpdate | null; exec_enabled?: boolean; agent_tasks_enabled?: boolean; agent_task_workspace_mode?: WorkspaceMode; agent_task_inbox_mode?: AgentTaskInboxMode; agent_task_auto_run_enabled?: boolean; agent_task_allowed_auto_tools?: LocalCliTool[] | null; agent_task_auto_run_tool?: LocalCliTool | null; agent_task_cli_permission_mode?: CliPermissionMode; agent_task_cli_models?: Partial<Record<LocalCliTool, string>>; agent_task_cli_efforts?: Partial<Record<LocalCliTool, string>>; agent_task_cli_paths?: Partial<Record<LocalCliTool, string>>; remote_approval_enabled?: boolean; remote_approval_mode?: RemoteApprovalMode; legacy_api_enabled?: boolean; search_backend?: SearchBackendSettings; health_poll_interval_sec?: number | null; exposed_custom_mcp_workers?: string[]; enqueue_hooks?: EnqueueHooksConfig };
   suggested_device_name: string | null;
   status: TunnelStatus;
   stats: ActivityStats & { file_activity: ActivityStats };

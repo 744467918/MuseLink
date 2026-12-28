@@ -19,6 +19,7 @@ import {
 import { toast } from "sonner";
 import { useLanguage, type Language, type Translate } from "@/lib/i18n";
 import { CopyLabel } from "@/components/copy-label";
+import EnqueueHooksSection from "@/components/enqueue-hooks-section";
 import { AgentBrandLogo } from "@/components/tasks/brand-logos";
 import { ModelDefaults } from "@/components/tasks/cli-model";
 import { cliToolMeta } from "@/lib/cli-tools";
@@ -583,7 +584,16 @@ export function LocalMcpPage({
   const hasCliCommand = Boolean(buildCliAddCommand(preset, previewEndpoint, "token"));
   const lastAuthErrAt = tasksSnap?.mcp_last_auth_error_at ?? null;
   const connectedClients = tasksSnap?.mcp_clients ?? [];
+  const discoveredClients = tasksSnap?.discovered_mcp_clients ?? [];
   const serverNowMs = snapshot.server_now_ms || Date.now();
+  const toggleCustomClientExposed = (slug: string, clientName: string, exposed: boolean) => {
+    void bridge.run(
+      t("正在更新客户端公开设置"),
+      "set_custom_mcp_worker_exposed",
+      { slug, exposed },
+      exposed ? t("已向 Muse 公开 {0}", clientName) : t("已停止向 Muse 公开 {0}", clientName),
+    );
+  };
   const isClientRecentlyActive = (iso: string) => {
     const ts = Date.parse(iso);
     return Number.isFinite(ts) && serverNowMs - ts <= 15 * 60 * 1000;
@@ -765,6 +775,50 @@ export function LocalMcpPage({
                 </div>
               )}
             </div>
+
+            {discoveredClients.length > 0 ? (
+              <div className="flex flex-col gap-2.5 border-t border-border pt-3.5">
+                <div className="flex flex-col gap-0.5">
+                  <span className="text-xs font-medium text-foreground">
+                    {t("发现的其他本机 MCP 客户端（{0}）", discoveredClients.length)}
+                  </span>
+                  <p className="text-[11px] leading-snug text-muted-foreground">
+                    {t("默认仅在本地显示；开启「向 Muse 公开」后才会在云端能力列表展示（30 分钟未活跃自动隐藏）。")}
+                  </p>
+                </div>
+                <div className="flex flex-col divide-y divide-border/70 rounded-lg border border-border/80 bg-muted/15">
+                  {discoveredClients.map((item) => (
+                    <div
+                      key={item.slug}
+                      className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                    >
+                      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                        <span className="truncate font-medium text-foreground">{item.client_name}</span>
+                        {item.version ? (
+                          <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                            v{item.version}
+                          </span>
+                        ) : null}
+                        <Badge variant="outline" className="h-[18px] px-1.5 py-0 font-mono text-[10px]">
+                          {item.slug}
+                        </Badge>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <span className="text-[11px] text-muted-foreground">{t("向 Muse 公开")}</span>
+                        <Switch
+                          aria-label={t("向 Muse 公开 {0}", item.client_name)}
+                          checked={item.exposed_to_muse}
+                          disabled={busy}
+                          onCheckedChange={(next) =>
+                            toggleCustomClientExposed(item.slug, item.client_name, next)
+                          }
+                        />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
           </CardContent>
         ) : null}
       </Card>
@@ -1404,6 +1458,10 @@ export function LocalMcpPage({
           </CardContent>
         </Card>
       )}
+
+      {enabled ? (
+        <EnqueueHooksSection bridge={bridge} snapshot={snapshot.enqueue_hooks} />
+      ) : null}
     </div>
   );
 }

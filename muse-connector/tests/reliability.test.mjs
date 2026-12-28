@@ -3246,3 +3246,111 @@ test("v0.8.0 Phase 3: remote approval console renders quiet 5-min alert bar, rea
   );
   assert.equal(reviewCall.args.action, "approve_plan");
 });
+
+test("v0.8.0 Phase 4: settings health poll interval selector saves chosen interval", async t => {
+  const { page, calls } = await setup(t, false, {
+    view: "settings",
+    language: "zh-CN",
+    desktop: {
+      exec_enabled: true,
+      health_poll_interval_sec: 30,
+      provider: { kind: "tailscale", tunnel_id: "", hostname: "", https_port: 443 },
+    },
+  });
+  await page.locator("#health-poll-interval").click();
+  await page.getByRole("option", { name: "60 秒" }).click();
+  await page.waitForFunction(() => window.calls.some((c) => c.command === "set_health_poll_interval"));
+  const call = (await calls()).find((c) => c.command === "set_health_poll_interval");
+  assert.equal(call.args.intervalSec, 60);
+});
+
+test("v0.8.0 Phase 4: connection Tailscale read-only mesh audit dialog renders ports and copyable hints", async t => {
+  const { page, calls } = await setup(t, false, {
+    view: "connection",
+    language: "zh-CN",
+    platform: "windows",
+    desktop: {
+      exec_enabled: true,
+      provider: { kind: "tailscale_serve", tunnel_id: "", hostname: "", https_port: 443 },
+    },
+  });
+  await page.getByRole("button", { name: "一键只读自查" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("heading", { name: "组网只读自查" }).waitFor();
+  await dialog.getByText("SMB", { exact: true }).waitFor();
+  await dialog.getByText(":445", { exact: true }).waitFor();
+  await dialog.getByText("Get-NetFirewallRule -DisplayGroup '*File and Printer Sharing*'").waitFor();
+  const call = (await calls()).find((c) => c.command === "run_tailscale_mesh_audit");
+  assert.ok(call);
+});
+
+test("v0.8.0 Phase 4+4b: connect page toggles unknown MCP client sharing and manages enqueue hooks", async t => {
+  const { page, calls } = await setup(t, false, {
+    view: "connect",
+    language: "zh-CN",
+    remote_approval: { enabled: false, mode: "remote_preferred", has_pin: false, active_clients: 0, devices: [] },
+    cli_runner: { detected_tools: [], auto_run_enabled: false, permission_mode: "workspace_auto", runs: [] },
+    agent_tasks: {
+      enabled: true,
+      mcp_running: true,
+      mcp_port: 18796,
+      mcp_endpoint: "http://127.0.0.1:18796/mcp",
+      mcp_token_hint: "mcp_...fake",
+      default_workspace_mode: "managed_worktree",
+      spaces: [],
+      pending_approvals: [],
+      active_count: 0,
+      mcp_clients: [],
+      discovered_mcp_clients: [
+        {
+          slug: "acme-agent",
+          client_name: "Acme Agent",
+          version: "1.2.0",
+          last_seen_at: "2026-12-28T00:00:00Z",
+          request_count: 4,
+          exposed_to_muse: false,
+        },
+      ],
+    },
+  });
+
+  // 1. Toggle unknown MCP client visibility to Muse.
+  await page.getByText("发现的其他本机 MCP 客户端（1）").waitFor();
+  await page.getByRole("switch", { name: "向 Muse 公开 Acme Agent" }).click();
+  await page.waitForFunction(() => window.calls.some((c) => c.command === "set_custom_mcp_worker_exposed"));
+  const exposeCall = (await calls()).find((c) => c.command === "set_custom_mcp_worker_exposed");
+  assert.deepEqual(exposeCall.args, { slug: "acme-agent", exposed: true });
+
+  // 2. Add a loopback webhook rule, enable global switch, and run manual test.
+  const hookCard = page.locator('[data-slot="enqueue-hooks-card"]');
+  await hookCard.getByRole("button", { name: "添加规则" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.locator("#enqueue-hook-label").fill("Local queue");
+  await dialog.locator("#enqueue-hook-url").fill("http://127.0.0.1:8787/hook");
+  await dialog.getByRole("button", { name: "保存规则" }).click();
+  await page.waitForFunction(() => window.calls.some((c) => c.command === "save_enqueue_hooks_config"));
+
+  await hookCard.getByRole("switch", { name: "开启或关闭入队通知" }).click();
+  await hookCard.getByRole("button", { name: "测试", exact: true }).click();
+  await page.waitForFunction(() => window.calls.some((c) => c.command === "test_enqueue_hook"));
+  const testCall = (await calls()).find((c) => c.command === "test_enqueue_hook");
+  assert.equal(testCall.args.ruleId, "ehk_qa_1");
+});
+
+test("v0.8.0 Phase 4: tasks sidebar and detail surface queued_unclaimed_timeout attention notice", async t => {
+  const staleQueuedTask = {
+    ...modelTask,
+    task_id: "tsk_stale_q1",
+    status: "queued",
+    needs_attention: true,
+    attention_reason: "queued_unclaimed_timeout",
+  };
+  const { page } = await setup(t, false, {
+    ...modelState,
+    language: "zh-CN",
+    view: "page",
+    taskRows: [staleQueuedTask],
+    taskDetails: { tsk_stale_q1: staleQueuedTask },
+  });
+  await page.getByText("任务已排队超过 3 分钟仍无人认领，请检查目标工具是否在线，或手动复制指令交由本机 Agent 认领。").waitFor();
+});

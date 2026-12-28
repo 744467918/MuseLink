@@ -1776,6 +1776,15 @@ export function TaskDetail({
 
       const noMcpConnected = mcpClientsCount === 0;
       const staleMcpOnly = (mcpClientsCount ?? 0) > 0 && hasRecentMcpClient === false;
+      const queuedUnclaimedBanner =
+        task.attention_reason === "queued_unclaimed_timeout" ? (
+          <div className="flex items-center gap-1.5 rounded-md border border-status-warning/40 bg-banner-sandbox-bg/25 px-2.5 py-1.5 text-[11px] text-status-warning">
+            <AlertTriangle className="size-3.5 shrink-0" />
+            <span>
+              {t("任务已排队超过 3 分钟仍无人认领，请检查目标工具是否在线，或手动复制指令交由本机 Agent 认领。")}
+            </span>
+          </div>
+        ) : null;
       const mcpSetupHintBanner =
         onOpenMcpModal && (noMcpConnected || staleMcpOnly) ? (
           <div
@@ -1839,6 +1848,7 @@ export function TaskDetail({
         return (
           <div className="flex min-w-0 flex-col gap-2">
             {assignedUnavailableBanner}
+            {queuedUnclaimedBanner}
             {mcpSetupHintBanner}
             <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
               <AppTooltip content={copyPickupTip} side="top" align="start">
@@ -1884,6 +1894,7 @@ export function TaskDetail({
       return (
         <div className="flex flex-col gap-2">
           {assignedUnavailableBanner}
+          {queuedUnclaimedBanner}
           {mcpSetupHintBanner}
           <div className={stickyRowClass}>
             <span className="inline-flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">

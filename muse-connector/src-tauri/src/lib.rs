@@ -1261,6 +1261,12 @@ async fn pick_executable(
                 "Antigravity（agy）CLI 実行ファイルを選択",
                 "Antigravity(agy) CLI 실행 파일 선택",
             ),
+            Some("enqueue_hook") => language.text(
+                "选择入队通知本地程序",
+                "Choose local program for queue notifications",
+                "キュー通知用のローカルプログラムを選択",
+                "대기열 알림용 로컬 프로그램 선택",
+            ),
             _ => language.text(
                 "选择外部搜索可执行文件",
                 "Choose external search executable",
