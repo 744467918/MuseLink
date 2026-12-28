@@ -251,7 +251,13 @@ export default function ScheduledGrantDialog({
     if (kind === "recurring") {
       return weekdays.length > 0 && timeValueToMinute(timeStr) !== null;
     }
-    const ms = new Date(onceDateStr).getTime();
+    const unchangedOnceStart =
+      initialOnceStartMsRef.current !== null &&
+      initialOnceDateStrRef.current !== null &&
+      onceDateStr === initialOnceDateStrRef.current;
+    const ms = unchangedOnceStart
+      ? initialOnceStartMsRef.current!
+      : new Date(onceDateStr).getTime();
     return Number.isFinite(ms) && (isEditingPaused || ms > Date.now());
   }, [tokenId, tokenStillValid, validHours, submitting, label, kind, weekdays, timeStr, onceDateStr, isEditingPaused]);
 

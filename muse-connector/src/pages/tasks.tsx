@@ -369,10 +369,18 @@ export default function TasksPage({
     };
   }, []);
 
-  const selectedActiveReviewSeq = useMemo(
-    () => allTasks.find((item) => item.task_id === selectedTaskId)?.active_review_seq ?? 0,
-    [allTasks, selectedTaskId],
-  );
+  const selectedReviewOrClarificationKey = useMemo(() => {
+    const task = allTasks.find((item) => item.task_id === selectedTaskId);
+    if (!task) return "";
+    if (task.status === "awaiting_plan_review" || task.status === "awaiting_review") {
+      return `review:${task.status}:${task.active_review_seq ?? 0}`;
+    }
+    if (task.status === "needs_input") {
+      const pending = task.clarifications.find((c) => !c.answer);
+      return `clarify:${pending?.id ?? task.clarifications.length}`;
+    }
+    return `other:${task.status}`;
+  }, [allTasks, selectedTaskId]);
 
   useEffect(() => {
     setReplyText("");
@@ -381,7 +389,7 @@ export default function TasksPage({
 
   useEffect(() => {
     setReplyText("");
-  }, [selectedActiveReviewSeq]);
+  }, [selectedReviewOrClarificationKey]);
 
   useEffect(() => {
     setBriefNoticeDismissed(isCollabBriefSynced(profileKey));

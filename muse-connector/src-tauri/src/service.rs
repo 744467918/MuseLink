@@ -4116,7 +4116,7 @@ impl ServiceController {
             selection,
             Arc::downgrade(&self.agent_tasks),
             reservation,
-            prepared.last_change_seq,
+            candidate.queued_seq,
             || {
                 // Lock order for the short promotion: access, task, desktop, runner.
                 let access = self.access.legacy_requests.read().unwrap();
@@ -4308,7 +4308,7 @@ impl ServiceController {
                     &candidate.task_id,
                     tool,
                     candidate.routing_generation,
-                    candidate.last_change_seq,
+                    candidate.queued_seq,
                     MAX_CONCURRENT_AUTO_RUNS,
                 )
                 .and_then(|slot| self.launch_auto_cli_for_candidate(&candidate, tool, slot));

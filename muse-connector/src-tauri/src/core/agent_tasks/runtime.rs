@@ -639,6 +639,7 @@ pub struct QueuedAutoDispatchCandidate {
     pub target_worker: Option<TargetWorker>,
     pub routing_generation: u64,
     pub task_id: String,
+    pub queued_seq: u64,
     pub last_change_seq: u64,
     pub title: String,
     pub cwd: PathBuf,
@@ -1971,7 +1972,8 @@ impl AgentTaskRuntime {
                         target_worker: t.effective_target_worker(),
                         routing_generation: t.routing_generation,
                         task_id: t.task_id.clone(),
-                        last_change_seq: queued_seq,
+                        queued_seq,
+                        last_change_seq: t.last_change_seq,
                         title: t.spec.title.clone(),
                         cwd,
                         is_resume: t.previous_attempt.is_some() || t.auto_continue_pending,
@@ -3966,7 +3968,11 @@ impl AgentTaskRuntime {
         let Some(record) = st.tasks.get(task_id) else {
             return Err(TaskError::NotFound);
         };
-        if record.status == AgentTaskStatus::Expired {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if record.status == AgentTaskStatus::Expired
+            || (record.status == AgentTaskStatus::AwaitingApproval
+                && record.expires_at_ms().is_some_and(|ms| ms <= now_ms))
+        {
             return Err(TaskError::Conflict("task approval expired".to_owned()));
         }
         if record.status != AgentTaskStatus::AwaitingApproval {
@@ -5177,36 +5183,8 @@ impl AgentTaskRuntime {
     }
 
     // The local execution ledger does not create task events or expose local settings.
-    // The initial save must succeed before spawn, including any handoff pickup.
-    pub(crate) fn record_execution(
-        &self,
-        id: &str,
-        mut run: crate::core::cli_model::Execution,
-        auto_generation: Option<u64>,
-    ) -> Result<(), String> {
+    fn upsert_cli_execution(next: &mut TaskRecord, mut run: crate::core::cli_model::Execution) {
         const MAX_CLI_EXECUTIONS: usize = 32;
-        let st = self.write_state();
-        let Some(task) = st.tasks.get(id) else {
-            if auto_generation.is_some() {
-                return Err(format!("task_id={id} auto_task_missing"));
-            }
-            return Ok(());
-        };
-        let run_id = run.run_id.clone();
-        let mut next = task.clone();
-        // Save the handoff pickup and execution in the same metadata write before spawn.
-        // A failed write must leave the generation eligible for retry.
-        if let Some(generation) = auto_generation {
-            if task.status != AgentTaskStatus::Queued
-                || task.routing_generation != generation
-                || !st.allows_auto_dispatch(task)
-            {
-                return Err(format!("task_id={id} run_id={run_id} auto_route_changed"));
-            }
-            if task.previous_attempt.is_some() {
-                next.last_requeued_routing_gen = Some(generation);
-            }
-        }
         if let Some(prev) = next
             .cli_executions
             .iter_mut()
@@ -5233,6 +5211,86 @@ impl AgentTaskRuntime {
                 next.cli_executions.drain(..excess);
             }
         }
+    }
+
+    // Atomically persists execution record, optional handoff generation consumption, and managed
+    // CLI launch markers in a single metadata write so any failure leaves zero partial state.
+    pub(crate) fn record_managed_cli_launch(
+        &self,
+        id: &str,
+        run: crate::core::cli_model::Execution,
+        auto_generation: Option<u64>,
+        tool_key: &str,
+        run_seq: u64,
+    ) -> Result<(), String> {
+        let st = self.write_state();
+        let Some(task) = st.tasks.get(id) else {
+            return Err(format!("task_id={id} auto_task_missing"));
+        };
+        let run_id = run.run_id.clone();
+        if !task.status.is_active() || st.is_effectively_archived(task) {
+            return Err(format!("task_id={id} run_id={run_id} task_not_active"));
+        }
+        let mut next = task.clone();
+        if let Some(generation) = auto_generation {
+            if task.status != AgentTaskStatus::Queued
+                || task.routing_generation != generation
+                || !st.allows_auto_dispatch(task)
+            {
+                return Err(format!("task_id={id} run_id={run_id} auto_route_changed"));
+            }
+            if task.previous_attempt.is_some() {
+                next.last_requeued_routing_gen = Some(generation);
+            }
+        }
+        Self::upsert_cli_execution(&mut next, run);
+        next.managed_cli_session = true;
+        next.managed_cli_tool = Some(tool_key.to_owned());
+        next.managed_cli_run_seq = run_seq;
+        next.managed_cli_awaiting_claim = task.status == AgentTaskStatus::Queued;
+        let io_guard = self.begin_metadata_io(st);
+        #[cfg(test)]
+        if let Some(hook) = self.before_execution_save.get() {
+            hook();
+        }
+        let saved = self.store.save_task_meta(&next);
+        let mut st = io_guard.finish();
+        saved.map_err(|_| format!("task_id={id} run_id={run_id} task_metadata_save_failed"))?;
+        st.committed_tasks.insert(id.to_owned(), next.clone());
+        st.tasks.insert(id.to_owned(), next);
+        Ok(())
+    }
+
+    // The initial save must succeed before spawn, including any handoff pickup.
+    pub(crate) fn record_execution(
+        &self,
+        id: &str,
+        run: crate::core::cli_model::Execution,
+        auto_generation: Option<u64>,
+    ) -> Result<(), String> {
+        let st = self.write_state();
+        let Some(task) = st.tasks.get(id) else {
+            if auto_generation.is_some() {
+                return Err(format!("task_id={id} auto_task_missing"));
+            }
+            return Ok(());
+        };
+        let run_id = run.run_id.clone();
+        let mut next = task.clone();
+        // Save the handoff pickup and execution in the same metadata write before spawn.
+        // A failed write must leave the generation eligible for retry.
+        if let Some(generation) = auto_generation {
+            if task.status != AgentTaskStatus::Queued
+                || task.routing_generation != generation
+                || !st.allows_auto_dispatch(task)
+            {
+                return Err(format!("task_id={id} run_id={run_id} auto_route_changed"));
+            }
+            if task.previous_attempt.is_some() {
+                next.last_requeued_routing_gen = Some(generation);
+            }
+        }
+        Self::upsert_cli_execution(&mut next, run);
         // Reserve the writer before unlocking. Readers see the last commit,
         // and no event/approval writer can race a whole-record replacement.
         let io_guard = self.begin_metadata_io(st);
@@ -18503,6 +18561,7 @@ mod tests {
         let initial_queued_seq = hooks_before[0].queued_seq;
         let auto_before = rt.list_queued_auto_dispatch_candidates();
         assert_eq!(auto_before.len(), 1);
+        assert_eq!(auto_before[0].queued_seq, initial_queued_seq);
         assert_eq!(auto_before[0].last_change_seq, initial_queued_seq);
 
         // Age the task past the 180s unclaimed threshold and trigger queued_unclaimed_timeout.
@@ -18526,13 +18585,22 @@ mod tests {
             serde_json::json!("queued_unclaimed_timeout")
         );
 
-        // queued_unclaimed_timeout must NOT advance queued_seq for hooks or auto-dispatch.
+        // queued_unclaimed_timeout must NOT advance queued_seq for hooks or auto-dispatch,
+        // while candidate.last_change_seq reflects the real task version so prepare_cli_workspace succeeds.
         let hooks_after_timeout = rt.queued_hook_candidates();
         assert_eq!(hooks_after_timeout.len(), 1);
         assert_eq!(hooks_after_timeout[0].queued_seq, initial_queued_seq);
         let auto_after_timeout = rt.list_queued_auto_dispatch_candidates();
         assert_eq!(auto_after_timeout.len(), 1);
-        assert_eq!(auto_after_timeout[0].last_change_seq, initial_queued_seq);
+        assert_eq!(auto_after_timeout[0].queued_seq, initial_queued_seq);
+        assert!(auto_after_timeout[0].last_change_seq > initial_queued_seq);
+        let prepared = rt
+            .prepare_cli_workspace(&view.task_id, Some(auto_after_timeout[0].last_change_seq))
+            .expect("aged queued task must remain dispatchable with candidate.last_change_seq");
+        assert_eq!(
+            prepared.last_change_seq,
+            auto_after_timeout[0].last_change_seq
+        );
 
         // An explicit routing override DOES refresh queued_seq so hooks/auto-dispatch see it.
         let current_seq = rt.get_task_detail(&view.task_id).unwrap().last_change_seq;
@@ -18549,10 +18617,99 @@ mod tests {
         let auto_after_override = rt.list_queued_auto_dispatch_candidates();
         assert_eq!(auto_after_override.len(), 1);
         assert_eq!(
+            auto_after_override[0].queued_seq,
+            hooks_after_override[0].queued_seq
+        );
+        assert_eq!(
             auto_after_override[0].last_change_seq,
             hooks_after_override[0].queued_seq
         );
 
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn phase5c_decide_approval_rejects_expired_during_backoff() {
+        let (base, _project_dir, rt, p) = setup_test_env(AgentTaskInboxMode::StrictApproval);
+        let req = sample_req("p5c-expired-approval-backoff", Some(WorkspaceMode::Inplace));
+        let (_, view) = rt.submit_task(&p, req, "127.0.0.1").unwrap();
+        assert_eq!(view.status, AgentTaskStatus::AwaitingApproval);
+        {
+            let mut st = rt.write_state();
+            st.expire_retry_after = Some(Instant::now() + Duration::from_secs(30));
+            let rec = st.tasks.get_mut(&view.task_id).unwrap();
+            rec.approval_expires_at_ms = Some(chrono::Utc::now().timestamp_millis() - 1000);
+        }
+        let err = rt
+            .decide_approval(&view.task_id, true, "desktop:local", None)
+            .unwrap_err();
+        assert!(
+            err.message().contains("expired"),
+            "unexpected error: {err:?}"
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn phase5c_record_managed_cli_launch_is_atomic_on_reject() {
+        let (base, project_dir, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let req = sample_req("p5c-atomic-launch", Some(WorkspaceMode::Inplace));
+        let (_, view) = rt.submit_task(&p, req, "127.0.0.1").unwrap();
+        // Put task into handoff state with an explicit routing generation.
+        {
+            let mut st = rt.write_state();
+            let rec = st.tasks.get_mut(&view.task_id).unwrap();
+            rec.previous_attempt = Some(PreviousAttempt {
+                worker: None,
+                reason: "handoff".into(),
+                progress_summary: None,
+                user_note: None,
+                next_step: None,
+                unverified: Vec::new(),
+                pointers: Vec::new(),
+                head_commit: None,
+                auto_drafted: false,
+                released_by: "worker".into(),
+                released_at: now_iso(),
+                changed_files: Vec::new(),
+                diff_stat: String::new(),
+                worktree_preserved: false,
+            });
+            rec.routing_generation = 2;
+            rec.last_requeued_routing_gen = Some(1);
+        }
+        let exec = crate::core::cli_model::Execution::new(
+            crate::core::cli_runner::LocalCliTool::Codex,
+            crate::core::cli_model::Selection::default(),
+            &project_dir,
+            &[],
+            &[],
+        );
+        // Mismatched routing generation must reject atomically with zero mutation.
+        let err = rt
+            .record_managed_cli_launch(&view.task_id, exec.clone(), Some(99), "codex", 7)
+            .unwrap_err();
+        assert!(err.contains("auto_route_changed"));
+        assert!(rt.executions(&view.task_id).is_empty());
+        {
+            let st = rt.state.lock().unwrap();
+            let rec = st.tasks.get(&view.task_id).unwrap();
+            assert_eq!(rec.last_requeued_routing_gen, Some(1));
+            assert!(!rec.managed_cli_session);
+            assert_eq!(rec.managed_cli_run_seq, 0);
+        }
+        // Matching generation persists execution, routing gen, and managed markers together.
+        rt.record_managed_cli_launch(&view.task_id, exec, Some(2), "codex", 8)
+            .unwrap();
+        assert_eq!(rt.executions(&view.task_id).len(), 1);
+        {
+            let st = rt.state.lock().unwrap();
+            let rec = st.tasks.get(&view.task_id).unwrap();
+            assert_eq!(rec.last_requeued_routing_gen, Some(2));
+            assert!(rec.managed_cli_session);
+            assert_eq!(rec.managed_cli_run_seq, 8);
+            assert!(rec.managed_cli_awaiting_claim);
+        }
         let _ = std::fs::remove_dir_all(base);
     }
 }

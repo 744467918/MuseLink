@@ -2308,12 +2308,15 @@ impl CliRunner {
                 active.run_id = execution.run_id.clone();
             }
         }
-        if let Err(err) = record_local_execution(
+        let run_seq = self.alloc_run_seq();
+        if let Err(err) = record_local_managed_launch(
             &ledger,
             &inner,
             &task_id,
             execution.clone(),
             auto_dispatch.map(|_| reservation.entry.routing_generation),
+            tool.id(),
+            run_seq,
         ) {
             let wake_slot = {
                 let mut guard = inner.lock().unwrap();
@@ -2339,53 +2342,6 @@ impl CliRunner {
                         state: "failed",
                         started_at: view.started_at.clone(),
                         finished_at: Some(now),
-                        exit_code: None,
-                        output_tail: None,
-                        error: Some(err.clone()),
-                    },
-                );
-                std::mem::take(&mut guard.pending_slot_wakeup)
-            };
-            (on_change)();
-            if wake_slot {
-                self.notify_reservation_released();
-            }
-            slot_guard.armed = false;
-            return Err(AutoStartError::Failed(err));
-        }
-
-        let run_seq = self.alloc_run_seq();
-        if let Some(rt) = ledger.upgrade()
-            && !rt.begin_managed_cli_launch(&task_id, tool.id(), run_seq)
-        {
-            let err = "failed to persist managed CLI launch metadata".to_owned();
-            let mut failed_exec = execution;
-            failed_exec.finished_at = Some(now_iso());
-            failed_exec.outcome = "failed".into();
-            let _ = record_local_execution(&ledger, &inner, &task_id, failed_exec, None);
-            let wake_slot = {
-                let mut guard = inner.lock().unwrap();
-                guard.active.remove(&task_id);
-                if let Some(change_seq) = auto_dispatch {
-                    guard.auto_dispatched.remove(&(task_id.clone(), change_seq));
-                    if guard.auto_preflight_failures.len() > 512 {
-                        guard.auto_preflight_failures.clear();
-                    }
-                    let count = guard
-                        .auto_preflight_failures
-                        .entry((task_id.clone(), change_seq))
-                        .or_insert(0);
-                    *count = count.saturating_add(1);
-                }
-                Self::insert_run_view(
-                    &mut guard,
-                    &task_id,
-                    CliRunView {
-                        task_id: task_id.clone(),
-                        tool,
-                        state: "failed",
-                        started_at: view.started_at.clone(),
-                        finished_at: Some(now_iso()),
                         exit_code: None,
                         output_tail: None,
                         error: Some(err.clone()),
@@ -3421,6 +3377,33 @@ async fn run_managed_cli(
         }
     }
     slot_guard.armed = false;
+}
+
+fn record_local_managed_launch(
+    ledger: &Ledger,
+    inner: &Mutex<RunnerInner>,
+    task_id: &str,
+    execution: Execution,
+    auto_generation: Option<u64>,
+    tool_key: &str,
+    run_seq: u64,
+) -> Result<(), String> {
+    if let Some(runtime) = ledger.upgrade()
+        && let Err(summary) = runtime.record_managed_cli_launch(
+            task_id,
+            execution,
+            auto_generation,
+            tool_key,
+            run_seq,
+        )
+    {
+        let diagnostic = inner.lock().unwrap().local_diagnostic.clone();
+        if let Some(log) = diagnostic {
+            log(&summary);
+        }
+        return Err(summary);
+    }
+    Ok(())
 }
 
 fn record_local_execution(

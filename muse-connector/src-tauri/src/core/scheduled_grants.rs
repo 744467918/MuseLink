@@ -384,6 +384,10 @@ pub struct ScheduledGrantDraft {
     pub expected_updated_at_ms: Option<i64>,
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduledGrantView {
@@ -393,7 +397,7 @@ pub struct ScheduledGrantView {
     pub tier: TimedGrantTier,
     pub pattern: SchedulePattern,
     pub status: ScheduleRuleStatus,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub rule_revision: u64,
     #[serde(default)]
     pub skip_next_start_ms: Option<i64>,
@@ -945,8 +949,12 @@ impl ScheduledGrantRuntime {
             v.skip_next_start_ms = Some(start);
             v.updated_at_ms = now;
             v.rule_revision = v.rule_revision.saturating_add(1);
+            let new_rev = v.rule_revision;
             let view = v.clone();
             e.commit(rt, rules, false)?;
+            if let Some(entry) = e.live_window_gen.get_mut(&id) {
+                entry.1 = new_rev;
+            }
             Ok(view)
         })
         .await
@@ -2668,5 +2676,90 @@ mod tests {
         let exact = v.pattern.next(now_ms()).unwrap();
         let skipped = f.rt.skip_next(v.id, Some(exact)).await.unwrap();
         assert_eq!(skipped.skip_next_start_ms, Some(exact));
+    }
+
+    #[tokio::test]
+    async fn phase5c_skip_next_during_live_full_window_preserves_finish_idle_accounting() {
+        let f = Fixture::new();
+        let v = f
+            .add(Full, recurring(&[1, 2, 3, 4, 5, 6, 7], 600, 3600))
+            .await;
+        f.due(0, 0).await;
+        assert_eq!(f.rt.exec.active_timed_grants().len(), 1);
+        let started = f.rt.snapshot().rules[0].last_activated_at_ms.unwrap();
+        let next_start = v.pattern.next(now_ms()).unwrap();
+        // Skip the next occurrence while the current Full window is still active.
+        f.rt.skip_next(v.id.clone(), Some(next_start))
+            .await
+            .unwrap();
+        // When the current live window finishes with 0 executions, idle counter MUST still advance!
+        let id_cb = v.id.clone();
+        f.rt.request(move |e, rt| {
+            e.finish(rt, &id_cb, 0, started, started + 3_600_000);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let rule =
+            f.rt.snapshot()
+                .rules
+                .into_iter()
+                .find(|r| r.id == v.id)
+                .unwrap();
+        assert_eq!(rule.idle_windows_count, 1);
+        assert!(rule.idle_since_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn phase5c_legacy_signed_store_without_rule_revision_verifies_cleanly() {
+        let f = Fixture::new();
+        let v = f.add(Sandbox, once(now_ms() + 600_000, 3600)).await;
+        // Build a legacy signed store JSON omitting `"rule_revision"` (pre-62aca2f schema).
+        let (home, keys, revision) =
+            f.rt.request(|e, _| Ok((e.store.home.clone(), e.store.keys.clone(), e.store.revision)))
+                .await
+                .unwrap();
+        let legacy_rule = Rule {
+            view: ScheduledGrantView {
+                rule_revision: 0,
+                ..v.clone()
+            },
+            expected_scope_fingerprint: f.rt.exec.schedule_scope(&f.id).unwrap(),
+        };
+        let mut signed = SignedScheduleStore {
+            version: 1,
+            store_revision: revision,
+            payload: ScheduleStorePayload {
+                rules: vec![legacy_rule],
+                full_usage_history: Vec::new(),
+            },
+            hmac_hex: String::new(),
+        };
+        let canonical = signed.canonical().unwrap();
+        assert!(
+            !String::from_utf8_lossy(&canonical).contains("rule_revision"),
+            "zero rule_revision must be omitted to keep pre-rule_revision signed stores valid"
+        );
+        let (key, _) = keys.key(&home, KeyMode::Load).unwrap();
+        signed.hmac_hex = hex(&hmac_sha256(&key, &canonical));
+        std::fs::write(home.join(FILE), serde_json::to_vec_pretty(&signed).unwrap()).unwrap();
+
+        let store = Store {
+            keys,
+            home,
+            revision,
+            key: None,
+            backend: "unused",
+            anchor: Box::new(|_| true),
+        };
+        let reloaded = Engine::load(store, &f.rt);
+        assert!(
+            reloaded.error.is_none(),
+            "unexpected load error: {:?}",
+            reloaded.error
+        );
+        assert_eq!(reloaded.rules.len(), 1);
+        assert_eq!(reloaded.rules[0].view.id, v.id);
+        assert_eq!(reloaded.rules[0].view.rule_revision, 0);
     }
 }
