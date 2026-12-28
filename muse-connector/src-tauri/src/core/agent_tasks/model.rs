@@ -1161,6 +1161,45 @@ impl TaskRecord {
             )
     }
 
+    pub fn effective_review_seq(&self) -> u64 {
+        if self.active_review_seq > 0 {
+            self.active_review_seq
+        } else {
+            self.last_change_seq
+        }
+    }
+
+    pub(crate) fn has_persisted_clean_exit_for_current_generation(&self) -> bool {
+        let Some(run) = self
+            .cli_executions
+            .iter()
+            .rev()
+            .find(|r| r.handoff == self.handoff_count)
+        else {
+            return false;
+        };
+        if let Some(tool) = self.managed_cli_tool.as_deref()
+            && run.tool.id() != tool
+        {
+            return false;
+        }
+        run.claimed && run.finished_at.is_some() && run.outcome == "exited"
+    }
+
+    pub(super) fn unclaimed_alert_due_at_ms(&self) -> Option<i64> {
+        if self.status != AgentTaskStatus::Queued || self.worker.is_some() {
+            return None;
+        }
+        if self.unclaimed_alerted_at.as_deref() == Some(self.updated_at.as_str()) {
+            return None;
+        }
+        let at = chrono::DateTime::parse_from_rfc3339(&self.updated_at)
+            .or_else(|_| chrono::DateTime::parse_from_rfc3339(&self.created_at))
+            .ok()?;
+        at.timestamp_millis()
+            .checked_add(QUEUED_UNCLAIMED_ALERT_SECS * 1000)
+    }
+
     pub(super) fn expires_at_ms(&self) -> Option<i64> {
         match self.status {
             AgentTaskStatus::AwaitingApproval => self.approval_expires_at_ms,
@@ -1240,6 +1279,7 @@ pub(crate) fn is_decision_event(kind: &str) -> bool {
             | "moved"
             | "message_posted"
             | "assistant_advised"
+            | "queued_unclaimed_timeout"
     )
 }
 pub(crate) fn deserialize_max_handoffs<'de, D>(deserializer: D) -> Result<u32, D::Error>
@@ -1392,6 +1432,12 @@ pub struct TaskRecord {
     pub archived: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_human_confirmation: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub active_review_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unclaimed_alerted_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -1427,6 +1473,8 @@ pub struct AgentTaskReplyRequest {
     pub referenced_guardrails: Vec<String>,
     #[serde(default)]
     pub suggested_options: Vec<String>,
+    #[serde(default)]
+    pub expected_review_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1439,6 +1487,7 @@ pub struct TaskApprovalHint {
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskRemoteReviewView {
     pub task_id: String,
+    pub review_seq: u64,
     pub kind: &'static str,
     pub title: String,
     pub root: String,
@@ -1632,6 +1681,8 @@ pub struct TaskDetailView {
     pub to: TaskEndpoint,
     pub messages: Vec<TaskMessage>,
     pub last_change_seq: u64,
+    #[serde(default)]
+    pub active_review_seq: u64,
     pub muse_ack_note: Option<String>,
     pub muse_acked_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

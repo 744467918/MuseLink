@@ -1613,6 +1613,46 @@ impl AgentTaskRuntime {
     }
 
     pub fn remote_review_views(&self) -> Vec<TaskRemoteReviewView> {
+        fn is_safe_remote_rel_path(raw: &str) -> bool {
+            let s = raw.trim();
+            if s.is_empty()
+                || s.starts_with('/')
+                || s.starts_with('\\')
+                || s.starts_with('~')
+                || s.contains('\0')
+                || s.contains("://")
+            {
+                return false;
+            }
+            let bytes = s.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return false;
+            }
+            !s.split(['/', '\\']).any(|seg| seg == "..")
+        }
+
+        fn sanitize_remote_review_items(paths: &[String]) -> Vec<String> {
+            let mut safe = Vec::new();
+            let mut omitted = 0usize;
+            for raw in paths {
+                let normalized = raw.trim().replace('\\', "/");
+                if is_safe_remote_rel_path(&normalized) {
+                    if safe.len() < 8 {
+                        safe.push(normalized);
+                    }
+                } else if !normalized.is_empty() {
+                    omitted += 1;
+                }
+            }
+            if omitted > 0 {
+                if safe.len() >= 8 {
+                    safe.truncate(7);
+                }
+                safe.push(format!("[non-relative path omitted ×{omitted}]"));
+            }
+            safe
+        }
+
         let st = self.current_state();
         if !st.enabled {
             return Vec::new();
@@ -1645,6 +1685,7 @@ impl AgentTaskRuntime {
                         let plan = t.plan.as_ref()?;
                         Some(TaskRemoteReviewView {
                             task_id: t.task_id.clone(),
+                            review_seq: t.effective_review_seq(),
                             kind: "plan",
                             title: t.spec.title.clone(),
                             root: t.spec.root.clone(),
@@ -1652,7 +1693,7 @@ impl AgentTaskRuntime {
                             token_label: t.token_label.clone(),
                             worker_label,
                             summary: truncate(&plan.summary, 480),
-                            items: plan.files_to_touch.iter().take(8).cloned().collect(),
+                            items: sanitize_remote_review_items(&plan.files_to_touch),
                             warnings: plan.risks.iter().take(4).cloned().collect(),
                             changed_files_count: plan.files_to_touch.len(),
                             has_uncommitted_changes: false,
@@ -1681,6 +1722,7 @@ impl AgentTaskRuntime {
                         }
                         Some(TaskRemoteReviewView {
                             task_id: t.task_id.clone(),
+                            review_seq: t.effective_review_seq(),
                             kind: "result",
                             title: t.spec.title.clone(),
                             root: t.spec.root.clone(),
@@ -1688,7 +1730,7 @@ impl AgentTaskRuntime {
                             token_label: t.token_label.clone(),
                             worker_label,
                             summary: truncate(&result.summary, 480),
-                            items: git.task_changed_files.iter().take(8).cloned().collect(),
+                            items: sanitize_remote_review_items(&git.task_changed_files),
                             warnings,
                             changed_files_count: git.task_changed_files.len(),
                             has_uncommitted_changes: git.has_uncommitted_changes,
@@ -1968,47 +2010,34 @@ impl AgentTaskRuntime {
 
     /// 在启动本机托管 CLI 进程前/时绑定本次运行代际与工具名，避免外部 IDE 抢单或滞后崩溃误踢新执行者。
     pub fn begin_managed_cli_launch(&self, task_id: &str, tool_key: &str, run_seq: u64) -> bool {
-        let mut st = self.state.lock().unwrap();
-        let can_launch = st
-            .tasks
-            .get(task_id)
-            .is_some_and(|r| r.status.is_active() && !st.is_effectively_archived(r));
-        if !can_launch {
-            return false;
-        }
-        let Some(record) = st.tasks.get_mut(task_id) else {
+        let st = self.write_state();
+        let Some(record) = st.tasks.get(task_id) else {
             return false;
         };
-        let awaiting_claim = record.status == AgentTaskStatus::Queued;
-        let prev = (
-            record.managed_cli_session,
-            record.managed_cli_tool.clone(),
-            record.managed_cli_run_seq,
-            record.managed_cli_awaiting_claim,
-        );
-        record.managed_cli_session = true;
-        record.managed_cli_tool = Some(tool_key.to_owned());
-        record.managed_cli_run_seq = run_seq;
-        record.managed_cli_awaiting_claim = awaiting_claim;
-        let updated = record.clone();
-        if self.store.save_task_meta(&updated).is_ok() {
-            st.committed_tasks.insert(task_id.to_owned(), updated);
+        if !record.status.is_active() || st.is_effectively_archived(record) {
+            return false;
+        }
+        let mut next = record.clone();
+        next.managed_cli_session = true;
+        next.managed_cli_tool = Some(tool_key.to_owned());
+        next.managed_cli_run_seq = run_seq;
+        next.managed_cli_awaiting_claim = record.status == AgentTaskStatus::Queued;
+        let io_guard = self.begin_metadata_io(st);
+        let saved = self.store.save_task_meta(&next);
+        let mut st = io_guard.finish();
+        if saved.is_ok() {
+            st.committed_tasks.insert(task_id.to_owned(), next.clone());
+            st.tasks.insert(task_id.to_owned(), next);
             true
         } else {
-            if let Some(rec) = st.tasks.get_mut(task_id) {
-                rec.managed_cli_session = prev.0;
-                rec.managed_cli_tool = prev.1;
-                rec.managed_cli_run_seq = prev.2;
-                rec.managed_cli_awaiting_claim = prev.3;
-            }
             false
         }
     }
 
     /// 清除托管 CLI 会话标记（停止运行、启动失败或未认领退出时调用）；若指定 `expected_run_seq` 则仅匹配代际才清除。
     pub fn clear_managed_cli_session(&self, task_id: &str, expected_run_seq: Option<u64>) {
-        let mut st = self.state.lock().unwrap();
-        let Some(record) = st.tasks.get_mut(task_id) else {
+        let st = self.write_state();
+        let Some(record) = st.tasks.get(task_id) else {
             return;
         };
         if expected_run_seq.is_some_and(|seq| record.managed_cli_run_seq != seq) {
@@ -2021,27 +2050,18 @@ impl AgentTaskRuntime {
         {
             return;
         }
-        let prev = (
-            record.managed_cli_session,
-            record.managed_cli_tool.clone(),
-            record.managed_cli_run_seq,
-            record.managed_cli_awaiting_claim,
-            record.auto_continue_pending,
-        );
-        record.managed_cli_session = false;
-        record.managed_cli_tool = None;
-        record.managed_cli_run_seq = 0;
-        record.managed_cli_awaiting_claim = false;
-        record.auto_continue_pending = false;
-        let updated = record.clone();
-        if self.store.save_task_meta(&updated).is_ok() {
-            st.committed_tasks.insert(task_id.to_owned(), updated);
-        } else if let Some(rec) = st.tasks.get_mut(task_id) {
-            rec.managed_cli_session = prev.0;
-            rec.managed_cli_tool = prev.1;
-            rec.managed_cli_run_seq = prev.2;
-            rec.managed_cli_awaiting_claim = prev.3;
-            rec.auto_continue_pending = prev.4;
+        let mut next = record.clone();
+        next.managed_cli_session = false;
+        next.managed_cli_tool = None;
+        next.managed_cli_run_seq = 0;
+        next.managed_cli_awaiting_claim = false;
+        next.auto_continue_pending = false;
+        let io_guard = self.begin_metadata_io(st);
+        let saved = self.store.save_task_meta(&next);
+        let mut st = io_guard.finish();
+        if saved.is_ok() {
+            st.committed_tasks.insert(task_id.to_owned(), next.clone());
+            st.tasks.insert(task_id.to_owned(), next);
         }
     }
 
@@ -2051,13 +2071,19 @@ impl AgentTaskRuntime {
         let _ = self.begin_managed_cli_launch(task_id, "claude", 1);
     }
 
-    /// 轻量只读筛选具备有界自动续跑资格的托管 CLI 任务 ID 与持久化工具名（不执行任何磁盘或 Git 探针）。
-    pub fn list_managed_auto_continue_candidates(&self) -> Vec<(String, Option<String>)> {
+    /// 轻量只读筛选具备有界自动续跑资格的托管 CLI 任务 ID、持久化工具名与同代干净退出证据（不执行任何磁盘或 Git 探针）。
+    pub fn list_managed_auto_continue_candidates(&self) -> Vec<(String, Option<String>, bool)> {
         let st = self.current_state();
         st.tasks
             .values()
             .filter(|t| Self::is_auto_continue_eligible(&st, t))
-            .map(|t| (t.task_id.clone(), t.managed_cli_tool.clone()))
+            .map(|t| {
+                (
+                    t.task_id.clone(),
+                    t.managed_cli_tool.clone(),
+                    t.has_persisted_clean_exit_for_current_generation(),
+                )
+            })
             .collect()
     }
 
@@ -3110,6 +3136,9 @@ impl AgentTaskRuntime {
             terminal_reason,
             archived: false,
             archived_at: None,
+            require_human_confirmation: principal.require_task_approval,
+            active_review_seq: 0,
+            unclaimed_alerted_at: None,
             created_at: now.clone(),
             updated_at: now.clone(),
         };
@@ -3409,15 +3438,45 @@ impl AgentTaskRuntime {
         if st.deleting.contains(task_id) {
             return Err(TaskError::Conflict("task is being deleted".to_owned()));
         }
+        let is_review_action = matches!(
+            req.action,
+            AgentTaskReplyAction::ApprovePlan
+                | AgentTaskReplyAction::RejectPlan
+                | AgentTaskReplyAction::Accept
+                | AgentTaskReplyAction::RequestRevision
+        );
+        if is_review_action && !st.enabled {
+            return Err(TaskError::Disabled);
+        }
         let effectively_archived = st
             .tasks
             .get(task_id)
             .is_some_and(|t| st.is_effectively_archived(t));
         let human_only = token_id.is_some()
             && req.action == AgentTaskReplyAction::Accept
-            && effective_policy_for_space(&st, &st.tasks[task_id].space_id).acceptance_mode
-                == AcceptanceMode::User;
+            && (effective_policy_for_space(&st, &st.tasks[task_id].space_id).acceptance_mode
+                == AcceptanceMode::User
+                || st.tasks[task_id].require_human_confirmation);
         let record = st.tasks.get_mut(task_id).ok_or(TaskError::NotFound)?;
+        if is_review_action {
+            if record.direction != TaskDirection::MuseToAgent {
+                return Err(TaskError::Conflict(
+                    "reverse handoff tasks do not support plan or result reviews".to_owned(),
+                ));
+            }
+            if effectively_archived {
+                return Err(TaskError::Conflict(
+                    "archived task cannot be reviewed; restore it first".to_owned(),
+                ));
+            }
+            if let Some(expected_seq) = req.expected_review_seq
+                && expected_seq != record.effective_review_seq()
+            {
+                return Err(TaskError::Conflict(
+                    "review version changed; refresh to inspect the latest submission".to_owned(),
+                ));
+            }
+        }
         if record.status == AgentTaskStatus::EscalatedToUser
             && req.action == AgentTaskReplyAction::Requeue
             && token_id.is_some()
@@ -6218,8 +6277,9 @@ impl AgentTaskRuntime {
             ));
         }
 
-        let auto = record.direction == TaskDirection::MuseToAgent
+        let wants_auto = record.direction == TaskDirection::MuseToAgent
             && policy.acceptance_mode == AcceptanceMode::AutoWhenClean;
+        let auto = wants_auto && !record.require_human_confirmation;
         check_plan(record, &policy)?;
         if git_evidence.server_finalized_commit {
             self.push_event(
@@ -6333,6 +6393,14 @@ impl AgentTaskRuntime {
         );
         if let Some(decision) = decision {
             self.apply_auto_accept(record, &mut result, decision);
+        } else if wants_auto && record.require_human_confirmation {
+            self.push_event(
+                record,
+                "auto_accept_fallback",
+                "policy:auto_accept_when_clean",
+                Some(record.status),
+                Some("require_human_confirmation".to_owned()),
+            );
         }
         record.latest_result = Some(result.clone());
         self.finish(st)?;
@@ -7421,15 +7489,16 @@ impl AgentTaskRuntime {
         remaining: Duration,
     ) -> MutexGuard<'a, RuntimeState> {
         let now = chrono::Utc::now().timestamp_millis();
-        let until_expiry = st
+        let until_next_timer = st
             .tasks
             .values()
-            .filter_map(TaskRecord::expires_at_ms)
+            .flat_map(|t| [t.expires_at_ms(), t.unclaimed_alert_due_at_ms()])
+            .flatten()
             .min()
             .map(|ms| Duration::from_millis(ms.saturating_sub(now).max(0) as u64));
         let (guard, _) = self
             .changed
-            .wait_timeout(st, remaining.min(until_expiry.unwrap_or(remaining)))
+            .wait_timeout(st, remaining.min(until_next_timer.unwrap_or(remaining)))
             .unwrap();
         self.expire_if_needed(
             self.metadata_idle
@@ -7443,33 +7512,45 @@ impl AgentTaskRuntime {
         mut st: MutexGuard<'a, RuntimeState>,
     ) -> MutexGuard<'a, RuntimeState> {
         let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_sec = now_ms / 1000;
         let mut changed = false;
-        for record in st
-            .tasks
-            .values_mut()
-            .filter(|t| t.expires_at_ms().is_some_and(|ms| ms <= now_ms))
-        {
-            let (status, event, reason) = if record.status == AgentTaskStatus::AwaitingApproval {
-                (AgentTaskStatus::Expired, "expired", "approval timed out")
-            } else {
-                (
-                    AgentTaskStatus::TimedOut,
-                    "timed_out",
-                    "task timed out without worker activity",
-                )
-            };
-            record.status = status;
-            record.approval_expires_at_ms = None;
-            record.terminal_reason = Some(reason.into());
-            record.updated_at = now_iso();
-            self.push_event(
-                record,
-                event,
-                "system:timer",
-                Some(status),
-                Some(reason.into()),
-            );
-            changed = true;
+        for record in st.tasks.values_mut() {
+            if record.expires_at_ms().is_some_and(|ms| ms <= now_ms) {
+                let (status, event, reason) = if record.status == AgentTaskStatus::AwaitingApproval
+                {
+                    (AgentTaskStatus::Expired, "expired", "approval timed out")
+                } else {
+                    (
+                        AgentTaskStatus::TimedOut,
+                        "timed_out",
+                        "task timed out without worker activity",
+                    )
+                };
+                record.status = status;
+                record.approval_expires_at_ms = None;
+                record.terminal_reason = Some(reason.into());
+                record.updated_at = now_iso();
+                self.push_event(
+                    record,
+                    event,
+                    "system:timer",
+                    Some(status),
+                    Some(reason.into()),
+                );
+                changed = true;
+            } else if record.queued_unclaimed_stale_at(now_sec)
+                && record.unclaimed_alerted_at.as_deref() != Some(record.updated_at.as_str())
+            {
+                record.unclaimed_alerted_at = Some(record.updated_at.clone());
+                self.push_event(
+                    record,
+                    "queued_unclaimed_timeout",
+                    "system:timer",
+                    None,
+                    Some("queued without claim beyond threshold".to_owned()),
+                );
+                changed = true;
+            }
         }
         if changed {
             let _ = self.finish(st);
@@ -7551,9 +7632,18 @@ impl AgentTaskRuntime {
             {
                 result.status = task.status;
             }
+            if task.status != AgentTaskStatus::Queued {
+                task.unclaimed_alerted_at = None;
+            }
             st.change_seq += 1;
             task.last_change_seq = st.change_seq;
             let events = std::mem::take(&mut task.pending_events);
+            if events
+                .iter()
+                .any(|e| matches!(e.kind.as_str(), "plan_submitted" | "result_submitted"))
+            {
+                task.active_review_seq = task.last_change_seq;
+            }
             if events.iter().any(|e| is_decision_event(&e.kind)) {
                 task.last_decision_seq = task.last_change_seq;
             }
@@ -7918,6 +8008,7 @@ impl AgentTaskRuntime {
             to: record.effective_to(),
             messages: record.messages.clone(),
             last_change_seq: record.last_change_seq,
+            active_review_seq: record.effective_review_seq(),
             muse_ack_note: record.muse_ack_note.clone(),
             muse_acked_at: record.muse_acked_at.clone(),
             muse_result: record.muse_result.clone(),
@@ -9016,6 +9107,7 @@ mod tests {
                 stance: None,
                 referenced_guardrails: vec![],
                 suggested_options: vec![],
+                expected_review_seq: None,
             },
         )
         .unwrap();
@@ -9618,6 +9710,7 @@ mod tests {
                 stance: None,
                 referenced_guardrails: vec![],
                 suggested_options: vec![],
+                expected_review_seq: None,
             },
         )
         .unwrap();
@@ -13331,6 +13424,7 @@ mod tests {
     fn stability_20_multi_file_transactions_and_bonus_boundaries() {
         let (base, project_dir, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
         let home = base.join("home");
+        #[cfg_attr(not(windows), allow(unused_variables))]
         let profile = RuntimeProfile {
             kind: ProfileKind::Production,
             onboarding_qa: false,
@@ -14010,6 +14104,9 @@ mod tests {
                 terminal_reason: None,
                 archived,
                 archived_at: archived.then(|| created_iso.clone()),
+                require_human_confirmation: false,
+                active_review_seq: 0,
+                unclaimed_alerted_at: None,
                 created_at: created_iso.clone(),
                 updated_at: created_iso,
             }
@@ -15789,7 +15886,7 @@ mod tests {
         rt.mark_managed_cli_session(&submitted.task_id);
         assert_eq!(
             rt.list_managed_auto_continue_candidates(),
-            vec![(submitted.task_id.clone(), Some("claude".to_owned()))]
+            vec![(submitted.task_id.clone(), Some("claude".to_owned()), false)]
         );
         assert!(
             rt.prepare_auto_continue_if_eligible(&submitted.task_id)
@@ -17428,6 +17525,7 @@ mod tests {
                         stance: None,
                         referenced_guardrails: vec![],
                         suggested_options: vec![],
+                        expected_review_seq: None,
                     }
                 ),
                 Err(TaskError::NotFound)
@@ -18145,6 +18243,215 @@ mod tests {
             ZeroExitDeliveryState::ClaimedWaiting
         );
 
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn phase5_p1_01_require_human_confirmation_blocks_space_auto_accept() {
+        let (base, _project_dir, rt, mut p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        p.require_task_approval = true;
+        let space = rt.create_space("AutoSpace", None).unwrap();
+        rt.update_space_with_policy(
+            &space.space_id,
+            None,
+            None,
+            Some(SpacePolicy {
+                acceptance_mode: Some(AcceptanceMode::AutoWhenClean),
+                ..Default::default()
+            }),
+            true,
+        )
+        .unwrap();
+        let mut req = sample_req("p5-p101-human-lock", Some(WorkspaceMode::Inplace));
+        req.space = Some(space.space_id.clone());
+        req.require_plan_review = false;
+        let (_, view) = rt.submit_task(&p, req, "127.0.0.1").unwrap();
+        assert_eq!(view.status, AgentTaskStatus::AwaitingApproval);
+        rt.decide_approval(&view.task_id, true, "desktop", None)
+            .unwrap();
+        rt.claim_task(&view.task_id, worker(), None).unwrap();
+        let res = rt
+            .submit_result(
+                &view.task_id,
+                "worker-1",
+                ResultSubmitInput {
+                    summary: "clean work".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            res.status,
+            AgentTaskStatus::AwaitingReview,
+            "require_task_approval must prevent space AutoWhenClean from auto-accepting"
+        );
+        let detail = rt.get_task_detail(&view.task_id).unwrap();
+        assert!(detail.events.iter().any(|e| {
+            e.kind == "auto_accept_fallback"
+                && e.detail.as_deref() == Some("require_human_confirmation")
+        }));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn phase5_p1_08_managed_cli_session_respects_metadata_io_barrier() {
+        use std::sync::Barrier;
+        let (base, project_dir, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let mut req = sample_req("p5-p108-meta-barrier", Some(WorkspaceMode::Inplace));
+        req.require_plan_review = false;
+        let (_, view) = rt.submit_task(&p, req, "127.0.0.1").unwrap();
+        assert!(rt.begin_managed_cli_launch(&view.task_id, "codex", 1));
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let entered_h = entered.clone();
+        let release_h = release.clone();
+        let _ = rt.before_execution_save.set(Box::new(move || {
+            entered_h.wait();
+            release_h.wait();
+        }));
+        let run = crate::core::cli_model::Execution::new(
+            crate::core::cli_runner::LocalCliTool::Codex,
+            Default::default(),
+            &project_dir,
+            &[],
+            &[],
+        );
+        let rt_rec = rt.clone();
+        let tid_rec = view.task_id.clone();
+        let rec_thread = std::thread::spawn(move || {
+            rt_rec.record_execution(&tid_rec, run, None).unwrap();
+        });
+        entered.wait();
+        let rt_clr = rt.clone();
+        let tid_clr = view.task_id.clone();
+        let clr_thread = std::thread::spawn(move || {
+            rt_clr.clear_managed_cli_session(&tid_clr, None);
+        });
+        // Give clear_managed_cli_session a moment to block on metadata_busy before releasing record_execution.
+        std::thread::sleep(Duration::from_millis(30));
+        release.wait();
+        rec_thread.join().unwrap();
+        clr_thread.join().unwrap();
+        let st = rt.state.lock().unwrap();
+        let rec = st.tasks.get(&view.task_id).unwrap();
+        assert!(
+            !rec.managed_cli_session,
+            "clear_managed_cli_session must not be clobbered by in-flight record_execution"
+        );
+        assert_eq!(rec.cli_executions.len(), 1);
+        drop(st);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn phase5_p1_09_restart_auto_continue_requires_persisted_clean_exit() {
+        let (base, project_dir, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let req = sample_req("p5-p109-clean-exit", Some(WorkspaceMode::Inplace));
+        let (_, view) = rt.submit_task(&p, req, "127.0.0.1").unwrap();
+        assert!(rt.begin_managed_cli_launch(&view.task_id, "codex", 1));
+        let mut run = crate::core::cli_model::Execution::new(
+            crate::core::cli_runner::LocalCliTool::Codex,
+            Default::default(),
+            &project_dir,
+            &[],
+            &[],
+        );
+        let run_id = run.run_id.clone();
+        rt.record_execution(&view.task_id, run.clone(), None)
+            .unwrap();
+        rt.claim_with_run(&view.task_id, worker(), None, Some(&run_id))
+            .unwrap();
+        rt.submit_plan(
+            &view.task_id,
+            "worker-1",
+            PlanSubmitInput {
+                summary: "plan before crash".into(),
+                files_to_touch: vec!["src/a.rs".into()],
+                risks: vec![],
+            },
+        )
+        .unwrap();
+        // Approve plan while persisted execution has NO finished_at (simulates host crash before clean exit).
+        rt.reply_task(
+            None,
+            "desktop",
+            &view.task_id,
+            AgentTaskReplyRequest {
+                action: AgentTaskReplyAction::ApprovePlan,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let candidates_before = rt.list_managed_auto_continue_candidates();
+        assert_eq!(candidates_before.len(), 1);
+        assert!(
+            !candidates_before[0].2,
+            "without persisted clean exit, restart must NOT auto-continue"
+        );
+
+        // Once clean exit is persisted for the same generation, restart auto-continue is permitted.
+        run.finished_at = Some(now_iso());
+        run.outcome = "exited".into();
+        rt.record_execution(&view.task_id, run, None).unwrap();
+        let candidates_after = rt.list_managed_auto_continue_candidates();
+        assert_eq!(candidates_after.len(), 1);
+        assert!(candidates_after[0].2);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn phase5_p1_11_queued_unclaimed_timeout_advances_cursor_and_wakes_feed() {
+        let (base, _project_dir, rt, p) = setup_test_env(AgentTaskInboxMode::NotifyDirect);
+        let req = sample_req("p5-p111-unclaimed-feed", Some(WorkspaceMode::Inplace));
+        let (_, view) = rt.submit_task(&p, req, "127.0.0.1").unwrap();
+        let feed1 = rt
+            .inspect_tasks(
+                &p.token_id,
+                &TaskQuery {
+                    decisions_only: true,
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        let saved_cursor = feed1["cursor"].as_u64().unwrap();
+        // Simulate task ageing past 180s without any new event.
+        {
+            let mut st = rt.write_state();
+            let rec = st.tasks.get_mut(&view.task_id).unwrap();
+            rec.updated_at = (chrono::Utc::now() - chrono::Duration::seconds(200)).to_rfc3339();
+        }
+        let feed2 = rt
+            .inspect_tasks(
+                &p.token_id,
+                &TaskQuery {
+                    since_seq: saved_cursor,
+                    decisions_only: true,
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(feed2["has_updates"], serde_json::json!(true));
+        let cursor2 = feed2["cursor"].as_u64().unwrap();
+        assert!(cursor2 > saved_cursor);
+        assert_eq!(
+            feed2["items"][0]["attention_reason"],
+            serde_json::json!("queued_unclaimed_timeout")
+        );
+        // Subsequent poll with cursor2 must NOT re-emit duplicate timeout events.
+        let feed3 = rt
+            .inspect_tasks(
+                &p.token_id,
+                &TaskQuery {
+                    since_seq: cursor2,
+                    decisions_only: true,
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(feed3["has_updates"], serde_json::json!(false));
         let _ = std::fs::remove_dir_all(base);
     }
 }

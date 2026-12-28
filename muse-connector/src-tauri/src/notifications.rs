@@ -208,6 +208,7 @@ pub(crate) struct NotificationPayload {
     pub title: String,
     pub body: String,
     pub avatar: NotificationAvatar,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub long_duration: bool,
     pub action: NotificationAction,
 }
@@ -1004,6 +1005,7 @@ mod tests {
             },
             messages: vec![],
             last_change_seq: 1,
+            active_review_seq: 0,
             muse_ack_note: None,
             muse_acked_at: None,
             muse_result: None,

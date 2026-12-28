@@ -219,12 +219,23 @@ export default function EnqueueHooksSection({
       action = { kind: "local_command", program, args };
     }
 
+    const spaceIds = splitList(draft.spaceIdsText);
+    if (draft.spaceIdsText.trim().length > 0 && spaceIds.length === 0) {
+      setFormError(t("限定空间 ID 包含无效分隔符；若需匹配全部空间请留空。"));
+      return;
+    }
+    const targetWorkers = splitList(draft.targetWorkersText);
+    if (draft.targetWorkersText.trim().length > 0 && targetWorkers.length === 0) {
+      setFormError(t("限定目标工具包含无效分隔符；若需匹配全部工具请留空。"));
+      return;
+    }
+
     const nextRule: EnqueueHookRule = {
       id: draft.id,
       label,
       enabled: draft.enabled,
-      space_ids: splitList(draft.spaceIdsText),
-      target_workers: splitList(draft.targetWorkersText),
+      space_ids: spaceIds,
+      target_workers: targetWorkers,
       cooldown_sec: cooldown,
       action,
     };

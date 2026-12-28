@@ -101,13 +101,29 @@ export default function TailscaleMeshAuditDialog({
                 <h4 className="text-xs font-medium text-foreground">
                   {t("高风险共享与远程端口")}
                 </h4>
-                {report.risky_ports.length === 0 ? (
+                {report.port_scan_coverage === "failed" ? (
+                  <div className="flex items-center gap-2 rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/25 px-3 py-2 text-xs text-status-warning">
+                    <AlertTriangle className="size-3.5 shrink-0" />
+                    <span>{t("未能读取本机监听端口列表，无法确认端口暴露情况，请稍后重试。")}</span>
+                  </div>
+                ) : report.risky_ports.length === 0 && report.port_scan_coverage === "partial" ? (
+                  <div className="flex items-center gap-2 rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/25 px-3 py-2 text-xs text-status-warning">
+                    <AlertTriangle className="size-3.5 shrink-0" />
+                    <span>{t("仅完成部分协议族端口检查，其余协议未能读取，无法确认全部端口状态。")}</span>
+                  </div>
+                ) : report.risky_ports.length === 0 ? (
                   <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/25 px-3 py-2 text-xs text-muted-foreground">
                     <CheckCircle2 className="size-3.5 shrink-0 text-status-success" />
                     <span>{t("未发现暴露在非回环地址的高风险共享或远程端口")}</span>
                   </div>
                 ) : (
                   <div className="flex flex-col gap-1.5">
+                    {report.port_scan_coverage === "partial" ? (
+                      <div className="flex items-center gap-2 rounded-lg border border-status-warning/45 bg-banner-sandbox-bg/25 px-3 py-2 text-xs text-status-warning">
+                        <AlertTriangle className="size-3.5 shrink-0" />
+                        <span>{t("部分协议族端口检查未能完成，以下列表可能不完整。")}</span>
+                      </div>
+                    ) : null}
                     {report.risky_ports.map((item) => (
                       <div
                         key={`${item.service}:${item.port}:${item.bind_summary}`}

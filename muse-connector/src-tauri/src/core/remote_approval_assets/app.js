@@ -211,12 +211,15 @@
       taskReviewFilesCount: "涉及 {0} 个文件",
       taskReviewCommittedBadge: "已本地提交",
       taskReviewUncommittedBadge: "含未提交改动",
-      taskReviewNotePlaceholder: "可选补充意见或修改说明",
+      taskReviewNotePlaceholder: "补充意见（打回或退回修改时必填）",
+      taskReviewNoteRequired: "请先填写退回原因或修改说明。",
       taskReviewBtnApprovePlan: "批准计划",
       taskReviewBtnRejectPlan: "打回计划",
       taskReviewBtnAccept: "确认验收",
       taskReviewBtnRevision: "退回修改",
       taskReviewToastDone: "已同步决策到电脑端。",
+      errReviewVersionChanged: "方案或结果已更新，请先核对最新提交后再决定。",
+      errScheduleWindowStarted: "该预约窗口已开始生效，无法再跳过本次，请直接暂停或紧急停止。",
       schedTitle: "定时预约放行",
       schedSub: "仅查看状态并可随时跳过或急停（新建或启用请在电脑端操作）。",
       schedEmpty: "当前未配置定时预约规则。",
@@ -499,12 +502,15 @@
       taskReviewFilesCount: "{0} file(s)",
       taskReviewCommittedBadge: "Committed",
       taskReviewUncommittedBadge: "Uncommitted changes",
-      taskReviewNotePlaceholder: "Optional note or revision feedback",
+      taskReviewNotePlaceholder: "Note (required when rejecting or requesting revision)",
+      taskReviewNoteRequired: "Please enter a reason or revision feedback first.",
       taskReviewBtnApprovePlan: "Approve Plan",
       taskReviewBtnRejectPlan: "Reject Plan",
       taskReviewBtnAccept: "Accept Result",
       taskReviewBtnRevision: "Request Revision",
       taskReviewToastDone: "Decision synced to desktop.",
+      errReviewVersionChanged: "This plan or result was updated. Refresh and inspect the latest submission first.",
+      errScheduleWindowStarted: "This scheduled window already started. Pause or emergency-stop instead.",
       schedTitle: "Scheduled Auto-Approve",
       schedSub: "Read-only status with instant skip or emergency stop (create or re-enable on desktop).",
       schedEmpty: "No scheduled rules configured.",
@@ -787,12 +793,15 @@
       taskReviewFilesCount: "{0} 件のファイル",
       taskReviewCommittedBadge: "ローカルコミット済",
       taskReviewUncommittedBadge: "未コミット変更あり",
-      taskReviewNotePlaceholder: "補足メモや修正依頼（任意）",
+      taskReviewNotePlaceholder: "補足メモ（差し戻し・修正依頼時は必須）",
+      taskReviewNoteRequired: "差し戻し理由または修正内容を入力してください。",
       taskReviewBtnApprovePlan: "計画を承認",
       taskReviewBtnRejectPlan: "計画を差し戻す",
       taskReviewBtnAccept: "検収して完了",
       taskReviewBtnRevision: "修正を依頼",
       taskReviewToastDone: "判断をデスクトップへ同期しました。",
+      errReviewVersionChanged: "計画または成果物が更新されました。最新の提出内容を確認してから再度決定してください。",
+      errScheduleWindowStarted: "この予約ウィンドウはすでに開始しています。一時停止または緊急停止してください。",
       schedTitle: "予約自動許可",
       schedSub: "状態の閲覧とスキップ・緊急停止のみ対応（作成や再開はデスクトップで行ってください）。",
       schedEmpty: "予約ルールは設定されていません。",
@@ -1075,12 +1084,15 @@
       taskReviewFilesCount: "파일 {0}개",
       taskReviewCommittedBadge: "로컬 커밋됨",
       taskReviewUncommittedBadge: "미커밋 변경 있음",
-      taskReviewNotePlaceholder: "선택 메모 또는 수정 요청",
+      taskReviewNotePlaceholder: "메모(반려 또는 수정 요청 시 필수)",
+      taskReviewNoteRequired: "반려 사유나 수정 요청 내용을 먼저 입력하세요.",
       taskReviewBtnApprovePlan: "계획 승인",
       taskReviewBtnRejectPlan: "계획 반려",
       taskReviewBtnAccept: "검수 완료",
       taskReviewBtnRevision: "수정 요청",
       taskReviewToastDone: "결정이 데스크톱에 동기화되었습니다.",
+      errReviewVersionChanged: "계획이나 결과가 새로 제출되었습니다. 최신 내용을 확인한 뒤 다시 결정하세요.",
+      errScheduleWindowStarted: "해당 예약 창이 이미 시작되었습니다. 일시 중지하거나 긴급 중지해 주세요.",
       schedTitle: "예약 자동 허용",
       schedSub: "상태 조회 및 건너뛰기/긴급 중지만 지원합니다(생성·재개는 PC에서 진행).",
       schedEmpty: "설정된 예약 규칙이 없습니다.",
@@ -1484,6 +1496,11 @@
         return d.errInternalError;
       case "invalid_request":
         return d.errInvalidRequest;
+      case "review_version_required":
+      case "review version changed; refresh to inspect the latest submission":
+        return d.errReviewVersionChanged;
+      case "schedule_window_started":
+        return d.errScheduleWindowStarted;
       case "forbidden":
         return d.errForbidden;
       default:
@@ -1796,7 +1813,7 @@
     skipBtn.type = "button";
     skipBtn.className = "btn btn-outline btn-sm";
     skipBtn.textContent = d.schedBannerSkip;
-    skipBtn.addEventListener("click", () => void handleScheduleAction(lead.rule_id, "skip-next", skipBtn));
+    skipBtn.addEventListener("click", () => void handleScheduleAction(lead.rule_id, "skip-next", skipBtn, lead.start_at_ms));
 
     const pauseBtn = document.createElement("button");
     pauseBtn.type = "button";
@@ -1808,6 +1825,8 @@
     banner.append(info, actions);
   }
 
+  let emergencyStopping = false;
+
   function renderScheduledGrants() {
     const d = t();
     const rules = (appState && appState.scheduled_grants) || [];
@@ -1817,6 +1836,7 @@
 
     const emergencyBtn = $("scheduled-emergency-btn");
     emergencyBtn.classList.toggle("hidden", !hasEnabled && !activeScheduled);
+    emergencyBtn.disabled = emergencyStopping;
 
     const tamperedBox = $("scheduled-tampered-alert");
     if (tampered) {
@@ -1913,10 +1933,13 @@
     }
   }
 
-  async function handleScheduleAction(ruleId, action, btn) {
+  async function handleScheduleAction(ruleId, action, btn, expectedStartAtMs) {
     if (btn) btn.disabled = true;
     try {
-      await apiPost(`/approval/api/scheduled-grants/${encodeURIComponent(ruleId)}/${action}`, {});
+      const body = action === "skip-next" && typeof expectedStartAtMs === "number"
+        ? { expected_start_at_ms: expectedStartAtMs }
+        : {};
+      await apiPost(`/approval/api/scheduled-grants/${encodeURIComponent(ruleId)}/${action}`, body);
       await refreshStateNow();
       showToast(action === "skip-next" ? t().schedToastSkipped : t().schedToastPaused);
     } catch (err) {
@@ -1926,14 +1949,18 @@
   }
 
   async function handleEmergencyStopSchedules(btn) {
+    if (emergencyStopping) return;
+    emergencyStopping = true;
     if (btn) btn.disabled = true;
     try {
       await apiPost("/approval/api/scheduled-grants/emergency-stop", { abort_running: false });
       await refreshStateNow();
       showToast(t().schedToastStopped);
     } catch (err) {
-      if (btn) btn.disabled = false;
       showToast(errorMessage(err && err.code));
+    } finally {
+      emergencyStopping = false;
+      renderScheduledGrants();
     }
   }
 
@@ -1942,17 +1969,9 @@
     const list = (appState && appState.pending_task_reviews) || [];
     const section = $("task-review-section");
     const container = $("task-review-list");
-    const preservedNotes = new Map();
-    const preservedPins = new Map();
-    container.querySelectorAll("input[data-review-note-id]").forEach((input) => {
-      if (input.dataset.reviewNoteId && input.value) preservedNotes.set(input.dataset.reviewNoteId, input.value);
-    });
-    container.querySelectorAll("input[data-review-pin-id]").forEach((input) => {
-      if (input.dataset.reviewPinId && input.value) preservedPins.set(input.dataset.reviewPinId, input.value);
-    });
-    container.textContent = "";
 
     if (list.length === 0) {
+      container.textContent = "";
       section.classList.add("hidden");
       return;
     }
@@ -1960,10 +1979,26 @@
     section.classList.remove("hidden");
     $("task-review-title").textContent = `${d.taskReviewTitle}（${list.length}）`;
     const needsPin = Boolean(appState && appState.has_pin);
+    const existingCards = new Map();
+    container.querySelectorAll("article.approval-card[data-review-key]").forEach((el) => {
+      if (el.dataset.reviewKey) existingCards.set(el.dataset.reviewKey, el);
+    });
+    const nextKeys = new Set();
+    const orderedCards = [];
 
     for (const item of list) {
+      const reviewSeq = typeof item.review_seq === "number" ? item.review_seq : 0;
+      const reviewKey = `${item.task_id}:${reviewSeq}:${needsPin ? "pin" : "nopin"}:${lang}`;
+      nextKeys.add(reviewKey);
+      const reused = existingCards.get(reviewKey);
+      if (reused) {
+        orderedCards.push(reused);
+        continue;
+      }
+
       const card = document.createElement("article");
       card.className = "approval-card";
+      card.dataset.reviewKey = reviewKey;
 
       const metaRow = document.createElement("div");
       metaRow.className = "approval-meta-row";
@@ -2055,8 +2090,7 @@
       noteInput.type = "text";
       noteInput.className = "input review-note-input";
       noteInput.placeholder = d.taskReviewNotePlaceholder;
-      noteInput.dataset.reviewNoteId = item.task_id;
-      if (preservedNotes.has(item.task_id)) noteInput.value = preservedNotes.get(item.task_id);
+      noteInput.dataset.reviewNoteId = `${item.task_id}:${reviewSeq}`;
       card.append(noteInput);
 
       let pinInput = null;
@@ -2068,8 +2102,7 @@
         pinInput.className = "input";
         pinInput.placeholder = d.pinPlaceholder;
         pinInput.autocomplete = "off";
-        pinInput.dataset.reviewPinId = item.task_id;
-        if (preservedPins.has(item.task_id)) pinInput.value = preservedPins.get(item.task_id);
+        pinInput.dataset.reviewPinId = `${item.task_id}:${reviewSeq}`;
         pinRow.append(pinInput);
         card.append(pinRow);
       }
@@ -2084,25 +2117,56 @@
       negBtn.type = "button";
       negBtn.className = "btn btn-outline";
       negBtn.textContent = item.kind === "plan" ? d.taskReviewBtnRejectPlan : d.taskReviewBtnRevision;
-      negBtn.addEventListener("click", () =>
-        void handleDecideTaskReview(item.task_id, negativeAction, noteInput.value, null, card),
-      );
+      negBtn.addEventListener("click", () => {
+        if (!noteInput.value || !noteInput.value.trim()) {
+          noteInput.focus();
+          showToast(t().taskReviewNoteRequired);
+          return;
+        }
+        void handleDecideTaskReview(
+          item.task_id,
+          negativeAction,
+          noteInput.value,
+          pinInput ? pinInput.value : null,
+          reviewSeq,
+          card,
+        );
+      });
 
       const posBtn = document.createElement("button");
       posBtn.type = "button";
       posBtn.className = "btn btn-primary";
       posBtn.textContent = item.kind === "plan" ? d.taskReviewBtnApprovePlan : d.taskReviewBtnAccept;
       posBtn.addEventListener("click", () =>
-        void handleDecideTaskReview(item.task_id, positiveAction, noteInput.value, pinInput ? pinInput.value : null, card),
+        void handleDecideTaskReview(
+          item.task_id,
+          positiveAction,
+          noteInput.value,
+          pinInput ? pinInput.value : null,
+          reviewSeq,
+          card,
+        ),
       );
 
       actions.append(negBtn, posBtn);
       card.append(actions);
-      container.append(card);
+      orderedCards.push(card);
+    }
+
+    existingCards.forEach((el, key) => {
+      if (!nextKeys.has(key) && el.parentNode === container) {
+        container.removeChild(el);
+      }
+    });
+    for (let i = 0; i < orderedCards.length; i += 1) {
+      const card = orderedCards[i];
+      if (container.children[i] !== card) {
+        container.insertBefore(card, container.children[i] || null);
+      }
     }
   }
 
-  async function handleDecideTaskReview(taskId, action, message, pin, cardEl) {
+  async function handleDecideTaskReview(taskId, action, message, pin, expectedReviewSeq, cardEl) {
     const buttons = cardEl.querySelectorAll("button");
     buttons.forEach((b) => (b.disabled = true));
     try {
@@ -2110,6 +2174,7 @@
         action,
         message: message && message.trim() ? message.trim() : undefined,
         pin: pin || undefined,
+        expected_review_seq: expectedReviewSeq,
       });
       if (res.state) applyState(res.state);
       showToast(t().taskReviewToastDone);
@@ -2977,6 +3042,13 @@
       $("timed-banner").classList.add("hidden");
       $("schedule-alert-banner").classList.add("hidden");
       $("schedule-alert-banner").textContent = "";
+      $("task-review-section").classList.add("hidden");
+      $("task-review-list").textContent = "";
+      $("scheduled-list").textContent = "";
+      $("scheduled-emergency-btn").classList.add("hidden");
+      $("scheduled-emergency-btn").disabled = false;
+      emergencyStopping = false;
+      document.querySelectorAll('input[type="password"]').forEach((el) => { el.value = ""; });
       renderHandoffNotice();
       return;
     }

@@ -406,6 +406,9 @@ impl AgentTaskRuntime {
             terminal_reason,
             archived: false,
             archived_at: None,
+            require_human_confirmation: false,
+            active_review_seq: 0,
+            unclaimed_alerted_at: None,
             created_at: now.clone(),
             updated_at: now.clone(),
         };

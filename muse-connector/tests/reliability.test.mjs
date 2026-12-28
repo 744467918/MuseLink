@@ -3204,6 +3204,7 @@ test("v0.8.0 Phase 3: remote approval console renders quiet 5-min alert bar, rea
     pending_task_reviews: [
       {
         task_id: "tsk_rev_1",
+        review_seq: 42,
         kind: "plan",
         title: "Refactor auth helper",
         root: "work",
@@ -3221,22 +3222,37 @@ test("v0.8.0 Phase 3: remote approval console renders quiet 5-min alert bar, rea
     ],
   });
 
-  // 1. Quiet 5-min alert bar & skip-once.
+  // 1. Quiet 5-min alert bar & skip-once carries expected_start_at_ms (P1-05).
   await page.locator("#schedule-alert-banner").getByText("即将按预约自动放行 · 夜间队列").waitFor();
   await page.locator("#schedule-alert-banner").getByRole("button", { name: "跳过本次" }).click();
   await page.waitForFunction(() =>
     window.calls.some((c) => c.command === "/approval/api/scheduled-grants/sch_night_1/skip-next"),
   );
+  const skipCall = (await calls()).find(
+    (c) => c.command === "/approval/api/scheduled-grants/sch_night_1/skip-next",
+  );
+  assert.equal(skipCall.args.expected_start_at_ms, now + 180000);
 
-  // 2. Read-only schedules card & PIN-free emergency stop.
+  // 2. Read-only schedules card & repeated PIN-free emergency stop on same page (P1-04).
   await page.locator("#scheduled-section").getByText("夜间队列").waitFor();
   await page.locator("#scheduled-emergency-btn").click();
   await page.waitForFunction(() =>
-    window.calls.some((c) => c.command === "/approval/api/scheduled-grants/emergency-stop"),
+    window.calls.filter((c) => c.command === "/approval/api/scheduled-grants/emergency-stop").length === 1,
+  );
+  await page.waitForFunction(() => !document.getElementById("scheduled-emergency-btn").disabled);
+  await page.locator("#scheduled-emergency-btn").click();
+  await page.waitForFunction(() =>
+    window.calls.filter((c) => c.command === "/approval/api/scheduled-grants/emergency-stop").length === 2,
   );
 
-  // 3. Collaboration plan review card & approve_plan action.
+  // 3. Collaboration plan review card: empty reject is blocked client-side (P2-01),
+  //    approve_plan sends expected_review_seq (P0-03).
   await page.locator("#task-review-section").getByText("Refactor auth helper").waitFor();
+  await page.locator("#task-review-section").getByRole("button", { name: "打回计划" }).click();
+  assert.equal(
+    (await calls()).filter((c) => c.command === "/approval/api/task-reviews/tsk_rev_1/decide").length,
+    0,
+  );
   await page.locator("#task-review-section").getByRole("button", { name: "批准计划" }).click();
   await page.waitForFunction(() =>
     window.calls.some((c) => c.command === "/approval/api/task-reviews/tsk_rev_1/decide"),
@@ -3245,6 +3261,7 @@ test("v0.8.0 Phase 3: remote approval console renders quiet 5-min alert bar, rea
     (c) => c.command === "/approval/api/task-reviews/tsk_rev_1/decide",
   );
   assert.equal(reviewCall.args.action, "approve_plan");
+  assert.equal(reviewCall.args.expected_review_seq, 42);
 });
 
 test("v0.8.0 Phase 4: settings health poll interval selector saves chosen interval", async t => {
@@ -3353,4 +3370,133 @@ test("v0.8.0 Phase 4: tasks sidebar and detail surface queued_unclaimed_timeout 
     taskDetails: { tsk_stale_q1: staleQueuedTask },
   });
   await page.getByText("任务已排队超过 3 分钟仍无人认领，请检查目标工具是否在线，或手动复制指令交由本机 Agent 认领。").waitFor();
+});
+
+test("v0.8.0 Phase 5 QA: health poll defaults to 15s when unset, failed mesh audit avoids green check, hook filter rejects comma-only", async t => {
+  // 1. P1-12: unset health_poll_interval_sec shows 15s default.
+  const { page: settingsPage } = await setup(t, false, {
+    view: "settings",
+    language: "zh-CN",
+    desktop: {
+      exec_enabled: true,
+      health_poll_interval_sec: null,
+      provider: { kind: "tailscale", tunnel_id: "", hostname: "", https_port: 443 },
+    },
+  });
+  await settingsPage.locator("#health-poll-interval").getByText("15 秒（默认）").waitFor();
+
+  // 2. P1-13: failed port scan coverage shows warning instead of green all-clear.
+  const { page: connPage } = await setup(t, false, {
+    view: "connection",
+    language: "zh-CN",
+    platform: "windows",
+    desktop: {
+      exec_enabled: true,
+      provider: { kind: "tailscale_serve", tunnel_id: "", hostname: "", https_port: 443 },
+    },
+    mesh_audit_report: {
+      platform: "windows",
+      checked_at: "2026-12-28T00:00:00Z",
+      severity: "info",
+      tailscale_installed: true,
+      tailscale_running: true,
+      exposure_mode: "tailscale_serve",
+      peer_count: 1,
+      port_scan_coverage: "failed",
+      health_warnings: ["部分只读检查未能完成，请稍后重试。"],
+      risky_ports: [],
+      hints: [],
+    },
+  });
+  await connPage.getByRole("button", { name: "一键只读自查" }).click();
+  const auditDialog = connPage.getByRole("dialog");
+  await auditDialog.getByText("未能读取本机监听端口列表，无法确认端口暴露情况，请稍后重试。").waitFor();
+  assert.equal(await auditDialog.getByText("未发现暴露在非回环地址的高风险共享或远程端口").count(), 0);
+
+  // 3. P2-05: comma-only filter blocks save on enqueue hooks dialog.
+  const { page: hookPage, calls: hookCalls } = await setup(t, false, {
+    view: "connect",
+    language: "zh-CN",
+    remote_approval: { enabled: false, mode: "remote_preferred", has_pin: false, active_clients: 0, devices: [] },
+    cli_runner: { detected_tools: [], auto_run_enabled: false, permission_mode: "workspace_auto", runs: [] },
+    agent_tasks: {
+      enabled: true,
+      mcp_running: true,
+      mcp_port: 18796,
+      mcp_endpoint: "http://127.0.0.1:18796/mcp",
+      mcp_token_hint: "mcp_...fake",
+      default_workspace_mode: "managed_worktree",
+      spaces: [],
+      pending_approvals: [],
+      active_count: 0,
+      mcp_clients: [],
+      discovered_mcp_clients: [],
+    },
+  });
+  const hookCard = hookPage.locator('[data-slot="enqueue-hooks-card"]');
+  await hookCard.getByRole("button", { name: "添加规则" }).click();
+  const hDialog = hookPage.getByRole("dialog");
+  await hDialog.locator("#enqueue-hook-label").fill("Comma test");
+  await hDialog.locator("#enqueue-hook-url").fill("http://127.0.0.1:8787/hook");
+  await hDialog.locator("#enqueue-hook-spaces").fill(" , ， ");
+  await hDialog.getByRole("button", { name: "保存规则" }).click();
+  await hDialog.getByText("限定空间 ID 包含无效分隔符；若需匹配全部空间请留空。").waitFor();
+  assert.equal((await hookCalls()).filter((c) => c.command === "save_enqueue_hooks_config").length, 0);
+});
+
+test("v0.8.0 Phase 5 QA: scheduled grant dialog preserves 0.5h precision and resists background poll resets", async t => {
+  const pausedHalfHourRule = {
+    id: "sch_half_1",
+    label: "30m window",
+    token_id: "tok_a",
+    tier: "sandbox",
+    pattern: { kind: "recurring", weekdays: [1, 2, 3, 4, 5], start_minute_of_day: 60, duration_sec: 1800 },
+    status: "paused_user",
+    skip_next_start_ms: null,
+    mute_pre_alert: false,
+    idle_windows_count: 0,
+    idle_since_ms: null,
+    last_activated_at_ms: null,
+    last_skipped_reason: null,
+    created_at_ms: 1700000000000,
+    updated_at_ms: 1700000001234,
+  };
+  const { page, calls } = await setup(t, false, {
+    language: "zh-CN",
+    desktop: { exec_enabled: true, provider: { kind: "tailscale_serve", tunnel_id: "", hostname: "", https_port: 443 } },
+    tokens: [
+      { id: "tok_a", note: "Alpha", enabled: true, effective_exec: true, effective_read: true, effective_write: true, effective_search: true, token_hint: "mfa_...a", grant_version: "gv1" },
+    ],
+    scheduled_grants: {
+      rules: [pausedHalfHourRule],
+      upcoming_alerts: [],
+      tampered_alert: null,
+      storage_backend: "windows_dpapi",
+    },
+  });
+  await page.getByRole("button", { name: "编辑" }).click();
+  const dialog = page.getByRole("dialog");
+  // P1-07: 1800s displays as 0.5, not rounded to 1.
+  assert.equal(await dialog.locator("#sched-duration-hours").inputValue(), "0.5");
+  await dialog.getByText("此规则当前处于暂停状态；保存修改不会自动恢复启用，需在列表手动点「启用」。").waitFor();
+
+  // Edit label, then simulate a background snapshot poll with fresh tokens array reference (P1-06).
+  await dialog.locator("#sched-label").fill("30m renamed");
+  await page.evaluate(() => {
+    window.renderQA({
+      tokens: [
+        { id: "tok_a", note: "Alpha", enabled: true, effective_exec: true, effective_read: true, effective_write: true, effective_search: true, token_hint: "mfa_...a", grant_version: "gv2" },
+      ],
+    });
+  });
+  // Input must NOT be clobbered!
+  assert.equal(await dialog.locator("#sched-label").inputValue(), "30m renamed");
+  assert.equal(await dialog.locator("#sched-duration-hours").inputValue(), "0.5");
+
+  await dialog.getByRole("button", { name: "保存修改" }).click();
+  await page.waitForFunction(() => window.calls.some((c) => c.command === "upsert_scheduled_grant"));
+  const upsert = (await calls()).find((c) => c.command === "upsert_scheduled_grant");
+  assert.equal(upsert.args.input.pattern.duration_sec, 1800);
+  assert.equal(upsert.args.input.expected_updated_at_ms, 1700000001234);
+  assert.equal(upsert.args.input.label, "30m renamed");
 });

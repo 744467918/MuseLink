@@ -957,9 +957,12 @@ async fn set_scheduled_grant_status(
 #[tauri::command]
 async fn skip_next_scheduled_grant(
     rule_id: String,
+    expected_start_at_ms: Option<i64>,
     state: tauri::State<'_, Services>,
 ) -> Result<core::scheduled_grants::ScheduledGrantView, String> {
-    state.skip_next_scheduled_grant(rule_id).await
+    state
+        .skip_next_scheduled_grant(rule_id, expected_start_at_ms)
+        .await
 }
 #[tauri::command]
 async fn delete_scheduled_grant(

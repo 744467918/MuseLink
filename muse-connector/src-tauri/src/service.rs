@@ -757,8 +757,11 @@ impl ServiceController {
     pub(crate) async fn skip_next_scheduled_grant(
         &self,
         rule_id: String,
+        expected_start_at_ms: Option<i64>,
     ) -> Result<ScheduledGrantView, String> {
-        self.schedules().skip_next(rule_id).await
+        self.schedules()
+            .skip_next(rule_id, expected_start_at_ms)
+            .await
     }
     pub(crate) async fn delete_scheduled_grant(&self, rule_id: String) -> Result<bool, String> {
         self.schedules().delete(rule_id).await
@@ -4248,7 +4251,8 @@ impl ServiceController {
         let mut remaining_slots = MAX_CONCURRENT_AUTO_RUNS.saturating_sub(active_now);
         let mut resume_tools: std::collections::HashMap<String, LocalCliTool> =
             std::collections::HashMap::new();
-        for (resume_id, persisted_tool) in self.agent_tasks.list_managed_auto_continue_candidates()
+        for (resume_id, persisted_tool, persisted_clean_exit) in
+            self.agent_tasks.list_managed_auto_continue_candidates()
         {
             if remaining_slots == 0 {
                 break;
@@ -4256,6 +4260,10 @@ impl ServiceController {
             let Some(mem_tool) = self.cli_runner.can_auto_continue(&resume_id) else {
                 continue;
             };
+            // After restart (no in-memory run record), require persisted clean-exit evidence for this generation.
+            if mem_tool.is_none() && !persisted_clean_exit {
+                continue;
+            }
             let Some(preferred) = mem_tool
                 .or_else(|| persisted_tool.as_deref().and_then(LocalCliTool::from_key))
                 .or(desktop.agent_task_auto_run_tool)
@@ -5523,9 +5531,9 @@ impl ServiceController {
 
     pub async fn shutdown(&self) {
         self.exiting.store(true, Ordering::Release);
+        self.schedules().connection(false);
         self.enqueue_hooks.cancel();
         self.enqueue_hooks.drain().await;
-        self.schedules().connection(false);
         self.connection_switch
             .abort_pending("service shutting down");
         self.stop_local_mcp().await;
@@ -5562,8 +5570,6 @@ impl ServiceController {
     }
     pub async fn suspend_for_update(&self) -> Result<(), String> {
         self.maintenance.store(true, Ordering::Release);
-        self.enqueue_hooks.cancel();
-        self.enqueue_hooks.drain().await;
         self.schedules().connection(false);
         self.exec.revoke_timed_grants(
             TimedRevokeTarget::All,
@@ -5571,6 +5577,8 @@ impl ServiceController {
             false,
             ApprovalActor::LocalDesktop,
         );
+        self.enqueue_hooks.cancel();
+        self.enqueue_hooks.drain().await;
         self.connection_switch.abort_pending("suspended for update");
         self.stop_local_mcp().await;
         {
@@ -8419,6 +8427,7 @@ mod tests {
                     duration_sec: 600,
                 },
                 mute_pre_alert: false,
+                expected_updated_at_ms: None,
             })
             .await
             .unwrap();

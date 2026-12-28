@@ -1037,6 +1037,14 @@ export default function TasksPage({
     message?: string,
     selectedOptionIndex?: number,
   ) => {
+    const isReviewAction =
+      action === "approve_plan" ||
+      action === "reject_plan" ||
+      action === "accept" ||
+      action === "request_revision";
+    const expectedReviewSeq = isReviewAction
+      ? (allTasks.find((item) => item.task_id === taskId)?.active_review_seq ?? null)
+      : null;
     void bridge
       .run(
         t("正在提交任务操作"),
@@ -1049,6 +1057,7 @@ export default function TasksPage({
             failed_criteria: [],
             selected_option_index:
               typeof selectedOptionIndex === "number" ? selectedOptionIndex : null,
+            expected_review_seq: expectedReviewSeq,
           },
         },
         action === "evaluate_advice" ? t("已转交执行 Agent 核实") : t("已更新任务状态"),

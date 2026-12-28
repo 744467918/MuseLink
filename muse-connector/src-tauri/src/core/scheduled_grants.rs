@@ -338,6 +338,9 @@ impl SchedulePattern {
         }
     }
     fn next(&self, after: i64) -> Option<i64> {
+        self.next_with_tz(after, &Local)
+    }
+    fn next_with_tz<Tz: chrono::TimeZone>(&self, after: i64, tz: &Tz) -> Option<i64> {
         match self {
             Self::Once { start_at_ms, .. } => (*start_at_ms > after).then_some(*start_at_ms),
             Self::Recurring {
@@ -345,7 +348,7 @@ impl SchedulePattern {
                 start_minute_of_day,
                 ..
             } => {
-                let date = Local.timestamp_millis_opt(after).single()?.date_naive();
+                let date = tz.timestamp_millis_opt(after).single()?.date_naive();
                 // A missing local time costs at most one weekly occurrence.
                 (0..=14).find_map(|offset| {
                     let day = date.checked_add_days(chrono::Days::new(offset))?;
@@ -354,7 +357,7 @@ impl SchedulePattern {
                     }
                     let minute = u32::from(*start_minute_of_day);
                     let naive = day.and_hms_opt(minute / 60, minute % 60, 0)?;
-                    let start = Local
+                    let start = tz
                         .from_local_datetime(&naive)
                         .earliest()?
                         .timestamp_millis();
@@ -375,6 +378,8 @@ pub struct ScheduledGrantDraft {
     pub pattern: SchedulePattern,
     #[serde(default)]
     pub mute_pre_alert: bool,
+    #[serde(default)]
+    pub expected_updated_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -575,6 +580,77 @@ fn validate(rules: &[Rule]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn exceeds_full_daily_limit_spans(mut spans: Vec<(i64, i64)>) -> bool {
+    spans.retain(|(a, b)| b > a);
+    spans.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::new();
+    for (a, b) in spans {
+        if let Some(last) = merged.last_mut().filter(|s| s.1 >= a) {
+            last.1 = last.1.max(b);
+        } else {
+            merged.push((a, b));
+        }
+    }
+    // Sliding coverage is piecewise linear. A maximum touches a left
+    // endpoint at its start or a right endpoint at its end.
+    for left in merged.iter().flat_map(|&(a, b)| [a, b - DAY]) {
+        let total: i64 = merged
+            .iter()
+            .map(|&(a, b)| (b.min(left + DAY) - a.max(left)).max(0))
+            .sum();
+        if total > DAY / 2 {
+            return true;
+        }
+    }
+    false
+}
+
+fn exceeds_full_daily_limit_at<Tz: chrono::TimeZone>(
+    rules: &[Rule],
+    recent_full: &[(String, i64, i64)],
+    token_id: &str,
+    start_ms: i64,
+    duration_sec: u64,
+    tz: &Tz,
+) -> bool {
+    let duration_ms = duration_sec as i64 * 1000;
+    let lo = start_ms - DAY;
+    let hi = start_ms + duration_ms + DAY;
+    let mut spans = vec![(start_ms, start_ms + duration_ms)];
+    for (tok, a, b) in recent_full {
+        if tok == token_id && *b > lo && *a < hi {
+            spans.push(((*a).max(lo), (*b).min(hi)));
+        }
+    }
+    for rule in rules {
+        let v = &rule.view;
+        if v.tier != TimedGrantTier::Full || v.token_id != token_id {
+            continue;
+        }
+        let len = v.pattern.duration() as i64 * 1000;
+        let mut cursor = lo - len;
+        while let Some(inst) = v.pattern.next_with_tz(cursor, tz).filter(|t| *t < hi) {
+            cursor = inst;
+            let end = inst + len;
+            if end <= lo {
+                continue;
+            }
+            if inst < start_ms {
+                // Only count past instances that could actually have activated (post-creation and observed).
+                if inst >= v.created_at_ms
+                    && v.last_activated_at_ms.is_some_and(|last| last == inst)
+                {
+                    spans.push((inst.max(lo), end.min(hi)));
+                }
+            } else if v.status == ScheduleRuleStatus::Enabled && v.skip_next_start_ms != Some(inst)
+            {
+                spans.push((inst.max(lo), end.min(hi)));
+            }
+        }
+    }
+    exceeds_full_daily_limit_spans(spans)
 }
 
 type Anchor = Box<dyn Fn(u64) -> bool + Send>;
@@ -843,6 +919,7 @@ impl ScheduledGrantRuntime {
     pub(crate) async fn skip_next(
         &self,
         id: String,
+        expected_start_at_ms: Option<i64>,
     ) -> std::result::Result<ScheduledGrantView, String> {
         self.request(move |e, rt| {
             let mut rules = e.editable()?;
@@ -852,6 +929,11 @@ impl ScheduledGrantRuntime {
                 return Err("schedule_paused");
             }
             let start = v.pattern.next(now).ok_or("schedule_no_future")?;
+            if let Some(expected) = expected_start_at_ms
+                && (expected <= now || start != expected)
+            {
+                return Err("schedule_window_started");
+            }
             v.skip_next_start_ms = Some(start);
             v.updated_at_ms = now;
             let view = v.clone();
@@ -916,6 +998,7 @@ struct Engine {
     error: Option<String>,
     next: HashMap<String, i64>,
     alerted: HashSet<(String, i64)>,
+    recent_full_activations: Vec<(String, i64, i64)>,
     last: (Instant, i64),
 }
 
@@ -930,6 +1013,7 @@ impl Engine {
             error: None,
             next: HashMap::new(),
             alerted: HashSet::new(),
+            recent_full_activations: Vec::new(),
             last: (Instant::now(), now),
         };
         match loaded {
@@ -1036,21 +1120,72 @@ impl Engine {
             weekdays.sort_unstable();
             weekdays.dedup();
         }
-        let (id, created_at_ms) = match input.id {
-            Some(id) => {
-                let old = find(&mut rules, &id)?.view.created_at_ms;
-                rules.retain(|r| r.view.id != id);
-                (id, old)
+        if let Some(id) = input.id {
+            let existing = find(&mut rules, &id)?;
+            if let Some(expected) = input.expected_updated_at_ms
+                && existing.view.updated_at_ms != expected
+            {
+                return Err("schedule_conflict");
             }
-            None => (format!("sch_{}", &token::generate()[..22]), now),
-        };
+            let scope_or_schedule_changed = existing.view.token_id != input.token_id
+                || existing.view.tier != input.tier
+                || existing.view.pattern != input.pattern;
+            if !scope_or_schedule_changed {
+                // Metadata-only edit preserves status, scope fingerprint, skip state and idle counters.
+                existing.view.label = input.label;
+                existing.view.mute_pre_alert = input.mute_pre_alert;
+                existing.view.updated_at_ms = now;
+                let view = existing.view.clone();
+                validate(&rules)?;
+                self.commit(rt, rules, false)?;
+                return Ok(view);
+            }
+            let was_enabled = existing.view.status == ScheduleRuleStatus::Enabled;
+            if was_enabled {
+                existing.expected_scope_fingerprint = rt
+                    .exec
+                    .schedule_scope(&input.token_id)
+                    .ok_or("schedule_scope_unavailable")?;
+            }
+            let pattern_or_token_changed =
+                existing.view.pattern != input.pattern || existing.view.token_id != input.token_id;
+            existing.view.label = input.label;
+            existing.view.token_id = input.token_id;
+            existing.view.tier = input.tier;
+            existing.view.pattern = input.pattern;
+            existing.view.mute_pre_alert = input.mute_pre_alert;
+            existing.view.updated_at_ms = now;
+            if pattern_or_token_changed {
+                existing.view.skip_next_start_ms = None;
+            }
+            // Never implicitly re-enable paused or completed rules on edit; user must explicitly enable.
+            let view = existing.view.clone();
+            validate(&rules)?;
+            let next_start = if was_enabled {
+                Some(view.pattern.next(now).ok_or("schedule_no_future")?)
+            } else {
+                None
+            };
+            if was_enabled {
+                rt.exec.revoke_scheduled(Some(&view.id), false);
+            }
+            self.commit(rt, rules, false)?;
+            if let Some(start) = next_start {
+                self.next.insert(view.id.clone(), start);
+            } else {
+                self.next.remove(&view.id);
+            }
+            return Ok(view);
+        }
+
+        let id = format!("sch_{}", &token::generate()[..22]);
         let expected_scope_fingerprint = rt
             .exec
             .schedule_scope(&input.token_id)
             .ok_or("schedule_scope_unavailable")?;
         let view = ScheduledGrantView {
             id,
-            created_at_ms,
+            created_at_ms: now,
             updated_at_ms: now,
             label: input.label,
             token_id: input.token_id,
@@ -1070,7 +1205,6 @@ impl Engine {
         });
         validate(&rules)?;
         let start = view.pattern.next(now).ok_or("schedule_no_future")?;
-        rt.exec.revoke_scheduled(Some(&view.id), false);
         self.commit(rt, rules, false)?;
         self.next.insert(view.id.clone(), start);
         Ok(view)
@@ -1190,6 +1324,9 @@ impl Engine {
                 return;
             }
             let mut rules = self.rules.clone();
+            self.recent_full_activations
+                .retain(|(_, _, end)| *end > now - DAY * 2);
+            let snapshot_rules = rules.clone();
             for r in &mut rules {
                 let v = &mut r.view;
                 let Some(start) = self.next.get(&v.id).copied().filter(|s| *s <= now) else {
@@ -1208,6 +1345,17 @@ impl Engine {
                     Err("offline")
                 } else if skipped {
                     Err("skip_next")
+                } else if v.tier == TimedGrantTier::Full
+                    && exceeds_full_daily_limit_at(
+                        &snapshot_rules,
+                        &self.recent_full_activations,
+                        &v.token_id,
+                        start,
+                        v.pattern.duration(),
+                        &Local,
+                    )
+                {
+                    Err("full_daily_limit")
                 } else {
                     rt.exec.activate_scheduled_grant(
                         &v.id,
@@ -1223,6 +1371,13 @@ impl Engine {
                     Ok(()) => {
                         v.last_activated_at_ms = Some(start);
                         v.last_skipped_reason = None;
+                        if v.tier == TimedGrantTier::Full {
+                            self.recent_full_activations.push((
+                                v.token_id.clone(),
+                                start,
+                                start + v.pattern.duration() as i64 * 1000,
+                            ));
+                        }
                         rt.exec
                             .schedule_audit(&format!("activated {}", v.id), false);
                     }
@@ -1358,6 +1513,7 @@ mod tests {
             tier,
             pattern,
             mute_pre_alert: false,
+            expected_updated_at_ms: None,
         }
     }
     fn once(start: i64, seconds: u64) -> SchedulePattern {
@@ -1742,7 +1898,7 @@ mod tests {
         f.rt.status(view.id.clone(), true).await.unwrap();
         assert_eq!(sent.load(Ordering::Relaxed), 1);
         let start =
-            f.rt.skip_next(view.id.clone())
+            f.rt.skip_next(view.id.clone(), None)
                 .await
                 .unwrap()
                 .skip_next_start_ms
@@ -2114,5 +2270,252 @@ mod tests {
         assert!(f.rt.exec.active_timed_grants().is_empty());
         assert!(f.rt.status(v.id, true).await.is_err());
         assert_eq!(fs::read(f.path()).unwrap(), damaged);
+    }
+
+    #[tokio::test]
+    async fn phase5_p0_01_edit_preserves_pause_skip_idle_and_rejects_stale_submit() {
+        let f = Fixture::new();
+        let pattern = recurring(&[1, 2, 3, 4, 5], 60, 1800);
+        let created = f.add(Full, pattern.clone()).await;
+        // Skip next window on enabled rule, then edit label only -> must keep skip_next_start_ms.
+        let skipped = f.rt.skip_next(created.id.clone(), None).await.unwrap();
+        assert!(skipped.skip_next_start_ms.is_some());
+        let renamed =
+            f.rt.upsert(ScheduledGrantDraft {
+                id: Some(created.id.clone()),
+                label: Some("renamed-only".into()),
+                token_id: f.id.clone(),
+                tier: Full,
+                pattern: pattern.clone(),
+                mute_pre_alert: true,
+                expected_updated_at_ms: Some(skipped.updated_at_ms),
+            })
+            .await
+            .unwrap();
+        assert_eq!(renamed.status, Enabled);
+        assert_eq!(renamed.skip_next_start_ms, skipped.skip_next_start_ms);
+        assert_eq!(renamed.label.as_deref(), Some("renamed-only"));
+
+        // Emergency stop from phone while desktop edit dialog holds an older updated_at_ms.
+        let stale_ts = renamed.updated_at_ms;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        f.rt.emergency_stop(false).await.unwrap();
+        let paused = f.rt.snapshot().rules[0].clone();
+        assert_eq!(paused.status, PausedUser);
+        let err =
+            f.rt.upsert(ScheduledGrantDraft {
+                id: Some(created.id.clone()),
+                label: Some("stale-edit".into()),
+                token_id: f.id.clone(),
+                tier: Full,
+                pattern: pattern.clone(),
+                mute_pre_alert: false,
+                expected_updated_at_ms: Some(stale_ts),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err, "schedule_conflict");
+        assert_eq!(f.rt.snapshot().rules[0].status, PausedUser);
+
+        // Fresh edit on paused rule (metadata or schedule change) must stay PausedUser.
+        let edited_paused =
+            f.rt.upsert(ScheduledGrantDraft {
+                id: Some(created.id.clone()),
+                label: Some("paused-still".into()),
+                token_id: f.id.clone(),
+                tier: Full,
+                pattern: recurring(&[1, 3, 5], 120, 1800),
+                mute_pre_alert: false,
+                expected_updated_at_ms: Some(paused.updated_at_ms),
+            })
+            .await
+            .unwrap();
+        assert_eq!(edited_paused.status, PausedUser);
+    }
+
+    #[test]
+    fn phase5_p0_02_dst_spring_forward_blocks_24h_full_exceed() {
+        use chrono::{FixedOffset, MappedLocalTime, NaiveDate, NaiveDateTime, TimeZone};
+        // Synthetic timezone that springs forward from UTC+0 to UTC+1 on 2026-03-29 02:00,
+        // and falls back from UTC+1 to UTC+0 on 2026-10-25 02:00.
+        #[derive(Clone, Copy)]
+        struct DstTz;
+        impl DstTz {
+            fn spring_utc() -> NaiveDateTime {
+                NaiveDate::from_ymd_opt(2026, 3, 29)
+                    .unwrap()
+                    .and_hms_opt(2, 0, 0)
+                    .unwrap()
+            }
+            fn fall_utc() -> NaiveDateTime {
+                NaiveDate::from_ymd_opt(2026, 10, 25)
+                    .unwrap()
+                    .and_hms_opt(1, 0, 0)
+                    .unwrap()
+            }
+        }
+        impl TimeZone for DstTz {
+            type Offset = FixedOffset;
+            fn from_offset(offset: &Self::Offset) -> Self {
+                let _ = offset;
+                DstTz
+            }
+            fn offset_from_local_date(&self, local: &NaiveDate) -> MappedLocalTime<Self::Offset> {
+                self.offset_from_local_datetime(&local.and_hms_opt(0, 0, 0).unwrap())
+            }
+            fn offset_from_local_datetime(
+                &self,
+                local: &NaiveDateTime,
+            ) -> MappedLocalTime<Self::Offset> {
+                let spring = Self::spring_utc();
+                let fall_start = NaiveDate::from_ymd_opt(2026, 10, 25)
+                    .unwrap()
+                    .and_hms_opt(1, 0, 0)
+                    .unwrap();
+                let fall_end = NaiveDate::from_ymd_opt(2026, 10, 25)
+                    .unwrap()
+                    .and_hms_opt(2, 0, 0)
+                    .unwrap();
+                if *local >= spring && *local < spring + chrono::Duration::hours(1) {
+                    MappedLocalTime::None
+                } else if *local >= fall_start && *local < fall_end {
+                    MappedLocalTime::Ambiguous(
+                        FixedOffset::east_opt(3600).unwrap(),
+                        FixedOffset::east_opt(0).unwrap(),
+                    )
+                } else if *local >= spring + chrono::Duration::hours(1) && *local < fall_start {
+                    MappedLocalTime::Single(FixedOffset::east_opt(3600).unwrap())
+                } else {
+                    MappedLocalTime::Single(FixedOffset::east_opt(0).unwrap())
+                }
+            }
+            fn offset_from_utc_date(&self, utc: &NaiveDate) -> Self::Offset {
+                self.offset_from_utc_datetime(&utc.and_hms_opt(0, 0, 0).unwrap())
+            }
+            fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> Self::Offset {
+                if *utc >= Self::spring_utc() && *utc < Self::fall_utc() {
+                    FixedOffset::east_opt(3600).unwrap()
+                } else {
+                    FixedOffset::east_opt(0).unwrap()
+                }
+            }
+        }
+
+        let pattern = recurring(&[1, 2, 3, 4, 5, 6, 7], 240, 43200); // daily 04:00 for 12h
+        let sat_start = DstTz
+            .from_local_datetime(
+                &NaiveDate::from_ymd_opt(2026, 3, 28)
+                    .unwrap()
+                    .and_hms_opt(4, 0, 0)
+                    .unwrap(),
+            )
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let sun_start = DstTz
+            .from_local_datetime(
+                &NaiveDate::from_ymd_opt(2026, 3, 29)
+                    .unwrap()
+                    .and_hms_opt(4, 0, 0)
+                    .unwrap(),
+            )
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(sun_start - sat_start, 23 * 3600 * 1000);
+
+        let rule = Rule {
+            view: ScheduledGrantView {
+                id: "sch_dst_test".into(),
+                label: None,
+                token_id: "tok1".into(),
+                tier: Full,
+                pattern: pattern.clone(),
+                status: Enabled,
+                skip_next_start_ms: None,
+                mute_pre_alert: false,
+                idle_windows_count: 0,
+                idle_since_ms: None,
+                last_activated_at_ms: Some(sat_start),
+                last_skipped_reason: None,
+                created_at_ms: sat_start - DAY,
+                updated_at_ms: sat_start,
+            },
+            expected_scope_fingerprint: "fp".into(),
+        };
+        // Spring forward: Sat 04:00 (12h) + Sun 04:00 (23h later, 12h) => 13h in 24h -> must block!
+        assert!(exceeds_full_daily_limit_at(
+            std::slice::from_ref(&rule),
+            &[],
+            "tok1",
+            sun_start,
+            43200,
+            &DstTz,
+        ));
+        // Fall back (25h gap) -> must allow!
+        let fall_sat = DstTz
+            .from_local_datetime(
+                &NaiveDate::from_ymd_opt(2026, 10, 24)
+                    .unwrap()
+                    .and_hms_opt(4, 0, 0)
+                    .unwrap(),
+            )
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        let fall_sun = DstTz
+            .from_local_datetime(
+                &NaiveDate::from_ymd_opt(2026, 10, 25)
+                    .unwrap()
+                    .and_hms_opt(4, 0, 0)
+                    .unwrap(),
+            )
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(fall_sun - fall_sat, 25 * 3600 * 1000);
+        let mut fall_rule = rule.clone();
+        fall_rule.view.last_activated_at_ms = Some(fall_sat);
+        assert!(!exceeds_full_daily_limit_at(
+            &[fall_rule],
+            &[],
+            "tok1",
+            fall_sun,
+            43200,
+            &DstTz,
+        ));
+        // Non-DST (UTC fixed) -> 24h exact gap -> must allow!
+        let utc_rule = Rule {
+            view: ScheduledGrantView {
+                last_activated_at_ms: Some(sat_start),
+                ..rule.view
+            },
+            expected_scope_fingerprint: "fp".into(),
+        };
+        assert!(!exceeds_full_daily_limit_at(
+            &[utc_rule],
+            &[],
+            "tok1",
+            sat_start + DAY,
+            43200,
+            &chrono::Utc,
+        ));
+    }
+
+    #[tokio::test]
+    async fn phase5_p1_05_skip_next_expected_start_rejects_started_window() {
+        let f = Fixture::new();
+        let v = f
+            .add(Sandbox, recurring(&[1, 2, 3, 4, 5, 6, 7], 0, 3600))
+            .await;
+        // Expected start already in the past must return schedule_window_started and NOT skip the next window.
+        let past = now_ms() - 1000;
+        let err = f.rt.skip_next(v.id.clone(), Some(past)).await.unwrap_err();
+        assert_eq!(err, "schedule_window_started");
+        assert!(f.rt.snapshot().rules[0].skip_next_start_ms.is_none());
+        // Matching future start succeeds.
+        let exact = v.pattern.next(now_ms()).unwrap();
+        let skipped = f.rt.skip_next(v.id, Some(exact)).await.unwrap();
+        assert_eq!(skipped.skip_next_start_ms, Some(exact));
     }
 }

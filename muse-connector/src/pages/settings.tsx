@@ -179,7 +179,7 @@ export default function Settings({
                 <FieldDescription>{t("连接稳定在线时的后台状态检查周期（断线或异常时仍会自动快速退避重试）。")}</FieldDescription>
               </FieldContent>
               <Select
-                value={String(s.desktop.health_poll_interval_sec ?? 30)}
+                value={String(s.desktop.health_poll_interval_sec ?? 15)}
                 disabled={!!busy}
                 onValueChange={value => void run(t("正在保存状态检查间隔"), "set_health_poll_interval", { intervalSec: Number(value) }, t("状态检查间隔已保存"))}
               >
@@ -187,8 +187,8 @@ export default function Settings({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="15">{t("15 秒")}</SelectItem>
-                  <SelectItem value="30">{t("30 秒（默认）")}</SelectItem>
+                  <SelectItem value="15">{t("15 秒（默认）")}</SelectItem>
+                  <SelectItem value="30">{t("30 秒")}</SelectItem>
                   <SelectItem value="60">{t("60 秒")}</SelectItem>
                   <SelectItem value="120">{t("120 秒")}</SelectItem>
                 </SelectContent>

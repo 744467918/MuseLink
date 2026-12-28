@@ -350,6 +350,7 @@ export interface MeshAuditCommandHint {
   description: string;
   command: string;
 }
+export type PortScanCoverage = "complete" | "partial" | "failed";
 export interface MeshAuditReport {
   platform: string;
   checked_at: string;
@@ -358,6 +359,7 @@ export interface MeshAuditReport {
   tailscale_running: boolean;
   exposure_mode: string;
   peer_count: number;
+  port_scan_coverage?: PortScanCoverage;
   health_warnings: string[];
   risky_ports: MeshAuditPortFinding[];
   hints: MeshAuditCommandHint[];
@@ -651,6 +653,7 @@ export interface TaskDetailView {
   to?: TaskEndpoint;
   messages?: TaskMessage[];
   last_change_seq?: number;
+  active_review_seq?: number;
   muse_ack_note?: string | null;
   muse_acked_at?: string | null;
   muse_result?: MuseResult | null;
@@ -793,6 +796,7 @@ export interface ScheduledGrantDraft {
   tier: TimedGrantTier;
   pattern: SchedulePattern;
   mute_pre_alert: boolean;
+  expected_updated_at_ms?: number | null;
 }
 export interface ScheduledGrantView {
   id: string;

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Clock } from "lucide-react";
 import { toast } from "sonner";
 import { useLanguage } from "@/lib/i18n";
@@ -60,6 +60,11 @@ function msToDatetimeLocal(ms: number): string {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
+function formatDurationHours(durationSec: number): string {
+  const hours = durationSec / 3600;
+  return String(Number(hours.toFixed(2)));
+}
+
 export function describeScheduleError(code: string, t: ReturnType<typeof useLanguage>["t"]): string {
   switch (code.trim()) {
     case "schedule_limit":
@@ -84,6 +89,10 @@ export function describeScheduleError(code: string, t: ReturnType<typeof useLang
       return t("该规则已暂停，无需跳过下一次。");
     case "schedule_not_found":
       return t("未找到该预约规则，可能已被删除。");
+    case "schedule_conflict":
+      return t("预约规则已被其他操作修改或急停，请关闭弹窗核对最新状态后再编辑。");
+    case "schedule_window_started":
+      return t("该预约窗口已开始生效，无法再跳过本次，请直接暂停或撤销授权。");
     default:
       return code;
   }
@@ -117,8 +126,12 @@ export default function ScheduledGrantDialog({
   const [mutePreAlert, setMutePreAlert] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const lastInitKeyRef = useRef<string | null>(null);
+  const initialDurationSecRef = useRef<number | null>(null);
+  const initialDurationHoursRef = useRef<string | null>(null);
 
   const isEditing = Boolean(editingRule);
+  const isEditingPaused = Boolean(editingRule && editingRule.status !== "enabled");
   const isFull = tier === "full";
   const maxHours = isFull ? 12 : 24;
   const durationPresets = isFull ? FULL_DURATION_HOURS : SANDBOX_DURATION_HOURS;
@@ -131,29 +144,42 @@ export default function ScheduledGrantDialog({
         ? t("Tailscale Funnel（公网）")
         : t("Tailscale Serve（仅 Tailnet 内网）");
 
+  const initKey = open ? (editingRule ? `edit:${editingRule.id}` : "new") : null;
   useEffect(() => {
-    if (!open) return;
+    if (!initKey) {
+      lastInitKeyRef.current = null;
+      return;
+    }
+    if (lastInitKeyRef.current === initKey) {
+      // Never clobber in-progress user edits on background snapshot polls.
+      return;
+    }
+    lastInitKeyRef.current = initKey;
     setErrorMsg(null);
     if (editingRule) {
       setTokenId(editingRule.token_id);
       setTier(editingRule.tier);
       setLabel(editingRule.label ?? "");
       setMutePreAlert(editingRule.mute_pre_alert);
+      const exactHours = formatDurationHours(editingRule.pattern.duration_sec);
+      initialDurationSecRef.current = editingRule.pattern.duration_sec;
+      initialDurationHoursRef.current = exactHours;
+      setDurationHours(exactHours);
       if (editingRule.pattern.kind === "recurring") {
         setKind("recurring");
         setWeekdays([...editingRule.pattern.weekdays]);
         setTimeStr(minuteToTimeValue(editingRule.pattern.start_minute_of_day));
-        setDurationHours(String(Math.max(1, Math.round(editingRule.pattern.duration_sec / 3600))));
         setOnceDateStr(msToDatetimeLocal(Date.now() + 15 * 60 * 1000));
       } else {
         setKind("once");
         setOnceDateStr(msToDatetimeLocal(editingRule.pattern.start_at_ms));
-        setDurationHours(String(Math.max(1, Math.round(editingRule.pattern.duration_sec / 3600))));
         setWeekdays([1, 2, 3, 4, 5, 6, 7]);
         setTimeStr("00:00");
       }
       return;
     }
+    initialDurationSecRef.current = null;
+    initialDurationHoursRef.current = null;
     setTokenId(tokens[0]?.id ?? "");
     setTier("sandbox");
     setKind("recurring");
@@ -163,11 +189,22 @@ export default function ScheduledGrantDialog({
     setDurationHours("8");
     setLabel("");
     setMutePreAlert(false);
-  }, [open, editingRule, tokens]);
+  }, [initKey, editingRule, tokens]);
 
+  const tokenStillValid = Boolean(tokenId) && tokens.some((tok) => tok.id === tokenId);
+  const unchangedInitialDuration =
+    initialDurationSecRef.current !== null &&
+    initialDurationHoursRef.current !== null &&
+    durationHours === initialDurationHoursRef.current;
   const parsedHours = Number(durationHours);
-  const validHours = Number.isFinite(parsedHours) && parsedHours >= 0.5 && parsedHours <= maxHours;
-  const durationSec = validHours ? Math.round(parsedHours * 3600) : 0;
+  const validHours = unchangedInitialDuration
+    ? initialDurationSecRef.current! >= 60 && initialDurationSecRef.current! <= maxHours * 3600
+    : Number.isFinite(parsedHours) && parsedHours >= 0.5 && parsedHours <= maxHours;
+  const durationSec = unchangedInitialDuration
+    ? initialDurationSecRef.current!
+    : validHours
+      ? Math.round(parsedHours * 3600)
+      : 0;
 
   const toggleWeekday = (day: number) => {
     setWeekdays((prev) =>
@@ -200,14 +237,14 @@ export default function ScheduledGrantDialog({
   };
 
   const canSubmit = useMemo(() => {
-    if (!tokenId || !validHours || submitting) return false;
+    if (!tokenId || !tokenStillValid || !validHours || submitting) return false;
     if (label.trim().length > 48) return false;
     if (kind === "recurring") {
       return weekdays.length > 0 && timeValueToMinute(timeStr) !== null;
     }
     const ms = new Date(onceDateStr).getTime();
-    return Number.isFinite(ms) && ms > Date.now();
-  }, [tokenId, validHours, submitting, label, kind, weekdays, timeStr, onceDateStr]);
+    return Number.isFinite(ms) && (isEditingPaused || ms > Date.now());
+  }, [tokenId, tokenStillValid, validHours, submitting, label, kind, weekdays, timeStr, onceDateStr, isEditingPaused]);
 
   const handleSubmit = async () => {
     if (!canSubmit) return;
@@ -227,7 +264,7 @@ export default function ScheduledGrantDialog({
       };
     } else {
       const startMs = new Date(onceDateStr).getTime();
-      if (!Number.isFinite(startMs) || startMs <= Date.now()) {
+      if (!Number.isFinite(startMs) || (!isEditingPaused && startMs <= Date.now())) {
         setErrorMsg(t("预约开始时间必须晚于当前时间。"));
         return;
       }
@@ -245,6 +282,7 @@ export default function ScheduledGrantDialog({
       tier,
       pattern,
       mute_pre_alert: mutePreAlert,
+      expected_updated_at_ms: editingRule ? editingRule.updated_at_ms : null,
     };
     setSubmitting(true);
     try {
@@ -492,6 +530,18 @@ export default function ScheduledGrantDialog({
               <Switch checked={mutePreAlert} onCheckedChange={setMutePreAlert} />
             </label>
           </div>
+
+          {tokenId && !tokenStillValid ? (
+            <div role="alert" className="rounded-md border border-status-warning/40 bg-banner-sandbox-bg/25 px-3 py-2 text-caption text-status-warning">
+              {t("所选 Muse 令牌已失效或未开启命令执行权限，请重新选择可用令牌后再保存。")}
+            </div>
+          ) : null}
+
+          {isEditingPaused ? (
+            <div className="rounded-md border border-border bg-muted/40 px-3 py-2 text-caption text-muted-foreground">
+              {t("此规则当前处于暂停状态；保存修改不会自动恢复启用，需在列表手动点「启用」。")}
+            </div>
+          ) : null}
 
           {errorMsg ? (
             <div role="alert" className="rounded-md border border-status-error/40 bg-status-error/5 px-3 py-2 text-caption text-status-error">

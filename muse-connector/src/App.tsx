@@ -963,7 +963,10 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
                   void bridge.run(
                     t("正在跳过下一次预约"),
                     "skip_next_scheduled_grant",
-                    { ruleId: upcomingScheduleAlerts[0].rule_id },
+                    {
+                      ruleId: upcomingScheduleAlerts[0].rule_id,
+                      expectedStartAtMs: upcomingScheduleAlerts[0].start_at_ms,
+                    },
                     t("已跳过本次预约窗口"),
                   )
                 }

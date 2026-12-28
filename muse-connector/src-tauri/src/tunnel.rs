@@ -1669,6 +1669,14 @@ pub struct MeshAuditCommandHint {
     pub command: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PortScanCoverage {
+    Complete,
+    Partial,
+    Failed,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MeshAuditReport {
     pub platform: String,
@@ -1678,6 +1686,7 @@ pub struct MeshAuditReport {
     pub tailscale_running: bool,
     pub exposure_mode: String,
     pub peer_count: usize,
+    pub port_scan_coverage: PortScanCoverage,
     pub health_warnings: Vec<String>,
     pub risky_ports: Vec<MeshAuditPortFinding>,
     pub hints: Vec<MeshAuditCommandHint>,
@@ -1864,43 +1873,87 @@ pub fn evaluate_mesh_audit(
         tailscale_running: running,
         exposure_mode: exposure_mode.into(),
         peer_count,
+        port_scan_coverage: PortScanCoverage::Complete,
         health_warnings,
         risky_ports,
         hints,
     }
 }
 
-async fn mesh_listeners() -> Option<Vec<MeshAuditPortFinding>> {
-    #[cfg(any(windows, target_os = "macos"))]
+#[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
+fn combine_dual_stack_coverage<T>(
+    v4: Option<Vec<T>>,
+    v6: Option<Vec<T>>,
+) -> (Vec<T>, PortScanCoverage) {
+    match (v4, v6) {
+        (Some(mut a), Some(b)) => {
+            a.extend(b);
+            (a, PortScanCoverage::Complete)
+        }
+        (Some(a), None) | (None, Some(a)) => (a, PortScanCoverage::Partial),
+        (None, None) => (Vec::new(), PortScanCoverage::Failed),
+    }
+}
+
+async fn mesh_listeners() -> (Vec<MeshAuditPortFinding>, PortScanCoverage) {
+    #[cfg(windows)]
     {
-        #[cfg(windows)]
-        let (path, args) = (
-            PathBuf::from(std::env::var_os("SystemRoot")?).join("System32/netstat.exe"),
-            ["-ano", "-p", "TCP"],
-        );
-        #[cfg(target_os = "macos")]
-        let (path, args) = (PathBuf::from("/usr/sbin/netstat"), ["-an", "-p", "tcp"]);
-        let text = tokio::time::timeout(Duration::from_secs(3), run_cli(&path, &args))
-            .await
-            .ok()?
-            .ok()?;
-        Some(parse_mesh_netstat(&text, cfg!(target_os = "macos")))
+        let Some(root) = std::env::var_os("SystemRoot") else {
+            return (Vec::new(), PortScanCoverage::Failed);
+        };
+        let path = PathBuf::from(root).join("System32/netstat.exe");
+        let run_proto = |proto: &'static str| {
+            let path = path.clone();
+            async move {
+                let text = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    run_cli(&path, &["-ano", "-p", proto]),
+                )
+                .await
+                .ok()?
+                .ok()?;
+                Some(parse_mesh_netstat(&text, false))
+            }
+        };
+        let (v4, v6) = tokio::join!(run_proto("TCP"), run_proto("TCPv6"));
+        combine_dual_stack_coverage(v4, v6)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let path = PathBuf::from("/usr/sbin/netstat");
+        match tokio::time::timeout(
+            Duration::from_secs(3),
+            run_cli(&path, &["-an", "-p", "tcp"]),
+        )
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+        {
+            Some(text) => (parse_mesh_netstat(&text, true), PortScanCoverage::Complete),
+            None => (Vec::new(), PortScanCoverage::Failed),
+        }
     }
     #[cfg(target_os = "linux")]
     {
-        let mut found = Vec::new();
-        let mut read = false;
-        for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
-            if let Ok(text) = tokio::fs::read_to_string(path).await {
-                read = true;
-                found.extend(parse_mesh_proc(&text));
-            }
-        }
-        read.then_some(found)
+        let (v4, v6) = tokio::join!(
+            async {
+                tokio::fs::read_to_string("/proc/net/tcp")
+                    .await
+                    .ok()
+                    .map(|text| parse_mesh_proc(&text))
+            },
+            async {
+                tokio::fs::read_to_string("/proc/net/tcp6")
+                    .await
+                    .ok()
+                    .map(|text| parse_mesh_proc(&text))
+            },
+        );
+        combine_dual_stack_coverage(v4, v6)
     }
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
-        None
+        (Vec::new(), PortScanCoverage::Failed)
     }
 }
 
@@ -1921,16 +1974,17 @@ pub async fn run_tailscale_mesh_audit(exposure_mode: &str) -> MeshAuditReport {
             .ok()
             .filter(Value::is_object)
     };
-    let (status, listeners) = tokio::join!(status, mesh_listeners());
+    let (status, (listeners, port_coverage)) = tokio::join!(status, mesh_listeners());
     let mut report = evaluate_mesh_audit(
         std::env::consts::OS,
         exposure_mode,
         status.as_ref(),
-        listeners.as_deref().unwrap_or_default(),
+        &listeners,
     );
     report.checked_at = crate::core::audit::now_iso();
     report.tailscale_installed = exe.is_some();
-    if listeners.is_none() || (exe.is_some() && status.is_none()) {
+    report.port_scan_coverage = port_coverage;
+    if port_coverage != PortScanCoverage::Complete || (exe.is_some() && status.is_none()) {
         report.health_warnings.push(msg(
             "部分只读检查未能完成，请稍后重试。",
             "Some read-only checks could not finish. Try again later.",
@@ -2718,6 +2772,19 @@ tcp6 0 0 *.5900 *.* LISTEN",
             mac.iter().map(|p| p.service.as_str()).collect::<Vec<_>>(),
             ["SSH", "VNC"]
         );
+        // Phase 5 P1-13: dual-stack coverage tracks failed / partial / complete distinctly,
+        // and IPv6-only listeners are preserved even when IPv4 fails.
+        let (none_found, none_cov) =
+            combine_dual_stack_coverage::<MeshAuditPortFinding>(None, None);
+        assert!(none_found.is_empty() && none_cov == PortScanCoverage::Failed);
+        let v6_only = parse_mesh_netstat("TCP [::]:445 [::]:0 LISTENING 21", false);
+        let (part_found, part_cov) = combine_dual_stack_coverage(None, Some(v6_only.clone()));
+        assert_eq!(part_cov, PortScanCoverage::Partial);
+        assert_eq!(part_found.len(), 1);
+        assert_eq!(part_found[0].bind_summary, "[::]:445");
+        let (full_found, full_cov) = combine_dual_stack_coverage(Some(vec![]), Some(v6_only));
+        assert_eq!(full_cov, PortScanCoverage::Complete);
+        assert_eq!(full_found.len(), 1);
     }
 
     fn foreign_funnel_cfg(ports: &[u16]) -> Value {

@@ -1008,6 +1008,8 @@ struct TaskReviewDecideRequest {
     message: Option<String>,
     #[serde(default)]
     pin: Option<String>,
+    #[serde(default)]
+    expected_review_seq: Option<u64>,
 }
 
 async fn api_decide_task_review(
@@ -1024,11 +1026,11 @@ async fn api_decide_task_review(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let (action, requires_pin) = match payload.action.as_str() {
-        "approve_plan" => (AgentTaskReplyAction::ApprovePlan, true),
-        "reject_plan" => (AgentTaskReplyAction::RejectPlan, false),
-        "accept" => (AgentTaskReplyAction::Accept, true),
-        "request_revision" => (AgentTaskReplyAction::RequestRevision, false),
+    let action = match payload.action.as_str() {
+        "approve_plan" => AgentTaskReplyAction::ApprovePlan,
+        "reject_plan" => AgentTaskReplyAction::RejectPlan,
+        "accept" => AgentTaskReplyAction::Accept,
+        "request_revision" => AgentTaskReplyAction::RequestRevision,
         _ => {
             return json_response(
                 StatusCode::BAD_REQUEST,
@@ -1039,6 +1041,15 @@ async fn api_decide_task_review(
             );
         }
     };
+    let Some(expected_review_seq) = payload.expected_review_seq else {
+        return json_response(
+            StatusCode::CONFLICT,
+            json!({
+                "error": "review_version_required",
+                "state": build_state_payload(&state, Some(&device)),
+            }),
+        );
+    };
     let Some(tasks) = state.agent_tasks() else {
         return json_response(
             StatusCode::NOT_FOUND,
@@ -1047,8 +1058,9 @@ async fn api_decide_task_review(
     };
     let remote = state.remote_approval().unwrap();
     let actor_label = format!("remote_web:{}:{}", device.device_id, device.label);
-    if requires_pin
-        && remote.has_pin()
+    // All four review decisions (including reject_plan/request_revision which can trigger managed auto-continue)
+    // require PIN verification whenever a remote approval PIN is configured.
+    if remote.has_pin()
         && let Err(err) = remote.verify_pin_if_configured(payload.pin.as_deref())
     {
         record_audit(
@@ -1072,6 +1084,7 @@ async fn api_decide_task_review(
             .message
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty()),
+        expected_review_seq: Some(expected_review_seq),
         ..Default::default()
     };
     match tasks.reply_task(None, &actor_label, &id, reply_req) {
@@ -1163,7 +1176,29 @@ async fn schedule_stop(state: ApiState, req: Request, action: ScheduleStop) -> R
         );
     };
     let result = match action {
-        ScheduleStop::Skip(id) => rt.skip_next(id).await.map(|v| json!({"ok":true,"rule":v})),
+        ScheduleStop::Skip(id) => {
+            #[derive(Default, Deserialize)]
+            struct SkipPayload {
+                #[serde(default)]
+                expected_start_at_ms: Option<i64>,
+            }
+            let Ok(bytes) = to_bytes(body, MAX_JSON_BODY).await else {
+                return json_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({"error":"payload_too_large"}),
+                );
+            };
+            let payload = if bytes.is_empty() {
+                SkipPayload::default()
+            } else if let Ok(p) = serde_json::from_slice::<SkipPayload>(&bytes) {
+                p
+            } else {
+                return json_response(StatusCode::BAD_REQUEST, json!({"error":"invalid_json"}));
+            };
+            rt.skip_next(id, payload.expected_start_at_ms)
+                .await
+                .map(|v| json!({"ok":true,"rule":v}))
+        }
         ScheduleStop::Pause(id) => rt
             .status(id, false)
             .await
@@ -2094,7 +2129,7 @@ mod tests {
             app.clone().oneshot(req)
         };
 
-        // 1. /api/state exposes the pending plan review cleanly.
+        // 1. /api/state exposes the pending plan review cleanly (with review_seq).
         let r_state = call("GET", "/api/state", json!({})).await.unwrap();
         assert_eq!(r_state.status(), StatusCode::OK);
         let st_body: Value =
@@ -2102,28 +2137,120 @@ mod tests {
                 .unwrap();
         assert_eq!(st_body["pending_task_reviews"][0]["task_id"], task_id);
         assert_eq!(st_body["pending_task_reviews"][0]["kind"], "plan");
+        let plan_seq = st_body["pending_task_reviews"][0]["review_seq"]
+            .as_u64()
+            .unwrap();
+        assert!(plan_seq > 0);
 
-        // 2. approve_plan without PIN is rejected (403) when PIN is configured.
-        let r_no_pin = call(
-            "POST",
-            &format!("/api/task-reviews/{task_id}/decide"),
-            json!({ "action": "approve_plan" }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(r_no_pin.status(), StatusCode::FORBIDDEN);
-
-        // 3. approve_plan with PIN succeeds even though token has require_task_approval=true (C-04).
-        let r_plan = call(
+        // 2. Missing expected_review_seq returns 409 (P0-03).
+        let r_no_seq = call(
             "POST",
             &format!("/api/task-reviews/{task_id}/decide"),
             json!({ "action": "approve_plan", "pin": "135790" }),
         )
         .await
         .unwrap();
+        assert_eq!(r_no_seq.status(), StatusCode::CONFLICT);
+
+        // 3. approve_plan and reject_plan without PIN are both rejected (403) when PIN is configured (P1-03).
+        for action in ["approve_plan", "reject_plan"] {
+            let r_no_pin = call(
+                "POST",
+                &format!("/api/task-reviews/{task_id}/decide"),
+                json!({ "action": action, "message": "feedback", "expected_review_seq": plan_seq }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(r_no_pin.status(), StatusCode::FORBIDDEN);
+        }
+
+        // 4. Reject plan with PIN, worker submits plan v2 -> stale plan_seq is rejected (409) (P0-03).
+        let r_reject = call(
+            "POST",
+            &format!("/api/task-reviews/{task_id}/decide"),
+            json!({
+                "action": "reject_plan",
+                "message": "revise plan",
+                "pin": "135790",
+                "expected_review_seq": plan_seq
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_reject.status(), StatusCode::OK);
+        tasks
+            .submit_plan(
+                &task_id,
+                "w1",
+                PlanSubmitInput {
+                    summary: "Revised plan v2".into(),
+                    files_to_touch: vec![
+                        "src/b.rs".into(),
+                        r"C:\Users\Alice\secret.txt".into(),
+                        "/etc/passwd".into(),
+                    ],
+                    risks: vec![],
+                },
+            )
+            .unwrap();
+        let r_stale = call(
+            "POST",
+            &format!("/api/task-reviews/{task_id}/decide"),
+            json!({
+                "action": "approve_plan",
+                "pin": "135790",
+                "expected_review_seq": plan_seq
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_stale.status(), StatusCode::CONFLICT);
+
+        // Verify absolute paths in files_to_touch are redacted in remote state (P1-14).
+        let r_state2 = call("GET", "/api/state", json!({})).await.unwrap();
+        let st2: Value =
+            serde_json::from_slice(&to_bytes(r_state2.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        let plan_seq_v2 = st2["pending_task_reviews"][0]["review_seq"]
+            .as_u64()
+            .unwrap();
+        assert!(plan_seq_v2 > plan_seq);
+        let items_json = st2["pending_task_reviews"][0]["items"].to_string();
+        assert!(items_json.contains("src/b.rs"));
+        assert!(!items_json.contains("Alice"));
+        assert!(!items_json.contains("/etc/passwd"));
+
+        // 5. Disabling agent tasks rejects stale remote review decisions (P1-02).
+        tasks.set_enabled(false);
+        let r_disabled = call(
+            "POST",
+            &format!("/api/task-reviews/{task_id}/decide"),
+            json!({
+                "action": "approve_plan",
+                "pin": "135790",
+                "expected_review_seq": plan_seq_v2
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_disabled.status(), StatusCode::NOT_FOUND);
+        tasks.set_enabled(true);
+
+        // 6. approve_plan with fresh seq & PIN succeeds even though token has require_task_approval=true (C-04).
+        let r_plan = call(
+            "POST",
+            &format!("/api/task-reviews/{task_id}/decide"),
+            json!({
+                "action": "approve_plan",
+                "pin": "135790",
+                "expected_review_seq": plan_seq_v2
+            }),
+        )
+        .await
+        .unwrap();
         assert_eq!(r_plan.status(), StatusCode::OK);
 
-        // 4. Submit result -> appears as kind="result" and accepts remotely with PIN.
+        // 7. Submit result -> appears as kind="result" and accepts remotely with fresh review_seq & PIN.
         tasks
             .submit_result(
                 &task_id,
@@ -2140,10 +2267,23 @@ mod tests {
                 },
             )
             .unwrap();
+        let r_state3 = call("GET", "/api/state", json!({})).await.unwrap();
+        let st3: Value =
+            serde_json::from_slice(&to_bytes(r_state3.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        let result_seq = st3["pending_task_reviews"][0]["review_seq"]
+            .as_u64()
+            .unwrap();
+        assert!(result_seq > plan_seq_v2);
         let r_accept = call(
             "POST",
             &format!("/api/task-reviews/{task_id}/decide"),
-            json!({ "action": "accept", "pin": "135790", "message": "LGTM" }),
+            json!({
+                "action": "accept",
+                "pin": "135790",
+                "message": "LGTM",
+                "expected_review_seq": result_seq
+            }),
         )
         .await
         .unwrap();

@@ -2355,8 +2355,22 @@ impl CliRunner {
         }
 
         let run_seq = self.alloc_run_seq();
-        if let Some(rt) = ledger.upgrade() {
-            rt.begin_managed_cli_launch(&task_id, tool.id(), run_seq);
+        if let Some(rt) = ledger.upgrade()
+            && !rt.begin_managed_cli_launch(&task_id, tool.id(), run_seq)
+        {
+            let wake_slot = {
+                let mut guard = inner.lock().unwrap();
+                guard.active.remove(&task_id);
+                std::mem::take(&mut guard.pending_slot_wakeup)
+            };
+            (on_change)();
+            if wake_slot {
+                self.notify_reservation_released();
+            }
+            slot_guard.armed = false;
+            return Err(AutoStartError::Failed(
+                "failed to persist managed CLI launch metadata".to_owned(),
+            ));
         }
 
         let cancelled_before_spawn = {
