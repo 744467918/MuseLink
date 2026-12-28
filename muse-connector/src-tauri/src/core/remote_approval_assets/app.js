@@ -204,6 +204,44 @@
       taskWorkspaceCopy: "独立副本",
       taskWorkspaceInplace: "原目录修改",
       taskWorkspaceExternal: "外部工具管理",
+      taskReviewTitle: "待拍板协作节点",
+      taskReviewSub: "可在此批准执行计划或验收交付结果，与电脑端实时同步。",
+      taskReviewPlanBadge: "计划待批",
+      taskReviewResultBadge: "结果待验",
+      taskReviewFilesCount: "涉及 {0} 个文件",
+      taskReviewCommittedBadge: "已本地提交",
+      taskReviewUncommittedBadge: "含未提交改动",
+      taskReviewNotePlaceholder: "可选补充意见或修改说明",
+      taskReviewBtnApprovePlan: "批准计划",
+      taskReviewBtnRejectPlan: "打回计划",
+      taskReviewBtnAccept: "确认验收",
+      taskReviewBtnRevision: "退回修改",
+      taskReviewToastDone: "已同步决策到电脑端。",
+      schedTitle: "定时预约放行",
+      schedSub: "仅查看状态并可随时跳过或急停（新建或启用请在电脑端操作）。",
+      schedEmpty: "当前未配置定时预约规则。",
+      schedEmergencyBtn: "紧急停止全部",
+      schedBtnSkip: "跳过下次",
+      schedBtnPause: "暂停",
+      schedBannerLead: "即将按预约自动放行 · {0}",
+      schedBannerMore: "另有 {0} 项",
+      schedBannerSkip: "跳过本次",
+      schedBannerPause: "暂停规则",
+      schedStatusPaused: "已暂停",
+      schedStatusIdle: "闲置已暂停",
+      schedStatusGrantChanged: "权限变更已暂停",
+      schedStatusDone: "已完成",
+      schedStatusSkipped: "已跳过下次",
+      schedOnce: "单次",
+      schedDaily: "每天",
+      schedWorkdays: "工作日",
+      schedWeekends: "周末",
+      schedWeekdays: ["周一", "周二", "周三", "周四", "周五", "周六", "周日"],
+      schedHoursUnit: "{0} 小时",
+      schedMinsUnit: "{0} 分钟",
+      schedToastSkipped: "已跳过下一次预约窗口。",
+      schedToastPaused: "已暂停该预约规则。",
+      schedToastStopped: "已紧急停止全部预约规则并收回预约授权。",
       taskPlanFirst: "先审方案",
       taskCriteriaCount: "验收 {0} 条",
       taskBoundaryCount: "边界 {0} 条",
@@ -454,6 +492,44 @@
       taskWorkspaceCopy: "Isolated Copy",
       taskWorkspaceInplace: "Edit In Place",
       taskWorkspaceExternal: "External Workspace",
+      taskReviewTitle: "Collaboration Decisions",
+      taskReviewSub: "Approve execution plans or accept completed task results, synced live with the desktop app.",
+      taskReviewPlanBadge: "Plan Review",
+      taskReviewResultBadge: "Result Review",
+      taskReviewFilesCount: "{0} file(s)",
+      taskReviewCommittedBadge: "Committed",
+      taskReviewUncommittedBadge: "Uncommitted changes",
+      taskReviewNotePlaceholder: "Optional note or revision feedback",
+      taskReviewBtnApprovePlan: "Approve Plan",
+      taskReviewBtnRejectPlan: "Reject Plan",
+      taskReviewBtnAccept: "Accept Result",
+      taskReviewBtnRevision: "Request Revision",
+      taskReviewToastDone: "Decision synced to desktop.",
+      schedTitle: "Scheduled Auto-Approve",
+      schedSub: "Read-only status with instant skip or emergency stop (create or re-enable on desktop).",
+      schedEmpty: "No scheduled rules configured.",
+      schedEmergencyBtn: "Emergency Stop All",
+      schedBtnSkip: "Skip Next",
+      schedBtnPause: "Pause",
+      schedBannerLead: "Scheduled grant starting soon · {0}",
+      schedBannerMore: "+{0} more",
+      schedBannerSkip: "Skip Once",
+      schedBannerPause: "Pause Rule",
+      schedStatusPaused: "Paused",
+      schedStatusIdle: "Paused (Idle)",
+      schedStatusGrantChanged: "Paused (Scope Changed)",
+      schedStatusDone: "Completed",
+      schedStatusSkipped: "Next Skipped",
+      schedOnce: "Once",
+      schedDaily: "Daily",
+      schedWorkdays: "Weekdays",
+      schedWeekends: "Weekends",
+      schedWeekdays: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+      schedHoursUnit: "{0}h",
+      schedMinsUnit: "{0}m",
+      schedToastSkipped: "Skipped the next scheduled window.",
+      schedToastPaused: "Scheduled rule paused.",
+      schedToastStopped: "Paused all schedules and revoked scheduled grants.",
       taskPlanFirst: "Plan First",
       taskCriteriaCount: "{0} criteria",
       taskBoundaryCount: "{0} boundaries",
@@ -704,6 +780,44 @@
       taskWorkspaceCopy: "独立コピー",
       taskWorkspaceInplace: "元ディレクトリ編集",
       taskWorkspaceExternal: "外部ツール管理",
+      taskReviewTitle: "コラボ確認待ち",
+      taskReviewSub: "実行計画の承認や成果物の検収をここから行えます（デスクトップと即時同期）。",
+      taskReviewPlanBadge: "計画承認待ち",
+      taskReviewResultBadge: "検収待ち",
+      taskReviewFilesCount: "{0} 件のファイル",
+      taskReviewCommittedBadge: "ローカルコミット済",
+      taskReviewUncommittedBadge: "未コミット変更あり",
+      taskReviewNotePlaceholder: "補足メモや修正依頼（任意）",
+      taskReviewBtnApprovePlan: "計画を承認",
+      taskReviewBtnRejectPlan: "計画を差し戻す",
+      taskReviewBtnAccept: "検収して完了",
+      taskReviewBtnRevision: "修正を依頼",
+      taskReviewToastDone: "判断をデスクトップへ同期しました。",
+      schedTitle: "予約自動許可",
+      schedSub: "状態の閲覧とスキップ・緊急停止のみ対応（作成や再開はデスクトップで行ってください）。",
+      schedEmpty: "予約ルールは設定されていません。",
+      schedEmergencyBtn: "すべて緊急停止",
+      schedBtnSkip: "次回スキップ",
+      schedBtnPause: "一時停止",
+      schedBannerLead: "まもなく予約許可が開始 · {0}",
+      schedBannerMore: "ほか {0} 件",
+      schedBannerSkip: "今回をスキップ",
+      schedBannerPause: "ルール停止",
+      schedStatusPaused: "一時停止中",
+      schedStatusIdle: "未使用で自動停止",
+      schedStatusGrantChanged: "権限変更で自動停止",
+      schedStatusDone: "完了済み",
+      schedStatusSkipped: "次回スキップ済",
+      schedOnce: "単発",
+      schedDaily: "毎日",
+      schedWorkdays: "平日",
+      schedWeekends: "週末",
+      schedWeekdays: ["月", "火", "水", "木", "金", "土", "日"],
+      schedHoursUnit: "{0} 時間",
+      schedMinsUnit: "{0} 分",
+      schedToastSkipped: "次回の予約ウィンドウをスキップしました。",
+      schedToastPaused: "予約ルールを一時停止しました。",
+      schedToastStopped: "全予約を一時停止し、予約許可を取り消しました。",
       taskPlanFirst: "方針レビューあり",
       taskCriteriaCount: "検収 {0} 件",
       taskBoundaryCount: "境界 {0} 件",
@@ -954,6 +1068,44 @@
       taskWorkspaceCopy: "독립 사본",
       taskWorkspaceInplace: "원본 폴더 수정",
       taskWorkspaceExternal: "외부 도구 관리",
+      taskReviewTitle: "협업 결정 대기",
+      taskReviewSub: "실행 계획 승인이나 완료 결과 검수를 여기서 처리할 수 있습니다(데스크톱과 실시간 동기화).",
+      taskReviewPlanBadge: "계획 승인 대기",
+      taskReviewResultBadge: "결과 검수 대기",
+      taskReviewFilesCount: "파일 {0}개",
+      taskReviewCommittedBadge: "로컬 커밋됨",
+      taskReviewUncommittedBadge: "미커밋 변경 있음",
+      taskReviewNotePlaceholder: "선택 메모 또는 수정 요청",
+      taskReviewBtnApprovePlan: "계획 승인",
+      taskReviewBtnRejectPlan: "계획 반려",
+      taskReviewBtnAccept: "검수 완료",
+      taskReviewBtnRevision: "수정 요청",
+      taskReviewToastDone: "결정이 데스크톱에 동기화되었습니다.",
+      schedTitle: "예약 자동 허용",
+      schedSub: "상태 조회 및 건너뛰기/긴급 중지만 지원합니다(생성·재개는 PC에서 진행).",
+      schedEmpty: "설정된 예약 규칙이 없습니다.",
+      schedEmergencyBtn: "전체 긴급 중지",
+      schedBtnSkip: "다음 건너뛰기",
+      schedBtnPause: "일시 중지",
+      schedBannerLead: "예약 자동 허용 곧 시작 · {0}",
+      schedBannerMore: "외 {0}건",
+      schedBannerSkip: "이번 건너뛰기",
+      schedBannerPause: "규칙 중지",
+      schedStatusPaused: "일시 중지됨",
+      schedStatusIdle: "미사용 자동 중지",
+      schedStatusGrantChanged: "권한 변경으로 중지",
+      schedStatusDone: "완료됨",
+      schedStatusSkipped: "다음 건너뜀",
+      schedOnce: "1회",
+      schedDaily: "매일",
+      schedWorkdays: "평일",
+      schedWeekends: "주말",
+      schedWeekdays: ["월", "화", "수", "목", "금", "토", "일"],
+      schedHoursUnit: "{0}시간",
+      schedMinsUnit: "{0}분",
+      schedToastSkipped: "다음 예약 창을 건너뛰었습니다.",
+      schedToastPaused: "예약 규칙을 일시 중지했습니다.",
+      schedToastStopped: "모든 예약을 중지하고 예약 허용을 회수했습니다.",
       taskPlanFirst: "계획 먼저 검토",
       taskCriteriaCount: "검수 {0}개",
       taskBoundaryCount: "경계 {0}개",
@@ -1450,6 +1602,7 @@
     $("pair-submit-btn").textContent = d.pairSubmit;
     $("pair-security-note").textContent = d.pairNote;
     $("task-pending-sub").textContent = d.taskPendingSub;
+    $("task-review-sub").textContent = d.taskReviewSub;
     renderHandoffNotice();
     $("pending-sub").textContent = d.pendingSub;
     $("recent-title").textContent = d.recentTitle;
@@ -1457,6 +1610,9 @@
     $("timed-title").textContent = d.timedTitle;
     $("timed-badge").textContent = d.timedBadge;
     $("timed-sub").textContent = d.timedSub;
+    $("scheduled-title").textContent = d.schedTitle;
+    $("scheduled-sub").textContent = d.schedSub;
+    $("scheduled-emergency-btn").textContent = d.schedEmergencyBtn;
     $("sessions-title").textContent = d.sessionsTitle;
     $("sessions-sub").textContent = d.sessionsSub;
     $("revoke-sessions-btn").textContent = d.sessionsRevokeAll;
@@ -1550,6 +1706,418 @@
     killBtn.addEventListener("click", () => openRevokeModal(null));
 
     banner.append(info, killBtn);
+  }
+
+  async function refreshStateNow() {
+    const generation = session;
+    try {
+      const resp = await fetch("/approval/api/state", { credentials: "same-origin" });
+      if (generation !== session) return;
+      if (resp.ok) {
+        const data = await resp.json().catch(() => null);
+        if (data && generation === session) applyState(data);
+      }
+    } catch (_) {}
+  }
+
+  function formatScheduleDuration(sec) {
+    const d = t();
+    if (sec % 3600 === 0) return d.schedHoursUnit.replace("{0}", String(sec / 3600));
+    if (sec >= 3600) {
+      const h = Math.floor(sec / 3600);
+      const m = Math.round((sec % 3600) / 60);
+      return `${d.schedHoursUnit.replace("{0}", String(h))} ${d.schedMinsUnit.replace("{0}", String(m))}`;
+    }
+    return d.schedMinsUnit.replace("{0}", String(Math.max(1, Math.round(sec / 60))));
+  }
+
+  function formatSchedulePattern(rule) {
+    const d = t();
+    const p = rule && rule.pattern;
+    if (!p) return "";
+    const dur = formatScheduleDuration(p.duration_sec || 0);
+    const pad = (n) => String(n).padStart(2, "0");
+    if (p.kind === "once") {
+      const dt = new Date(p.start_at_ms);
+      const stamp = `${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+      return `${d.schedOnce} · ${stamp} · ${dur}`;
+    }
+    const days = Array.isArray(p.weekdays) ? p.weekdays : [];
+    const h = Math.floor((p.start_minute_of_day || 0) / 60);
+    const m = (p.start_minute_of_day || 0) % 60;
+    let dayText;
+    if (days.length === 7) dayText = d.schedDaily;
+    else if (days.length === 5 && days.every((v, i) => v === i + 1)) dayText = d.schedWorkdays;
+    else if (days.length === 2 && days[0] === 6 && days[1] === 7) dayText = d.schedWeekends;
+    else dayText = days.map((v) => (d.schedWeekdays && d.schedWeekdays[v - 1]) || String(v)).join("/");
+    return `${dayText} ${pad(h)}:${pad(m)} · ${dur}`;
+  }
+
+  function renderScheduleAlertBanner() {
+    const banner = $("schedule-alert-banner");
+    const alerts = (appState && appState.authenticated && appState.upcoming_alerts) || [];
+    if (alerts.length === 0) {
+      banner.classList.add("hidden");
+      banner.textContent = "";
+      return;
+    }
+    const d = t();
+    const lead = alerts[0];
+    banner.classList.remove("hidden");
+    banner.textContent = "";
+
+    const info = document.createElement("div");
+    info.className = "schedule-alert-info";
+
+    const pill = document.createElement("span");
+    pill.className = lead.tier === "full" ? "pill pill-risk-high" : "pill pill-outline-warn";
+    pill.textContent = lead.tier === "full" ? d.tierFullShort : d.tierSandboxShort;
+
+    const text = document.createElement("span");
+    text.textContent = d.schedBannerLead.replace("{0}", lead.label || lead.token_label || "");
+
+    const timer = document.createElement("span");
+    timer.className = "folder-row-meta";
+    timer.dataset.expiresAt = String(lead.start_at_ms);
+    timer.textContent = formatDuration(lead.start_at_ms - serverTime(), false);
+
+    info.append(pill, text, timer);
+    if (alerts.length > 1) {
+      const more = document.createElement("span");
+      more.className = "muted small";
+      more.textContent = d.schedBannerMore.replace("{0}", String(alerts.length - 1));
+      info.append(more);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "schedule-alert-actions";
+
+    const skipBtn = document.createElement("button");
+    skipBtn.type = "button";
+    skipBtn.className = "btn btn-outline btn-sm";
+    skipBtn.textContent = d.schedBannerSkip;
+    skipBtn.addEventListener("click", () => void handleScheduleAction(lead.rule_id, "skip-next", skipBtn));
+
+    const pauseBtn = document.createElement("button");
+    pauseBtn.type = "button";
+    pauseBtn.className = "btn btn-ghost btn-sm";
+    pauseBtn.textContent = d.schedBannerPause;
+    pauseBtn.addEventListener("click", () => void handleScheduleAction(lead.rule_id, "pause", pauseBtn));
+
+    actions.append(skipBtn, pauseBtn);
+    banner.append(info, actions);
+  }
+
+  function renderScheduledGrants() {
+    const d = t();
+    const rules = (appState && appState.scheduled_grants) || [];
+    const tampered = (appState && appState.scheduled_grants_tampered) || null;
+    const activeScheduled = ((appState && appState.timed_grants) || []).some((g) => Boolean(g.schedule_rule_id));
+    const hasEnabled = rules.some((r) => r.status === "enabled");
+
+    const emergencyBtn = $("scheduled-emergency-btn");
+    emergencyBtn.classList.toggle("hidden", !hasEnabled && !activeScheduled);
+
+    const tamperedBox = $("scheduled-tampered-alert");
+    if (tampered) {
+      tamperedBox.textContent = tampered;
+      tamperedBox.classList.remove("hidden");
+    } else {
+      tamperedBox.textContent = "";
+      tamperedBox.classList.add("hidden");
+    }
+
+    const container = $("scheduled-list");
+    container.textContent = "";
+    if (rules.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = d.schedEmpty;
+      container.append(empty);
+      return;
+    }
+
+    const tokenLabels = new Map(
+      ((appState && appState.tokens) || []).map((tok) => [tok.id, tok.display_label || tok.muse_name || tok.note || tok.id]),
+    );
+
+    for (const rule of rules) {
+      const row = document.createElement("div");
+      row.className = "folder-row";
+
+      const left = document.createElement("div");
+      left.className = "folder-row-left";
+
+      const top = document.createElement("div");
+      top.className = "folder-row-inline";
+      const primary = document.createElement("span");
+      primary.className = "folder-row-primary";
+      primary.textContent = rule.label || tokenLabels.get(rule.token_id) || rule.token_id;
+      const tierPill = document.createElement("span");
+      tierPill.className = rule.tier === "full" ? "pill pill-risk-high" : "pill pill-outline-warn";
+      tierPill.textContent = rule.tier === "full" ? d.tierFullShort : d.tierSandboxShort;
+      top.append(primary, tierPill);
+
+      const statusLabel =
+        rule.status === "paused_user"
+          ? d.schedStatusPaused
+          : rule.status === "paused_idle"
+            ? d.schedStatusIdle
+            : rule.status === "paused_grant_changed"
+              ? d.schedStatusGrantChanged
+              : rule.status === "completed_once"
+                ? d.schedStatusDone
+                : null;
+      if (statusLabel) {
+        const stPill = document.createElement("span");
+        stPill.className = "pill pill-outline";
+        stPill.textContent = statusLabel;
+        top.append(stPill);
+      } else if (rule.skip_next_start_ms) {
+        const skipPill = document.createElement("span");
+        skipPill.className = "pill pill-outline";
+        skipPill.textContent = d.schedStatusSkipped;
+        top.append(skipPill);
+      }
+
+      const meta = document.createElement("div");
+      meta.className = "meta-line";
+      const tokName = tokenLabels.get(rule.token_id);
+      meta.textContent = rule.label && tokName
+        ? `${tokName} · ${formatSchedulePattern(rule)}`
+        : formatSchedulePattern(rule);
+
+      left.append(top, meta);
+      row.append(left);
+
+      if (rule.status === "enabled") {
+        const actions = document.createElement("div");
+        actions.className = "schedule-alert-actions";
+        if (!rule.skip_next_start_ms) {
+          const skipBtn = document.createElement("button");
+          skipBtn.type = "button";
+          skipBtn.className = "btn btn-outline btn-sm";
+          skipBtn.textContent = d.schedBtnSkip;
+          skipBtn.addEventListener("click", () => void handleScheduleAction(rule.id, "skip-next", skipBtn));
+          actions.append(skipBtn);
+        }
+        const pauseBtn = document.createElement("button");
+        pauseBtn.type = "button";
+        pauseBtn.className = "btn btn-ghost btn-sm";
+        pauseBtn.textContent = d.schedBtnPause;
+        pauseBtn.addEventListener("click", () => void handleScheduleAction(rule.id, "pause", pauseBtn));
+        actions.append(pauseBtn);
+        row.append(actions);
+      }
+      container.append(row);
+    }
+  }
+
+  async function handleScheduleAction(ruleId, action, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      await apiPost(`/approval/api/scheduled-grants/${encodeURIComponent(ruleId)}/${action}`, {});
+      await refreshStateNow();
+      showToast(action === "skip-next" ? t().schedToastSkipped : t().schedToastPaused);
+    } catch (err) {
+      if (btn) btn.disabled = false;
+      showToast(errorMessage(err && err.code));
+    }
+  }
+
+  async function handleEmergencyStopSchedules(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      await apiPost("/approval/api/scheduled-grants/emergency-stop", { abort_running: false });
+      await refreshStateNow();
+      showToast(t().schedToastStopped);
+    } catch (err) {
+      if (btn) btn.disabled = false;
+      showToast(errorMessage(err && err.code));
+    }
+  }
+
+  function renderPendingTaskReviews() {
+    const d = t();
+    const list = (appState && appState.pending_task_reviews) || [];
+    const section = $("task-review-section");
+    const container = $("task-review-list");
+    const preservedNotes = new Map();
+    const preservedPins = new Map();
+    container.querySelectorAll("input[data-review-note-id]").forEach((input) => {
+      if (input.dataset.reviewNoteId && input.value) preservedNotes.set(input.dataset.reviewNoteId, input.value);
+    });
+    container.querySelectorAll("input[data-review-pin-id]").forEach((input) => {
+      if (input.dataset.reviewPinId && input.value) preservedPins.set(input.dataset.reviewPinId, input.value);
+    });
+    container.textContent = "";
+
+    if (list.length === 0) {
+      section.classList.add("hidden");
+      return;
+    }
+
+    section.classList.remove("hidden");
+    $("task-review-title").textContent = `${d.taskReviewTitle}（${list.length}）`;
+    const needsPin = Boolean(appState && appState.has_pin);
+
+    for (const item of list) {
+      const card = document.createElement("article");
+      card.className = "approval-card";
+
+      const metaRow = document.createElement("div");
+      metaRow.className = "approval-meta-row";
+
+      const metaLeft = document.createElement("div");
+      metaLeft.className = "approval-meta-left";
+      const whoCol = document.createElement("div");
+      whoCol.className = "meta-col";
+      const whoLbl = document.createElement("span");
+      whoLbl.className = "meta-label";
+      whoLbl.textContent = d.museLabel;
+      const whoVal = document.createElement("span");
+      whoVal.className = "meta-value";
+      const worker = formatTargetWorkerLabel(item.worker_label) || item.worker_label || "";
+      whoVal.textContent = worker ? `${item.token_label || "Muse"} → ${worker}` : (item.token_label || "Muse");
+      whoCol.append(whoLbl, whoVal);
+
+      const cwdCol = document.createElement("div");
+      cwdCol.className = "meta-col";
+      const cwdLbl = document.createElement("span");
+      cwdLbl.className = "meta-label";
+      cwdLbl.textContent = d.cwdLabel;
+      const cwdVal = document.createElement("span");
+      cwdVal.className = "meta-value";
+      cwdVal.textContent = item.cwd ? `${item.root}/${item.cwd}` : item.root;
+      cwdCol.append(cwdLbl, cwdVal);
+      metaLeft.append(whoCol, cwdCol);
+
+      const badge = document.createElement("span");
+      badge.className = item.kind === "plan" ? "pill pill-risk-medium" : "pill pill-outline-warn";
+      badge.textContent = item.kind === "plan" ? d.taskReviewPlanBadge : d.taskReviewResultBadge;
+      metaRow.append(metaLeft, badge);
+      card.append(metaRow);
+
+      const cmdBlock = document.createElement("div");
+      cmdBlock.className = "approval-cmd-block";
+      const titleLbl = document.createElement("span");
+      titleLbl.className = "meta-label";
+      titleLbl.textContent = item.title;
+      const box = document.createElement("div");
+      box.className = "cmd-box";
+      const pre = document.createElement("pre");
+      pre.className = "cmd-text";
+      pre.textContent = item.summary || "";
+      box.append(pre);
+      cmdBlock.append(titleLbl, box);
+
+      const tags = document.createElement("div");
+      tags.className = "approval-tags";
+      if ((item.changed_files_count || 0) > 0) {
+        const filesPill = document.createElement("span");
+        filesPill.className = "pill pill-outline";
+        filesPill.textContent = d.taskReviewFilesCount.replace("{0}", String(item.changed_files_count));
+        tags.append(filesPill);
+      }
+      if (item.server_finalized_commit) {
+        const p = document.createElement("span");
+        p.className = "pill pill-outline";
+        p.textContent = d.taskReviewCommittedBadge;
+        tags.append(p);
+      } else if (item.has_uncommitted_changes) {
+        const p = document.createElement("span");
+        p.className = "pill pill-outline-warn";
+        p.textContent = d.taskReviewUncommittedBadge;
+        tags.append(p);
+      }
+      for (const w of item.warnings || []) {
+        const wp = document.createElement("span");
+        wp.className = "pill pill-risk-high";
+        wp.textContent = w;
+        tags.append(wp);
+      }
+      if (tags.childNodes.length > 0) cmdBlock.append(tags);
+
+      if (Array.isArray(item.items) && item.items.length > 0) {
+        const files = document.createElement("div");
+        files.className = "review-file-list";
+        for (const f of item.items) {
+          const fp = document.createElement("span");
+          fp.className = "item-mono";
+          fp.textContent = f;
+          files.append(fp);
+        }
+        cmdBlock.append(files);
+      }
+      card.append(cmdBlock);
+
+      const noteInput = document.createElement("input");
+      noteInput.type = "text";
+      noteInput.className = "input review-note-input";
+      noteInput.placeholder = d.taskReviewNotePlaceholder;
+      noteInput.dataset.reviewNoteId = item.task_id;
+      if (preservedNotes.has(item.task_id)) noteInput.value = preservedNotes.get(item.task_id);
+      card.append(noteInput);
+
+      let pinInput = null;
+      if (needsPin) {
+        const pinRow = document.createElement("div");
+        pinRow.className = "approval-pin-row";
+        pinInput = document.createElement("input");
+        pinInput.type = "password";
+        pinInput.className = "input";
+        pinInput.placeholder = d.pinPlaceholder;
+        pinInput.autocomplete = "off";
+        pinInput.dataset.reviewPinId = item.task_id;
+        if (preservedPins.has(item.task_id)) pinInput.value = preservedPins.get(item.task_id);
+        pinRow.append(pinInput);
+        card.append(pinRow);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "approval-actions";
+
+      const negativeAction = item.kind === "plan" ? "reject_plan" : "request_revision";
+      const positiveAction = item.kind === "plan" ? "approve_plan" : "accept";
+
+      const negBtn = document.createElement("button");
+      negBtn.type = "button";
+      negBtn.className = "btn btn-outline";
+      negBtn.textContent = item.kind === "plan" ? d.taskReviewBtnRejectPlan : d.taskReviewBtnRevision;
+      negBtn.addEventListener("click", () =>
+        void handleDecideTaskReview(item.task_id, negativeAction, noteInput.value, null, card),
+      );
+
+      const posBtn = document.createElement("button");
+      posBtn.type = "button";
+      posBtn.className = "btn btn-primary";
+      posBtn.textContent = item.kind === "plan" ? d.taskReviewBtnApprovePlan : d.taskReviewBtnAccept;
+      posBtn.addEventListener("click", () =>
+        void handleDecideTaskReview(item.task_id, positiveAction, noteInput.value, pinInput ? pinInput.value : null, card),
+      );
+
+      actions.append(negBtn, posBtn);
+      card.append(actions);
+      container.append(card);
+    }
+  }
+
+  async function handleDecideTaskReview(taskId, action, message, pin, cardEl) {
+    const buttons = cardEl.querySelectorAll("button");
+    buttons.forEach((b) => (b.disabled = true));
+    try {
+      const res = await apiPost(`/approval/api/task-reviews/${encodeURIComponent(taskId)}/decide`, {
+        action,
+        message: message && message.trim() ? message.trim() : undefined,
+        pin: pin || undefined,
+      });
+      if (res.state) applyState(res.state);
+      showToast(t().taskReviewToastDone);
+    } catch (err) {
+      buttons.forEach((b) => (b.disabled = false));
+      if (err && err.data && err.data.state) applyState(err.data.state);
+      showToast(errorMessage(err && err.code));
+    }
   }
 
   function formatTargetWorkerLabel(raw) {
@@ -2407,6 +2975,8 @@
       $("logout-btn").classList.add("hidden");
       $("notify-btn").classList.add("hidden");
       $("timed-banner").classList.add("hidden");
+      $("schedule-alert-banner").classList.add("hidden");
+      $("schedule-alert-banner").textContent = "";
       renderHandoffNotice();
       return;
     }
@@ -2451,10 +3021,13 @@
     $("notify-btn").classList.remove("hidden");
 
     renderBanner();
+    renderScheduleAlertBanner();
     renderHandoffNotice();
     renderPendingTasks();
+    renderPendingTaskReviews();
     renderPending();
     renderTimedGrants();
+    renderScheduledGrants();
     if (!$("timed-modal-backdrop").classList.contains("hidden")) updateModalCopy(true);
     renderSessions();
     renderTokens();
@@ -3790,6 +4363,9 @@
   });
   $("rm-abort-checkbox").addEventListener("change", renderRevokeModal);
   $("rm-sessions-checkbox").addEventListener("change", renderRevokeModal);
+  $("scheduled-emergency-btn").addEventListener("click", () =>
+    void handleEmergencyStopSchedules($("scheduled-emergency-btn")),
+  );
 
   bootstrap();
 })();

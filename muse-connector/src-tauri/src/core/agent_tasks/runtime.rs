@@ -56,9 +56,9 @@ use super::model::{
     MAX_SUBTASK_DEPTH, MAX_SUMMARY_BYTES, MAX_TIMEOUT_SEC, MCP_SECTION_EVENTS_CAP, MIN_TIMEOUT_SEC,
     ManagedWorktreeState, PurgeArchivedOutcome, RevisionFeedback, SpaceGovernanceInput,
     SpacePolicy, TaskApprovalHint, TaskApprovalView, TaskDeleteOutcome, TaskDetailView, TaskEvent,
-    TaskFileDiff, TaskPlan, TaskRecord, TaskResult, TaskSpace, TaskSpaceSummary, VerificationRun,
-    WorkerIdentity, WorkspaceMode, is_decision_event, merge_effective_out_of_scope,
-    sanitize_multiline, sanitize_single_line, truncate_utf8_bytes,
+    TaskFileDiff, TaskPlan, TaskRecord, TaskRemoteReviewView, TaskResult, TaskSpace,
+    TaskSpaceSummary, VerificationRun, WorkerIdentity, WorkspaceMode, is_decision_event,
+    merge_effective_out_of_scope, sanitize_multiline, sanitize_single_line, truncate_utf8_bytes,
 };
 use super::store::{EventsUndo, IdempotencyEntry, PendingTaskRevocation, TaskStore};
 use super::trash;
@@ -1524,6 +1524,98 @@ impl AgentTaskRuntime {
         let awaiting = Self::collect_awaiting_muse_handoffs(&st);
         let recent = Self::collect_recent_muse_results(&st, now);
         (pending, awaiting, recent)
+    }
+
+    pub fn remote_review_views(&self) -> Vec<TaskRemoteReviewView> {
+        let st = self.current_state();
+        if !st.enabled {
+            return Vec::new();
+        }
+        let truncate = |s: &str, max_chars: usize| -> String {
+            let trimmed = s.trim();
+            if trimmed.chars().count() <= max_chars {
+                trimmed.to_owned()
+            } else {
+                let mut out: String = trimmed.chars().take(max_chars).collect();
+                out.push('…');
+                out
+            }
+        };
+        let mut list: Vec<TaskRemoteReviewView> = st
+            .tasks
+            .values()
+            .filter(|t| {
+                !st.is_effectively_archived(t)
+                    && t.direction == TaskDirection::MuseToAgent
+                    && matches!(
+                        t.status,
+                        AgentTaskStatus::AwaitingPlanReview | AgentTaskStatus::AwaitingReview
+                    )
+            })
+            .filter_map(|t| {
+                let worker_label = t.worker.as_ref().map(|w| w.worker_kind.clone());
+                match t.status {
+                    AgentTaskStatus::AwaitingPlanReview => {
+                        let plan = t.plan.as_ref()?;
+                        Some(TaskRemoteReviewView {
+                            task_id: t.task_id.clone(),
+                            kind: "plan",
+                            title: t.spec.title.clone(),
+                            root: t.spec.root.clone(),
+                            cwd: t.spec.cwd.clone(),
+                            token_label: t.token_label.clone(),
+                            worker_label,
+                            summary: truncate(&plan.summary, 480),
+                            items: plan.files_to_touch.iter().take(8).cloned().collect(),
+                            warnings: plan.risks.iter().take(4).cloned().collect(),
+                            changed_files_count: plan.files_to_touch.len(),
+                            has_uncommitted_changes: false,
+                            server_finalized_commit: false,
+                            updated_at: t.updated_at.clone(),
+                        })
+                    }
+                    AgentTaskStatus::AwaitingReview => {
+                        let result = t.latest_result.as_ref()?;
+                        let git = &result.git_evidence;
+                        let mut warnings = Vec::new();
+                        if !git.sensitive_paths_touched.is_empty() {
+                            warnings.push(format!(
+                                "sensitive_paths: {}",
+                                git.sensitive_paths_touched.len()
+                            ));
+                        }
+                        if !git.out_of_scope_paths_touched.is_empty() {
+                            warnings.push(format!(
+                                "out_of_scope: {}",
+                                git.out_of_scope_paths_touched.len()
+                            ));
+                        }
+                        if git.evidence_complete == Some(false) {
+                            warnings.push("evidence_incomplete".to_owned());
+                        }
+                        Some(TaskRemoteReviewView {
+                            task_id: t.task_id.clone(),
+                            kind: "result",
+                            title: t.spec.title.clone(),
+                            root: t.spec.root.clone(),
+                            cwd: t.spec.cwd.clone(),
+                            token_label: t.token_label.clone(),
+                            worker_label,
+                            summary: truncate(&result.summary, 480),
+                            items: git.task_changed_files.iter().take(8).cloned().collect(),
+                            warnings,
+                            changed_files_count: git.task_changed_files.len(),
+                            has_uncommitted_changes: git.has_uncommitted_changes,
+                            server_finalized_commit: git.server_finalized_commit,
+                            updated_at: t.updated_at.clone(),
+                        })
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        list.sort_by(|a, b| a.updated_at.cmp(&b.updated_at));
+        list
     }
 
     pub fn pending_approvals(&self) -> Vec<TaskApprovalView> {

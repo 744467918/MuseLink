@@ -698,6 +698,7 @@ export interface RunningJobView {
   started_at_ms: number;
 }
 export interface TimedGrantView {
+  schedule_rule_id?: string | null;
   grant_id: string;
   token_id: string;
   token_label: string;
@@ -710,6 +711,56 @@ export interface TimedGrantView {
   running_preview?: string | null;
   running_job_items?: RunningJobView[];
   active_sessions: number;
+}
+export type ScheduleRuleStatus =
+  | "enabled"
+  | "paused_user"
+  | "paused_idle"
+  | "paused_grant_changed"
+  | "completed_once";
+export type SchedulePattern =
+  | { kind: "once"; start_at_ms: number; duration_sec: number }
+  | { kind: "recurring"; weekdays: number[]; start_minute_of_day: number; duration_sec: number };
+export interface ScheduledGrantDraft {
+  id: string | null;
+  label: string | null;
+  token_id: string;
+  tier: TimedGrantTier;
+  pattern: SchedulePattern;
+  mute_pre_alert: boolean;
+}
+export interface ScheduledGrantView {
+  id: string;
+  label: string | null;
+  token_id: string;
+  tier: TimedGrantTier;
+  pattern: SchedulePattern;
+  status: ScheduleRuleStatus;
+  skip_next_start_ms: number | null;
+  mute_pre_alert: boolean;
+  idle_windows_count: number;
+  idle_since_ms: number | null;
+  last_activated_at_ms: number | null;
+  last_skipped_reason: string | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+export interface UpcomingAlert {
+  rule_id: string;
+  label: string | null;
+  token_id: string;
+  token_label: string;
+  tier: TimedGrantTier;
+  start_at_ms: number;
+  duration_sec: number;
+  starts_in_sec: number;
+  muted: boolean;
+}
+export interface ScheduledGrantsSnapshot {
+  rules: ScheduledGrantView[];
+  upcoming_alerts: UpcomingAlert[];
+  tampered_alert: string | null;
+  storage_backend: string;
 }
 export interface RevokeTimedOutcome {
   revoked_grants: number;
@@ -798,6 +849,7 @@ export interface Snapshot {
   pending_connection_switch?: ConnectionSwitchView | null;
   exec_sessions: SessionGrantView[];
   timed_grants: TimedGrantView[];
+  scheduled_grants?: ScheduledGrantsSnapshot;
   recent_execs: RecentExecView[];
   agent_tasks?: AgentTasksSnapshot;
   cli_runner?: CliRunnerSnapshot;
@@ -956,6 +1008,7 @@ export function useBridge() {
   const fastPoll = snapshot?.index_status?.state === "indexing"
     || Boolean(snapshot?.file_access && snapshot.file_access.search !== "off" && snapshot.index_status?.state === "waiting")
     || Boolean(snapshot?.pending_approvals?.length)
+    || Boolean(snapshot?.scheduled_grants?.upcoming_alerts?.length)
     || Boolean(snapshot?.remote_approval?.pending_pairing);
   const toolMissing = Boolean(
     snapshot

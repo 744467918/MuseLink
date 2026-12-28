@@ -5,6 +5,7 @@ import FileAccessPanel from "@/components/file-access-panel";
 import { GrantTime } from "@/components/grant-time";
 import RevokeTimedGrantsDialog, { reportRevocation } from "@/components/revoke-timed-grants-dialog";
 import RunningJobsPopover from "@/components/running-jobs-popover";
+import ScheduledGrantsSection from "@/components/scheduled-grants-section";
 import TimedGrantDialog from "@/components/timed-grant-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -306,6 +307,9 @@ export default function Roots({
                           >
                             <div className="flex flex-wrap items-center gap-2 font-mono">
                               <span className="text-caption text-foreground">{grant.token_label}</span>
+                              {grant.schedule_rule_id ? (
+                                <Badge variant="outline">{t("预约")}</Badge>
+                              ) : null}
                               <span className="text-xs text-foreground/90">
                                 {grant.tier === "full" ? t("完全放行") : t("沙箱内免审批")}
                               </span>
@@ -381,6 +385,14 @@ export default function Roots({
                       </div>
                     ) : null}
                   </div>
+
+                  <Separator />
+                  <ScheduledGrantsSection
+                    bridge={bridge}
+                    execAvailable={execAvailable}
+                    hasExecTokens={hasExecTokens}
+                    confirm={confirm}
+                  />
                 </>
               ) : null}
             </CardContent>

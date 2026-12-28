@@ -3112,3 +3112,137 @@ test("v0.8.0 Phase 1b: space editor supports claim-only pool (disable_auto_cli) 
   assert.equal(updateCall.args.policy?.disable_auto_cli, true);
   assert.equal(updateCall.args.policy?.default_worker ?? null, null);
 });
+
+test("v0.8.0 Phase 3: desktop scheduled grants section skips next and creates via quick template", async t => {
+  const now = Date.now();
+  const { page, calls } = await setup(t, false, {
+    language: "zh-CN",
+    tokens: [
+      {
+        id: "tok_sched_1",
+        grant_version: "gv1",
+        muse_name: "BlueBean",
+        note: "main",
+        token_hint: "mfa_...1234",
+        enabled: true,
+        effective_exec: true,
+      },
+    ],
+    scheduled_grants: {
+      rules: [
+        {
+          id: "sch_night_1",
+          label: "夜间队列",
+          token_id: "tok_sched_1",
+          tier: "sandbox",
+          pattern: { kind: "recurring", weekdays: [1, 2, 3, 4, 5, 6, 7], start_minute_of_day: 0, duration_sec: 28800 },
+          status: "enabled",
+          skip_next_start_ms: null,
+          mute_pre_alert: false,
+          idle_windows_count: 0,
+          idle_since_ms: null,
+          last_activated_at_ms: null,
+          last_skipped_reason: null,
+          created_at_ms: now - 10000,
+          updated_at_ms: now - 10000,
+        },
+      ],
+      upcoming_alerts: [],
+      tampered_alert: null,
+      storage_backend: "dpapi",
+    },
+  });
+
+  await page.getByText("定时预约放行", { exact: true }).waitFor();
+  await page.getByText("夜间队列", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "跳过下次" }).click();
+  await page.waitForFunction(() => window.calls.some((c) => c.command === "skip_next_scheduled_grant"));
+  const skipCall = (await calls()).find((c) => c.command === "skip_next_scheduled_grant");
+  assert.equal(skipCall.args.ruleId, "sch_night_1");
+
+  await page.getByRole("button", { name: "新建预约" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "夜间沙箱 · 每日 00:00 (8h)" }).click();
+  await dialog.getByRole("button", { name: "保存预约" }).click();
+  await page.waitForFunction(() => window.calls.some((c) => c.command === "upsert_scheduled_grant"));
+  const upsertCall = (await calls()).find((c) => c.command === "upsert_scheduled_grant");
+  assert.equal(upsertCall.args.input.tier, "sandbox");
+  assert.equal(upsertCall.args.input.pattern.kind, "recurring");
+  assert.equal(upsertCall.args.input.pattern.duration_sec, 28800);
+});
+
+test("v0.8.0 Phase 3: remote approval console renders quiet 5-min alert bar, read-only schedules stop, and task plan review", async t => {
+  const now = Date.now();
+  const { page, calls } = await setup(t, true, {
+    language: "zh-CN",
+    server_now_ms: now,
+    scheduled_grants: [
+      {
+        id: "sch_night_1",
+        label: "夜间队列",
+        token_id: "A",
+        tier: "sandbox",
+        pattern: { kind: "recurring", weekdays: [1, 2, 3, 4, 5, 6, 7], start_minute_of_day: 0, duration_sec: 28800 },
+        status: "enabled",
+        skip_next_start_ms: null,
+        mute_pre_alert: false,
+      },
+    ],
+    upcoming_alerts: [
+      {
+        rule_id: "sch_night_1",
+        label: "夜间队列",
+        token_id: "A",
+        token_label: "A",
+        tier: "sandbox",
+        start_at_ms: now + 180000,
+        duration_sec: 28800,
+        starts_in_sec: 180,
+        muted: false,
+      },
+    ],
+    pending_task_reviews: [
+      {
+        task_id: "tsk_rev_1",
+        kind: "plan",
+        title: "Refactor auth helper",
+        root: "work",
+        cwd: "src",
+        token_label: "BlueBean",
+        worker_label: "codex",
+        summary: "Update token refresh helper cleanly",
+        items: ["src/auth.rs"],
+        warnings: [],
+        changed_files_count: 1,
+        has_uncommitted_changes: false,
+        server_finalized_commit: false,
+        updated_at: "2026-12-28T00:00:00Z",
+      },
+    ],
+  });
+
+  // 1. Quiet 5-min alert bar & skip-once.
+  await page.locator("#schedule-alert-banner").getByText("即将按预约自动放行 · 夜间队列").waitFor();
+  await page.locator("#schedule-alert-banner").getByRole("button", { name: "跳过本次" }).click();
+  await page.waitForFunction(() =>
+    window.calls.some((c) => c.command === "/approval/api/scheduled-grants/sch_night_1/skip-next"),
+  );
+
+  // 2. Read-only schedules card & PIN-free emergency stop.
+  await page.locator("#scheduled-section").getByText("夜间队列").waitFor();
+  await page.locator("#scheduled-emergency-btn").click();
+  await page.waitForFunction(() =>
+    window.calls.some((c) => c.command === "/approval/api/scheduled-grants/emergency-stop"),
+  );
+
+  // 3. Collaboration plan review card & approve_plan action.
+  await page.locator("#task-review-section").getByText("Refactor auth helper").waitFor();
+  await page.locator("#task-review-section").getByRole("button", { name: "批准计划" }).click();
+  await page.waitForFunction(() =>
+    window.calls.some((c) => c.command === "/approval/api/task-reviews/tsk_rev_1/decide"),
+  );
+  const reviewCall = (await calls()).find(
+    (c) => c.command === "/approval/api/task-reviews/tsk_rev_1/decide",
+  );
+  assert.equal(reviewCall.args.action, "approve_plan");
+});

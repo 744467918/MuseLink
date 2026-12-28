@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 
-use super::agent_tasks::TaskError;
+use super::agent_tasks::{AgentTaskReplyRequest, TaskError, model::AgentTaskReplyAction};
 use super::api::ApiState;
 use super::audit::{AuditEntry, now_iso};
 use super::exec_policy::RiskTier;
@@ -54,6 +54,10 @@ pub(crate) fn router(state: ApiState) -> Router {
         .route(
             "/api/task-approvals/{id}/decide",
             post(api_decide_task_approval),
+        )
+        .route(
+            "/api/task-reviews/{id}/decide",
+            post(api_decide_task_review),
         )
         .route(
             "/api/scheduled-grants/{id}/skip-next",
@@ -406,6 +410,10 @@ fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice
         .agent_tasks()
         .map(|t| t.remote_approval_views())
         .unwrap_or_default();
+    let pending_task_reviews = state
+        .agent_tasks()
+        .map(|t| t.remote_review_views())
+        .unwrap_or_default();
 
     json!({
         "authenticated": true,
@@ -429,11 +437,13 @@ fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice
         "server_now_ms": views.server_now_ms,
         "pending_approvals": views.pending_approvals,
         "pending_task_approvals": pending_task_approvals,
+        "pending_task_reviews": pending_task_reviews,
         "awaiting_muse_handoffs": awaiting_muse_handoffs,
         "recent_muse_results": recent_muse_results,
         "timed_grants": views.timed_grants,
-        "scheduled_grants":scheduled.rules,
-        "upcoming_alerts":scheduled.upcoming_alerts,
+        "scheduled_grants": scheduled.rules,
+        "scheduled_grants_tampered": scheduled.tampered_alert,
+        "upcoming_alerts": scheduled.upcoming_alerts,
         "sessions": views.sessions,
         "tokens": tokens,
         "recent_execs": views.recent_execs,
@@ -974,6 +984,118 @@ async fn api_decide_task_approval(
                 &state,
                 "POST",
                 "/approval/api/task-approvals/decide",
+                true,
+                Some(format!("rejected:{id}")),
+                status.as_u16(),
+                Some(actor_label),
+            );
+            json_response(
+                status,
+                json!({
+                    "error": code,
+                    "state": build_state_payload(&state, Some(&device)),
+                }),
+            )
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskReviewDecideRequest {
+    action: String,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    pin: Option<String>,
+}
+
+async fn api_decide_task_review(
+    State(state): State<ApiState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let device = match authenticate_mutation(&state, &parts.headers) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    let payload: TaskReviewDecideRequest = match read_json_body(body).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let (action, requires_pin) = match payload.action.as_str() {
+        "approve_plan" => (AgentTaskReplyAction::ApprovePlan, true),
+        "reject_plan" => (AgentTaskReplyAction::RejectPlan, false),
+        "accept" => (AgentTaskReplyAction::Accept, true),
+        "request_revision" => (AgentTaskReplyAction::RequestRevision, false),
+        _ => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": "invalid_action",
+                    "allowed": ["approve_plan", "reject_plan", "accept", "request_revision"],
+                }),
+            );
+        }
+    };
+    let Some(tasks) = state.agent_tasks() else {
+        return json_response(
+            StatusCode::NOT_FOUND,
+            json!({"error": "agent_tasks_unavailable"}),
+        );
+    };
+    let remote = state.remote_approval().unwrap();
+    let actor_label = format!("remote_web:{}:{}", device.device_id, device.label);
+    if requires_pin
+        && remote.has_pin()
+        && let Err(err) = remote.verify_pin_if_configured(payload.pin.as_deref())
+    {
+        record_audit(
+            &state,
+            "POST",
+            "/approval/api/task-reviews/decide",
+            true,
+            Some(format!("pin_failed:{id}")),
+            if err == PinVerifyError::Locked {
+                429
+            } else {
+                403
+            },
+            Some(actor_label),
+        );
+        return pin_error_response(err);
+    }
+    let reply_req = AgentTaskReplyRequest {
+        action,
+        message: payload
+            .message
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        ..Default::default()
+    };
+    match tasks.reply_task(None, &actor_label, &id, reply_req) {
+        Ok(_) => {
+            record_audit(
+                &state,
+                "POST",
+                "/approval/api/task-reviews/decide",
+                true,
+                Some(format!("{id}:action={}", payload.action)),
+                200,
+                Some(actor_label),
+            );
+            json_response(
+                StatusCode::OK,
+                json!({"ok": true, "state": build_state_payload(&state, Some(&device))}),
+            )
+        }
+        Err(err) => {
+            let (status, code) = task_approval_error(&err);
+            record_audit(
+                &state,
+                "POST",
+                "/approval/api/task-reviews/decide",
                 true,
                 Some(format!("rejected:{id}")),
                 status.as_u16(),
@@ -1808,5 +1930,238 @@ mod tests {
             assert_eq!(status, StatusCode::CONFLICT, "{msg}");
             assert_eq!(body["error"], "full_grant_conflict", "{msg}");
         }
+    }
+
+    #[tokio::test]
+    async fn phase3_remote_task_reviews_plan_and_accept_honor_c04_and_pin() {
+        use super::super::access::{AccessPolicy, GrantScope, ScopeMode};
+        use super::super::access_runtime::AccessRuntime;
+        use super::super::agent_tasks::{
+            AgentTaskRuntime, AgentTaskSubmitRequest, PlanSubmitInput, ResultSubmitInput,
+        };
+        use super::super::agent_tokens::{AgentTaskInboxMode, AgentTokenDraft, AgentTokenScopes};
+        use super::super::api::{ApiOptions, BridgePaths};
+        use super::super::config::BridgeConfig;
+        use super::super::remote_approval::{RemoteApprovalMode, RemoteApprovalRuntime};
+        use crate::profile::{ProfileKind, RuntimeProfile};
+        use tower::ServiceExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "muselink-p3-review-{}",
+            super::super::token::generate()
+        ));
+        std::fs::create_dir_all(base.join("work")).unwrap();
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: base.clone(),
+            onboarding_qa: false,
+        };
+        let (access, err) = AccessRuntime::open(&profile);
+        assert!(err.is_none());
+        access
+            .save_and_reconcile(
+                AccessPolicy {
+                    mode: ScopeMode::Folders,
+                    roots: [("work".into(), base.join("work"))].into(),
+                    read: GrantScope::Folders,
+                    write: GrantScope::Folders,
+                    search: GrantScope::Folders,
+                    ..Default::default()
+                },
+                true,
+                || {},
+            )
+            .unwrap();
+        let issued = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "c04-locked".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: true,
+                        exec: false,
+                        agent_tasks: true,
+                    },
+                    agent_task_inbox_mode: AgentTaskInboxMode::NotifyDirect,
+                    require_task_approval: true,
+                    ..Default::default()
+                },
+                true,
+                |_| {},
+            )
+            .unwrap();
+        let principal = access.principal_by_id(&issued.token.id).unwrap();
+        let tasks = AgentTaskRuntime::new(
+            &base,
+            true,
+            super::super::agent_tasks::WorkspaceMode::Inplace,
+            AgentTaskInboxMode::NotifyDirect,
+            access.clone(),
+        );
+        let submitted = tasks
+            .submit_task(
+                &principal,
+                AgentTaskSubmitRequest {
+                    title: "Remote review target".into(),
+                    goal: "Verify plan approval and acceptance on /approval".into(),
+                    root: "work".into(),
+                    cwd: String::new(),
+                    scope_paths: vec![],
+                    context_refs: vec![],
+                    acceptance_criteria: vec!["ok".into()],
+                    out_of_scope: vec!["none".into()],
+                    instructions: None,
+                    require_plan_review: true,
+                    workspace_mode: None,
+                    space: None,
+                    parent_task_id: None,
+                    depends_on: vec![],
+                    timeout_sec: None,
+                    max_revisions: None,
+                    target_worker: None,
+                    idempotency_key: "p3-remote-review-key".into(),
+                },
+                "127.0.0.1",
+            )
+            .unwrap();
+        let task_id = submitted.1.task_id;
+        // Token has require_task_approval=true so initial intake enters AwaitingApproval first.
+        tasks
+            .decide_approval(&task_id, true, "desktop", None)
+            .unwrap();
+        tasks
+            .claim_task(
+                &task_id,
+                super::super::agent_tasks::WorkerIdentity {
+                    worker_kind: "codex".into(),
+                    worker_id: "w1".into(),
+                    worker_name: None,
+                    worker_session_id: None,
+                    external_ref: None,
+                    identity_verified: false,
+                    identity_source: "self_reported".into(),
+                },
+                None,
+            )
+            .unwrap();
+        tasks
+            .submit_plan(
+                &task_id,
+                "w1",
+                PlanSubmitInput {
+                    summary: "Plan to edit file".into(),
+                    files_to_touch: vec!["src/a.rs".into()],
+                    risks: vec!["low".into()],
+                },
+            )
+            .unwrap();
+
+        let (remote, rem_err) =
+            RemoteApprovalRuntime::open(&base, true, RemoteApprovalMode::RemotePreferred);
+        assert!(rem_err.is_none());
+        remote.set_pin("135790").unwrap();
+        let pair = remote.create_pairing_code("phone").unwrap();
+        let (device, cookie) = remote
+            .redeem_pairing_code(&pair.code, Some("phone"), Some("test"), |_| {})
+            .unwrap();
+        let (state, _rx) = ApiState::new(
+            BridgeConfig::default(),
+            "legacy".into(),
+            BridgePaths {
+                config: base.join("config.json"),
+                token: base.join("token"),
+                audit: base.join("remote.log"),
+            },
+            ApiOptions::default(),
+        );
+        state.attach_access(access);
+        state.attach_agent_tasks(tasks.clone());
+        state.attach_remote_approval(remote);
+        let app = router(state);
+
+        let call = |method: &str, path: &str, body: Value| {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "https://localhost")
+                .header(header::COOKIE, format!("{APPROVAL_COOKIE_NAME}={cookie}"))
+                .header(APPROVAL_CSRF_HEADER, &device.csrf_token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            app.clone().oneshot(req)
+        };
+
+        // 1. /api/state exposes the pending plan review cleanly.
+        let r_state = call("GET", "/api/state", json!({})).await.unwrap();
+        assert_eq!(r_state.status(), StatusCode::OK);
+        let st_body: Value =
+            serde_json::from_slice(&to_bytes(r_state.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(st_body["pending_task_reviews"][0]["task_id"], task_id);
+        assert_eq!(st_body["pending_task_reviews"][0]["kind"], "plan");
+
+        // 2. approve_plan without PIN is rejected (403) when PIN is configured.
+        let r_no_pin = call(
+            "POST",
+            &format!("/api/task-reviews/{task_id}/decide"),
+            json!({ "action": "approve_plan" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_no_pin.status(), StatusCode::FORBIDDEN);
+
+        // 3. approve_plan with PIN succeeds even though token has require_task_approval=true (C-04).
+        let r_plan = call(
+            "POST",
+            &format!("/api/task-reviews/{task_id}/decide"),
+            json!({ "action": "approve_plan", "pin": "135790" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_plan.status(), StatusCode::OK);
+
+        // 4. Submit result -> appears as kind="result" and accepts remotely with PIN.
+        tasks
+            .submit_result(
+                &task_id,
+                "w1",
+                ResultSubmitInput {
+                    summary: "Completed cleanly".into(),
+                    verification_runs: vec![],
+                    checklist: vec![],
+                    failed_attempts: vec![],
+                    unverified: vec![],
+                    side_effects: vec![],
+                    self_reported_usage: None,
+                    external_ref: None,
+                },
+            )
+            .unwrap();
+        let r_accept = call(
+            "POST",
+            &format!("/api/task-reviews/{task_id}/decide"),
+            json!({ "action": "accept", "pin": "135790", "message": "LGTM" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_accept.status(), StatusCode::OK);
+        let acc_body: Value =
+            serde_json::from_slice(&to_bytes(r_accept.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            acc_body["pending_task_reviews"].as_array().map(Vec::len),
+            None
+        );
+        assert_eq!(
+            acc_body["state"]["pending_task_reviews"]
+                .as_array()
+                .map(Vec::len),
+            Some(0)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1405,6 +1405,27 @@ pub struct TaskApprovalHint {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct TaskRemoteReviewView {
+    pub task_id: String,
+    pub kind: &'static str,
+    pub title: String,
+    pub root: String,
+    pub cwd: String,
+    pub token_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_label: Option<String>,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    pub changed_files_count: usize,
+    pub has_uncommitted_changes: bool,
+    pub server_finalized_commit: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct TaskApprovalView {
     pub target_worker: Option<TargetWorker>,
     pub effective_target_worker: Option<TargetWorker>,

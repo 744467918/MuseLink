@@ -10,6 +10,7 @@
 </head>
 <body>
   <div id="timed-banner" class="timed-banner hidden" role="group"></div>
+  <div id="schedule-alert-banner" class="schedule-alert-banner hidden" role="status" aria-live="polite"></div>
   <span class="announcement" id="grant-announcement" role="status" aria-atomic="true"></span>
 
   <header class="topbar">
@@ -124,6 +125,17 @@
           <div id="task-pending-list" class="stack-md"></div>
         </section>
 
+        <!-- Pending Collaboration Task Plan / Result Reviews -->
+        <section id="task-review-section" class="card hidden">
+          <div class="section-head">
+            <div class="section-head-copy">
+              <h2 id="task-review-title"></h2>
+              <p id="task-review-sub" class="muted small"></p>
+            </div>
+          </div>
+          <div id="task-review-list" class="stack-md"></div>
+        </section>
+
         <!-- Pending Approvals -->
         <section class="card">
           <div class="section-head">
@@ -174,6 +186,19 @@
           <div id="timed-add-row" class="hidden">
             <button id="timed-add-btn" class="btn btn-outline btn-sm timed-add-btn" type="button"></button>
           </div>
+        </section>
+
+        <!-- Scheduled Auto-Approve (Read-only + PIN-free Emergency Stop) -->
+        <section id="scheduled-section" class="card">
+          <div class="section-head">
+            <div class="section-head-copy">
+              <h2 id="scheduled-title"></h2>
+              <p id="scheduled-sub" class="muted small"></p>
+            </div>
+            <button id="scheduled-emergency-btn" class="btn btn-danger-confirm btn-sm hidden" type="button"></button>
+          </div>
+          <div id="scheduled-tampered-alert" class="alert alert-danger hidden" role="alert"></div>
+          <div id="scheduled-list" class="stack-sm"></div>
         </section>
 
         <!-- Active 4h Sessions -->
