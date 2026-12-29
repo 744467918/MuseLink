@@ -1942,6 +1942,7 @@ impl AgentTaskRuntime {
     pub(crate) fn hook_task_lifecycle(
         &self,
         task_id: &str,
+        expected_queued_seq: u64,
     ) -> crate::core::enqueue_hooks::HookTaskLifecycle {
         use crate::core::enqueue_hooks::HookTaskLifecycle;
         let st = self.state.lock().unwrap();
@@ -1950,6 +1951,24 @@ impl AgentTaskRuntime {
         };
         if st.is_effectively_archived(task) {
             return HookTaskLifecycle::StopNow;
+        }
+        if matches!(
+            task.status,
+            AgentTaskStatus::WaitingDependencies
+                | AgentTaskStatus::BlockedByDependency
+                | AgentTaskStatus::AwaitingApproval
+                | AgentTaskStatus::AwaitingMuseAck
+                | AgentTaskStatus::MuseAcked
+                | AgentTaskStatus::Failed
+                | AgentTaskStatus::TimedOut
+                | AgentTaskStatus::Cancelled
+                | AgentTaskStatus::Denied
+                | AgentTaskStatus::Expired
+        ) {
+            return HookTaskLifecycle::StopNow;
+        }
+        if task.effective_queued_seq() != expected_queued_seq {
+            return HookTaskLifecycle::Superseded;
         }
         match task.status {
             AgentTaskStatus::Queued => HookTaskLifecycle::Queued,
@@ -1963,16 +1982,7 @@ impl AgentTaskRuntime {
             AgentTaskStatus::AwaitingReview
             | AgentTaskStatus::Completed
             | AgentTaskStatus::EscalatedToUser => HookTaskLifecycle::GracefulFinish,
-            AgentTaskStatus::WaitingDependencies
-            | AgentTaskStatus::BlockedByDependency
-            | AgentTaskStatus::AwaitingApproval
-            | AgentTaskStatus::AwaitingMuseAck
-            | AgentTaskStatus::MuseAcked
-            | AgentTaskStatus::Failed
-            | AgentTaskStatus::TimedOut
-            | AgentTaskStatus::Cancelled
-            | AgentTaskStatus::Denied
-            | AgentTaskStatus::Expired => HookTaskLifecycle::StopNow,
+            _ => HookTaskLifecycle::StopNow,
         }
     }
 

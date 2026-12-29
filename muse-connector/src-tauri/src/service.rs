@@ -3478,13 +3478,15 @@ impl ServiceController {
         mut run: HookRun,
         expected: Option<QueuedHookCandidate>,
     ) -> EnqueueHookRunView {
+        let should_wake_commands = run.is_command() && !run.busy();
         let monitor = expected.as_ref().map(|candidate| {
             let events = self.agent_tasks.subscribe();
             let tasks = Arc::clone(&self.agent_tasks);
             let task_id = candidate.task_id.clone();
+            let expected_seq = candidate.queued_seq;
             enqueue_hooks::HookTaskMonitor {
                 events,
-                query: Box::new(move || tasks.hook_task_lifecycle(&task_id)),
+                query: Box::new(move || tasks.hook_task_lifecycle(&task_id, expected_seq)),
             }
         });
         let view = run
@@ -3508,6 +3510,14 @@ impl ServiceController {
         let _ = tauri::async_runtime::spawn_blocking(move || api.audit().record(&entry)).await;
         self.status.send_modify(|_| {});
         drop(run);
+        if should_wake_commands
+            && !self.maintenance.load(Ordering::Acquire)
+            && !self.exiting.load(Ordering::Acquire)
+            && self.agent_tasks.is_enabled()
+        {
+            self.enqueue_hooks.clear_command_busy();
+            self.dispatch_queued_hooks();
+        }
         view
     }
 
@@ -6419,13 +6429,16 @@ mod tests {
             }
             let dir = exe.parent().unwrap();
             let args: Vec<_> = std::env::args().skip(1).collect();
-            if args.last().is_some_and(|s| s == "descendant") {
+            if args.last().is_some_and(|s| s == "ignore-stdin") {
+                return;
+            }
+            if args.iter().any(|s| s == "descendant") {
                 let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                std::fs::write(
-                    dir.join("child.port"),
-                    socket.local_addr().unwrap().to_string(),
-                )
-                .unwrap();
+                let addr = socket.local_addr().unwrap().to_string();
+                std::fs::write(dir.join("child.port"), &addr).unwrap();
+                if let Some(tag) = args.last().filter(|s| s.starts_with("tsk_")) {
+                    std::fs::write(dir.join(format!("child-{tag}.port")), &addr).unwrap();
+                }
                 std::thread::sleep(Duration::from_secs(30));
                 return;
             }
@@ -6437,13 +6450,18 @@ mod tests {
             .unwrap();
             if args.last().is_some_and(|s| s == "slow") {
                 let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                std::fs::write(
-                    dir.join("parent.port"),
-                    socket.local_addr().unwrap().to_string(),
-                )
-                .unwrap();
+                let addr = socket.local_addr().unwrap().to_string();
+                std::fs::write(dir.join("parent.port"), &addr).unwrap();
+                let tag = body["task_id"].as_str().unwrap_or_default().to_owned();
+                if tag.starts_with("tsk_") {
+                    std::fs::write(dir.join(format!("parent-{tag}.port")), &addr).unwrap();
+                }
+                let mut child_args = vec!["--exact", FIXTURE, "descendant"];
+                if tag.starts_with("tsk_") {
+                    child_args.push(&tag);
+                }
                 let mut child = std::process::Command::new(&exe)
-                    .args(["--exact", FIXTURE, "descendant"])
+                    .args(child_args)
                     .spawn()
                     .unwrap();
                 child.wait().unwrap();
@@ -6459,6 +6477,15 @@ mod tests {
         async fn verify_tree_gone(ctrl: &ServiceController) {
             for file in ["parent.port", "child.port"] {
                 let addr = std::fs::read_to_string(ctrl.profile.home.join(file)).unwrap();
+                p2_wait(ctrl, || std::net::TcpListener::bind(&addr).is_ok()).await;
+            }
+        }
+
+        async fn verify_tagged_tree_gone(ctrl: &ServiceController, task_id: &str) {
+            for prefix in ["parent", "child"] {
+                let path = ctrl.profile.home.join(format!("{prefix}-{task_id}.port"));
+                p2_wait(ctrl, || path.is_file()).await;
+                let addr = std::fs::read_to_string(&path).unwrap();
                 p2_wait(ctrl, || std::net::TcpListener::bind(&addr).is_ok()).await;
             }
         }
@@ -6737,10 +6764,11 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn phase4b_11_command_auto_extends_on_claim_isolates_webhooks_and_cancels_tree() {
+        async fn phase4b_11_command_auto_extends_on_claim_isolates_webhooks_and_wakes_queued() {
             let (ctrl, p) = setup().await;
+            // Generous startup margin for slower CI runners while staying fast.
             ctrl.enqueue_hooks
-                .set_test_timings(Duration::from_millis(500), Duration::from_millis(400));
+                .set_test_timings(Duration::from_millis(1800), Duration::from_millis(800));
             let exe = fixture(&ctrl);
             let (listener, mut cfg) = server().await;
             cfg.rules[0].id = "ehk_wh".into();
@@ -6754,53 +6782,87 @@ mod tests {
             cfg.rules.push(cmd_rule);
             ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
 
-            // 1) Unclaimed slow command times out after claim_grace (~500ms) and cleans up tree.
+            // 1) Unclaimed slow command waits until tree is up, times out after claim_grace, and reaps tree.
             let t_unclaimed = p2_queue(&ctrl, &p, Some(LocalCliTool::Codex), false);
-            p2_wait(&ctrl, || !recent(&ctrl).is_empty()).await;
-            assert_eq!(recent(&ctrl)[0].task_id, t_unclaimed);
-            assert_eq!(recent(&ctrl)[0].status, "timed_out");
-            verify_tree_gone(&ctrl).await;
-            let _ = std::fs::remove_file(ctrl.profile.home.join("parent.port"));
-            let _ = std::fs::remove_file(ctrl.profile.home.join("child.port"));
+            let unclaimed_child = ctrl.profile.home.join(format!("child-{t_unclaimed}.port"));
+            p2_wait(&ctrl, || unclaimed_child.is_file()).await;
+            p2_wait(&ctrl, || {
+                recent(&ctrl).iter().any(|r| r.task_id == t_unclaimed)
+            })
+            .await;
+            let unclaimed_run = recent(&ctrl)
+                .into_iter()
+                .find(|r| r.task_id == t_unclaimed)
+                .unwrap();
+            assert_eq!(unclaimed_run.status, "timed_out");
+            verify_tagged_tree_gone(&ctrl, &t_unclaimed).await;
 
-            // 2) Claimed slow command auto-extends past claim_grace (500ms), does NOT starve webhooks,
-            //    and terminates immediately with tree cleanup when the task is cancelled.
-            let t_claimed = p2_queue(&ctrl, &p, Some(LocalCliTool::Codex), false);
-            p2_wait(&ctrl, || ctrl.profile.home.join("child.port").is_file()).await;
-            claim(&ctrl, &t_claimed);
-            tokio::time::sleep(Duration::from_millis(800)).await;
+            // 2) Fill BOTH command slots with 2 claimed slow commands past claim_grace.
+            let t1 = p2_queue(&ctrl, &p, Some(LocalCliTool::Codex), false);
+            let t1_child = ctrl.profile.home.join(format!("child-{t1}.port"));
+            p2_wait(&ctrl, || t1_child.is_file()).await;
+            claim(&ctrl, &t1);
+
+            let t2 = p2_queue(&ctrl, &p, Some(LocalCliTool::Codex), false);
+            let t2_child = ctrl.profile.home.join(format!("child-{t2}.port"));
+            p2_wait(&ctrl, || t2_child.is_file()).await;
+            claim(&ctrl, &t2);
+
+            // Wait past claim_grace to prove BOTH claimed commands auto-extended.
+            tokio::time::sleep(Duration::from_millis(2100)).await;
             assert!(
-                recent(&ctrl).iter().all(|r| r.task_id != t_claimed),
-                "claimed command hook must stay alive past 500ms claim_grace"
+                recent(&ctrl)
+                    .iter()
+                    .all(|r| r.task_id != t1 && r.task_id != t2),
+                "both claimed commands must stay alive past 1800ms claim_grace"
             );
 
-            // While command slot is busy, a webhook for another task still fires promptly!
+            // 3) While BOTH command slots are full:
+            //    (a) a 3rd command task records skipped_busy (without permanently burning seen),
+            //    (b) a webhook task STILL fires promptly through the isolated webhook pool!
+            let t3 = p2_queue(&ctrl, &p, Some(LocalCliTool::Codex), false);
+            p2_wait(&ctrl, || {
+                recent(&ctrl)
+                    .iter()
+                    .any(|r| r.task_id == t3 && r.status == "skipped_busy")
+            })
+            .await;
+
             let t_wh = p2_queue(&ctrl, &p, Some(LocalCliTool::Claude), false);
             let body = accept(&listener).await;
             assert_eq!(body["task_id"], t_wh);
 
-            // Cancelling the claimed task immediately stops the running hook process tree.
+            // 4) Cancel t1 -> t1's tree is immediately reaped AND releasing its command slot
+            //    automatically wakes t3!
             ctrl.agent_tasks
-                .cancel_task(None, "desktop:local", &t_claimed, Some("stop hook"))
+                .cancel_task(None, "desktop:local", &t1, Some("stop hook"))
                 .unwrap();
             p2_wait(&ctrl, || {
-                recent(&ctrl).iter().any(|r| r.task_id == t_claimed)
+                recent(&ctrl)
+                    .iter()
+                    .any(|r| r.task_id == t1 && r.status == "cancelled")
             })
             .await;
-            let run = recent(&ctrl)
-                .into_iter()
-                .find(|r| r.task_id == t_claimed)
+            verify_tagged_tree_gone(&ctrl, &t1).await;
+
+            let t3_child = ctrl.profile.home.join(format!("child-{t3}.port"));
+            p2_wait(&ctrl, || t3_child.is_file()).await;
+            ctrl.agent_tasks
+                .cancel_task(None, "desktop:local", &t2, Some("cleanup"))
                 .unwrap();
-            assert_eq!(run.status, "cancelled");
-            verify_tree_gone(&ctrl).await;
+            ctrl.agent_tasks
+                .cancel_task(None, "desktop:local", &t3, Some("cleanup"))
+                .unwrap();
+            verify_tagged_tree_gone(&ctrl, &t2).await;
+            verify_tagged_tree_gone(&ctrl, &t3).await;
             cleanup(ctrl).await;
         }
 
         #[tokio::test]
-        async fn phase4b_12_command_graceful_finish_reaps_hung_cli_after_submit() {
+        async fn phase4b_12_command_graceful_finish_and_superseded_reclaim_isolation() {
             let (ctrl, p) = setup().await;
             ctrl.enqueue_hooks
-                .set_test_timings(Duration::from_millis(500), Duration::from_millis(350));
+                .set_test_timings(Duration::from_millis(1800), Duration::from_millis(800));
             let exe = fixture(&ctrl);
             ctrl.save_enqueue_hooks_config(local(
                 &exe,
@@ -6808,15 +6870,18 @@ mod tests {
             ))
             .await
             .unwrap();
+
+            // 1) GracefulFinish after submit_result: survives initial portion of 800ms grace,
+            //    then gets reaped when hung past 800ms.
             let id = p2_queue(&ctrl, &p, None, false);
-            p2_wait(&ctrl, || ctrl.profile.home.join("child.port").is_file()).await;
+            let id_child = ctrl.profile.home.join(format!("child-{id}.port"));
+            p2_wait(&ctrl, || id_child.is_file()).await;
             claim(&ctrl, &id);
-            tokio::time::sleep(Duration::from_millis(700)).await;
+            tokio::time::sleep(Duration::from_millis(2000)).await;
             assert!(
-                recent(&ctrl).is_empty(),
+                recent(&ctrl).iter().all(|r| r.task_id != id),
                 "claimed command must auto-extend past claim_grace"
             );
-            // Submit result -> GracefulFinish starts 350ms grace window; hung slow fixture is reaped.
             ctrl.agent_tasks
                 .submit_result(
                     &id,
@@ -6827,10 +6892,66 @@ mod tests {
                     },
                 )
                 .unwrap();
-            p2_wait(&ctrl, || !recent(&ctrl).is_empty()).await;
-            assert_eq!(recent(&ctrl)[0].task_id, id);
-            assert_eq!(recent(&ctrl)[0].status, "timed_out");
-            verify_tree_gone(&ctrl).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert!(
+                recent(&ctrl).iter().all(|r| r.task_id != id),
+                "graceful finish must not kill immediately before finish_grace"
+            );
+            p2_wait(&ctrl, || recent(&ctrl).iter().any(|r| r.task_id == id)).await;
+            let run = recent(&ctrl).into_iter().find(|r| r.task_id == id).unwrap();
+            assert_eq!(run.status, "timed_out");
+            verify_tagged_tree_gone(&ctrl, &id).await;
+
+            // 2) Superseded round: release_claim + immediate re-claim by another worker MUST lock
+            //    the old hook's exit grace so it cannot piggyback on the new round!
+            let id2 = p2_queue(&ctrl, &p, None, false);
+            let id2_child = ctrl.profile.home.join(format!("child-{id2}.port"));
+            p2_wait(&ctrl, || id2_child.is_file()).await;
+            claim(&ctrl, &id2);
+            ctrl.agent_tasks
+                .release_claim(&id2, "external", "handoff", None)
+                .unwrap();
+            // Immediately re-claim before finish_grace expires (simulating coalesced event / rapid pickup).
+            claim(&ctrl, &id2);
+            p2_wait(&ctrl, || recent(&ctrl).iter().any(|r| r.task_id == id2)).await;
+            let run2 = recent(&ctrl)
+                .into_iter()
+                .find(|r| r.task_id == id2)
+                .unwrap();
+            assert_eq!(run2.status, "timed_out");
+            verify_tagged_tree_gone(&ctrl, &id2).await;
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_13_proxy_sanitization_and_broken_pipe_exit_ok() {
+            assert!(enqueue_hooks::is_safe_proxy_url("http://127.0.0.1:7890"));
+            assert!(enqueue_hooks::is_safe_proxy_url(
+                "https://proxy.local:8443/"
+            ));
+            assert!(enqueue_hooks::is_safe_proxy_url("socks5h://127.0.0.1:1080"));
+            assert!(!enqueue_hooks::is_safe_proxy_url(
+                "http://user:secret@127.0.0.1:7890"
+            ));
+            assert!(!enqueue_hooks::is_safe_proxy_url(
+                "http://token@127.0.0.1:7890"
+            ));
+            assert!(!enqueue_hooks::is_safe_proxy_url(
+                "http://127.0.0.1:7890/path?auth=1"
+            ));
+            assert!(!enqueue_hooks::is_safe_proxy_url("not-a-url"));
+
+            // A command that exits 0 immediately without reading stdin must still report "ok".
+            let (ctrl, _) = setup().await;
+            let exe = fixture(&ctrl);
+            ctrl.save_enqueue_hooks_config(local(
+                &exe,
+                vec!["--exact".into(), FIXTURE.into(), "ignore-stdin".into()],
+            ))
+            .await
+            .unwrap();
+            let run = ctrl.test_enqueue_hook("ehk_queue".into()).await.unwrap();
+            assert_eq!(run.status, "ok");
             cleanup(ctrl).await;
         }
     }

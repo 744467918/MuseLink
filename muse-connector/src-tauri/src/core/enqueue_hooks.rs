@@ -28,12 +28,14 @@ pub const ENQUEUE_HOOK_COMMAND_FINISH_GRACE_SECS: u64 = 15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HookTaskLifecycle {
-    /// Still queued and unclaimed (covered by the startup / claim grace window).
+    /// Still queued and unclaimed for this queued_seq (covered by the startup / claim grace window).
     Queued,
-    /// Claimed and actively worked on; follow the task timeout up to the hard cap.
+    /// Claimed and actively worked on for this queued_seq; follow task timeout up to the hard cap.
     Active { timeout_sec: u64 },
     /// Submitted for review, completed, or escalated; allow a brief graceful exit window.
     GracefulFinish,
+    /// Task was released/requeued or superseded to a newer queued_seq; lock graceful finish and never revive.
+    Superseded,
     /// Cancelled, denied, expired, timed out, failed, archived, or deleted; terminate immediately.
     StopNow,
 }
@@ -416,6 +418,7 @@ pub(crate) struct EnqueueHooksRuntime {
 struct RunState {
     cancel: watch::Sender<bool>,
     seen: HashMap<(String, String), (u64, Instant)>,
+    command_busy_notified: HashSet<(String, String, u64)>,
     recent: VecDeque<EnqueueHookRunView>,
     #[cfg(test)]
     claim_grace: Duration,
@@ -441,6 +444,7 @@ impl Default for EnqueueHooksRuntime {
             state: Mutex::new(RunState {
                 cancel: watch::channel(false).0,
                 seen: HashMap::new(),
+                command_busy_notified: HashSet::new(),
                 recent: VecDeque::new(),
                 #[cfg(test)]
                 claim_grace: Duration::from_secs(ENQUEUE_HOOK_COMMAND_CLAIM_GRACE_SECS),
@@ -474,6 +478,11 @@ impl EnqueueHooksRuntime {
         let mut st = self.state.lock().unwrap();
         st.cancel.send_replace(true);
         st.cancel = watch::channel(false).0;
+        st.command_busy_notified.clear();
+    }
+
+    pub fn clear_command_busy(&self) {
+        self.state.lock().unwrap().command_busy_notified.clear();
     }
 
     pub async fn drain(&self) {
@@ -498,19 +507,55 @@ impl EnqueueHooksRuntime {
         if *cancel.borrow() {
             return None;
         }
-        if payload.event == "task_queued" {
+        let is_command = matches!(rule.action, EnqueueHookAction::LocalCommand { .. });
+        let is_task_event = payload.event == "task_queued";
+        if is_task_event {
             let key = (rule.id.clone(), payload.task_id.clone());
             if st.seen.get(&key).is_some_and(|(seq, at)| {
                 *seq >= payload.queued_seq || at.elapsed() < Duration::from_secs(rule.cooldown_sec)
             }) {
                 return None;
             }
-            st.seen.insert(key, (payload.queued_seq, Instant::now()));
+            if is_command
+                && st.command_busy_notified.contains(&(
+                    rule.id.clone(),
+                    payload.task_id.clone(),
+                    payload.queued_seq,
+                ))
+            {
+                return None;
+            }
         }
-        let slots = match rule.action {
-            EnqueueHookAction::LoopbackWebhook { .. } => &self.webhook_slots,
-            EnqueueHookAction::LocalCommand { .. } => &self.command_slots,
+        let slots = if is_command {
+            &self.command_slots
+        } else {
+            &self.webhook_slots
         };
+        let permit = slots.clone().try_acquire_owned().ok();
+        if is_task_event {
+            let key = (rule.id.clone(), payload.task_id.clone());
+            if !is_command || permit.is_some() {
+                st.seen.insert(key, (payload.queued_seq, Instant::now()));
+                if is_command {
+                    st.command_busy_notified.remove(&(
+                        rule.id.clone(),
+                        payload.task_id.clone(),
+                        payload.queued_seq,
+                    ));
+                }
+            } else {
+                // Command pool is saturated: record one skipped_busy without permanently burning
+                // `seen`, so releasing a command permit can automatically wake this queued task.
+                if st.command_busy_notified.len() > 256 {
+                    st.command_busy_notified.clear();
+                }
+                st.command_busy_notified.insert((
+                    rule.id.clone(),
+                    payload.task_id.clone(),
+                    payload.queued_seq,
+                ));
+            }
+        }
         #[cfg(test)]
         let (claim_grace, finish_grace) = (st.claim_grace, st.finish_grace);
         #[cfg(not(test))]
@@ -524,7 +569,7 @@ impl EnqueueHooksRuntime {
             cancel: cancel.clone(),
             claim_grace,
             finish_grace,
-            permit: slots.clone().try_acquire_owned().ok(),
+            permit,
         })
     }
 
@@ -576,6 +621,10 @@ impl HookRun {
         self.permit.is_none()
     }
 
+    pub fn is_command(&self) -> bool {
+        matches!(self.rule.action, EnqueueHookAction::LocalCommand { .. })
+    }
+
     pub async fn execute(
         &mut self,
         still_queued: impl Fn() -> bool,
@@ -607,18 +656,47 @@ impl HookRun {
                     }
                 }
                 EnqueueHookAction::LocalCommand { program, args } => {
+                    let test_deadline = task_monitor
+                        .is_none()
+                        .then(|| started + Duration::from_secs(ENQUEUE_HOOK_COMMAND_TIMEOUT_SECS));
                     let path = program.clone();
-                    let valid = tokio::select! {
-                        biased;
-                        _ = self.cancel.changed() => None,
-                        res = tauri::async_runtime::spawn_blocking(move || program_valid(&path)) => Some(res.unwrap_or(false)),
+                    let valid = if let Some(deadline) = test_deadline {
+                        let sleep =
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+                        tokio::select! {
+                            biased;
+                            _ = self.cancel.changed() => ValidationOutcome::Cancelled,
+                            _ = sleep => ValidationOutcome::TimedOut,
+                            res = tauri::async_runtime::spawn_blocking(move || program_valid(&path)) => {
+                                if res.unwrap_or(false) {
+                                    ValidationOutcome::Valid
+                                } else {
+                                    ValidationOutcome::Invalid
+                                }
+                            }
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = self.cancel.changed() => ValidationOutcome::Cancelled,
+                            res = tauri::async_runtime::spawn_blocking(move || program_valid(&path)) => {
+                                if res.unwrap_or(false) {
+                                    ValidationOutcome::Valid
+                                } else {
+                                    ValidationOutcome::Invalid
+                                }
+                            }
+                        }
                     };
                     match valid {
-                        None => "cancelled",
-                        Some(false) => "failed",
-                        Some(true) => {
+                        ValidationOutcome::Cancelled => "cancelled",
+                        ValidationOutcome::TimedOut => "timed_out",
+                        ValidationOutcome::Invalid => "failed",
+                        ValidationOutcome::Valid => {
                             if !still_queued() || *self.cancel.borrow() {
                                 "cancelled"
+                            } else if test_deadline.is_some_and(|d| Instant::now() >= d) {
+                                "timed_out"
                             } else {
                                 command(
                                     program,
@@ -626,8 +704,11 @@ impl HookRun {
                                     &self.payload,
                                     &mut self.cancel,
                                     task_monitor,
-                                    self.claim_grace,
-                                    self.finish_grace,
+                                    CommandBudget {
+                                        test_deadline,
+                                        claim_grace: self.claim_grace,
+                                        finish_grace: self.finish_grace,
+                                    },
                                 )
                                 .await
                             }
@@ -647,6 +728,19 @@ impl HookRun {
             triggered_at,
         }
     }
+}
+
+enum ValidationOutcome {
+    Valid,
+    Invalid,
+    Cancelled,
+    TimedOut,
+}
+
+struct CommandBudget {
+    test_deadline: Option<Instant>,
+    claim_grace: Duration,
+    finish_grace: Duration,
 }
 
 async fn webhook(raw: &str, payload: &EnqueueHookPayload) -> &'static str {
@@ -717,11 +811,7 @@ const SAFE_HOOK_ENV_VARS: &[&str] = &[
     "NO_COLOR",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
     "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
     "no_proxy",
     #[cfg(windows)]
     "SystemRoot",
@@ -735,6 +825,10 @@ const SAFE_HOOK_ENV_VARS: &[&str] = &[
     "PATHEXT",
     #[cfg(windows)]
     "USERPROFILE",
+    #[cfg(windows)]
+    "USERNAME",
+    #[cfg(windows)]
+    "USERDOMAIN",
     #[cfg(windows)]
     "HOMEDRIVE",
     #[cfg(windows)]
@@ -750,6 +844,8 @@ const SAFE_HOOK_ENV_VARS: &[&str] = &[
     #[cfg(windows)]
     "PROGRAMFILES(X86)",
     #[cfg(windows)]
+    "PROGRAMW6432",
+    #[cfg(windows)]
     "COMMONPROGRAMFILES",
     #[cfg(windows)]
     "TEMP",
@@ -759,6 +855,8 @@ const SAFE_HOOK_ENV_VARS: &[&str] = &[
     "NUMBER_OF_PROCESSORS",
     #[cfg(windows)]
     "PROCESSOR_ARCHITECTURE",
+    #[cfg(unix)]
+    "TZ",
     #[cfg(unix)]
     "TMPDIR",
     #[cfg(unix)]
@@ -771,11 +869,38 @@ const SAFE_HOOK_ENV_VARS: &[&str] = &[
     "XDG_STATE_HOME",
     #[cfg(unix)]
     "XDG_RUNTIME_DIR",
-    #[cfg(unix)]
-    "DBUS_SESSION_BUS_ADDRESS",
-    #[cfg(unix)]
-    "SSH_AUTH_SOCK",
 ];
+
+const SAFE_HOOK_PROXY_ENV_VARS: &[&str] =
+    &["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"];
+
+pub(crate) fn is_safe_proxy_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && matches!(url.path(), "" | "/")
+}
+
+fn is_pipe_closed(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::BrokenPipe {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(232 | 233)) {
+        return true;
+    }
+    false
+}
 
 async fn command(
     program: &str,
@@ -783,8 +908,7 @@ async fn command(
     payload: &EnqueueHookPayload,
     cancel: &mut watch::Receiver<bool>,
     task_monitor: Option<HookTaskMonitor>,
-    claim_grace: Duration,
-    finish_grace: Duration,
+    budget: CommandBudget,
 ) -> &'static str {
     let Ok(bytes) = serde_json::to_vec(payload) else {
         return "failed";
@@ -799,6 +923,14 @@ async fn command(
     for key in SAFE_HOOK_ENV_VARS {
         if let Some(val) = std::env::var_os(key) {
             cmd.env(key, val);
+        }
+    }
+    for key in SAFE_HOOK_PROXY_ENV_VARS {
+        if let Some(val) = std::env::var_os(key)
+            && let Some(text) = val.to_str()
+            && is_safe_proxy_url(text)
+        {
+            cmd.env(key, text.trim());
         }
     }
     #[cfg(windows)]
@@ -819,14 +951,15 @@ async fn command(
     let _tree = ProcessGroup(child.id().unwrap_or_default() as libc::pid_t);
 
     let wait_child = async {
-        if let Some(mut input) = child.stdin.take() {
-            if let Err(err) = input.write_all(&bytes).await
-                && err.kind() != std::io::ErrorKind::BrokenPipe
-            {
-                return "failed";
-            }
-            drop(input);
+        let Some(mut input) = child.stdin.take() else {
+            return "failed";
+        };
+        if let Err(err) = input.write_all(&bytes).await
+            && !is_pipe_closed(&err)
+        {
+            return "failed";
         }
+        drop(input);
         if child.wait().await.is_ok_and(|s| s.success()) {
             "ok"
         } else {
@@ -836,10 +969,14 @@ async fn command(
     tokio::pin!(wait_child);
 
     let Some(HookTaskMonitor { mut events, query }) = task_monitor else {
+        let deadline = budget.test_deadline.unwrap_or_else(|| {
+            Instant::now() + Duration::from_secs(ENQUEUE_HOOK_COMMAND_TIMEOUT_SECS)
+        });
+        let sleep_until = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
         return tokio::select! {
             biased;
             _ = cancel.changed() => "cancelled",
-            _ = tokio::time::sleep(Duration::from_secs(ENQUEUE_HOOK_COMMAND_TIMEOUT_SECS)) => "timed_out",
+            _ = sleep_until => "timed_out",
             status = &mut wait_child => status,
         };
     };
@@ -847,42 +984,55 @@ async fn command(
     let started = Instant::now();
     let max_runtime = Duration::from_secs(ENQUEUE_HOOK_COMMAND_MAX_RUNTIME_SECS);
     let mut hard_deadline = started + max_runtime;
-    let claim_deadline = started + claim_grace;
-    let mut ever_claimed = false;
+    let claim_deadline = started + budget.claim_grace;
+    let mut claimed_at: Option<Instant> = None;
+    let mut retired = false;
     let mut grace_finish_deadline: Option<Instant> = None;
     let mut events_open = true;
 
-    let evaluate = |ever_claimed: &mut bool,
+    let evaluate = |claimed_at: &mut Option<Instant>,
+                    retired: &mut bool,
                     hard_deadline: &mut Instant,
                     grace_finish_deadline: &mut Option<Instant>|
      -> Option<&'static str> {
         match query() {
+            HookTaskLifecycle::StopNow => Some("cancelled"),
+            HookTaskLifecycle::Superseded => {
+                *retired = true;
+                grace_finish_deadline.get_or_insert_with(|| Instant::now() + budget.finish_grace);
+                None
+            }
             HookTaskLifecycle::Queued => {
-                if *ever_claimed {
-                    grace_finish_deadline.get_or_insert_with(|| Instant::now() + finish_grace);
+                if claimed_at.is_some() {
+                    *retired = true;
+                    grace_finish_deadline
+                        .get_or_insert_with(|| Instant::now() + budget.finish_grace);
                 }
                 None
             }
             HookTaskLifecycle::Active { timeout_sec } => {
-                *ever_claimed = true;
+                if *retired {
+                    return None;
+                }
+                let anchor = *claimed_at.get_or_insert_with(Instant::now);
                 *grace_finish_deadline = None;
                 let bounded_secs = timeout_sec.saturating_add(60).clamp(
                     ENQUEUE_HOOK_COMMAND_CLAIM_GRACE_SECS,
                     ENQUEUE_HOOK_COMMAND_MAX_RUNTIME_SECS,
                 );
-                *hard_deadline = started + Duration::from_secs(bounded_secs);
+                *hard_deadline = anchor + Duration::from_secs(bounded_secs);
                 None
             }
             HookTaskLifecycle::GracefulFinish => {
-                grace_finish_deadline.get_or_insert_with(|| Instant::now() + finish_grace);
+                grace_finish_deadline.get_or_insert_with(|| Instant::now() + budget.finish_grace);
                 None
             }
-            HookTaskLifecycle::StopNow => Some("cancelled"),
         }
     };
 
     if let Some(early) = evaluate(
-        &mut ever_claimed,
+        &mut claimed_at,
+        &mut retired,
         &mut hard_deadline,
         &mut grace_finish_deadline,
     ) {
@@ -890,18 +1040,56 @@ async fn command(
     }
 
     loop {
+        if *cancel.borrow() {
+            return "cancelled";
+        }
         let next_deadline = if let Some(grace) = grace_finish_deadline {
             grace.min(hard_deadline)
-        } else if !ever_claimed {
+        } else if claimed_at.is_none() {
             claim_deadline.min(hard_deadline)
         } else {
             hard_deadline
         };
+        if Instant::now() >= next_deadline {
+            if let Some(early) = evaluate(
+                &mut claimed_at,
+                &mut retired,
+                &mut hard_deadline,
+                &mut grace_finish_deadline,
+            ) {
+                return early;
+            }
+            let now = Instant::now();
+            if now >= hard_deadline
+                || grace_finish_deadline.is_some_and(|grace| now >= grace)
+                || (claimed_at.is_none() && now >= claim_deadline)
+            {
+                return "timed_out";
+            }
+            continue;
+        }
         let sleep_until = tokio::time::sleep_until(tokio::time::Instant::from_std(next_deadline));
         tokio::select! {
             biased;
             _ = cancel.changed() => return "cancelled",
             status = &mut wait_child => return status,
+            _ = sleep_until => {
+                if let Some(early) = evaluate(
+                    &mut claimed_at,
+                    &mut retired,
+                    &mut hard_deadline,
+                    &mut grace_finish_deadline,
+                ) {
+                    return early;
+                }
+                let now = Instant::now();
+                if now >= hard_deadline
+                    || grace_finish_deadline.is_some_and(|grace| now >= grace)
+                    || (claimed_at.is_none() && now >= claim_deadline)
+                {
+                    return "timed_out";
+                }
+            }
             changed = async {
                 if events_open {
                     events.changed().await.is_ok()
@@ -912,27 +1100,12 @@ async fn command(
                 if !changed {
                     events_open = false;
                 } else if let Some(early) = evaluate(
-                    &mut ever_claimed,
+                    &mut claimed_at,
+                    &mut retired,
                     &mut hard_deadline,
                     &mut grace_finish_deadline,
                 ) {
                     return early;
-                }
-            }
-            _ = sleep_until => {
-                if let Some(early) = evaluate(
-                    &mut ever_claimed,
-                    &mut hard_deadline,
-                    &mut grace_finish_deadline,
-                ) {
-                    return early;
-                }
-                let now = Instant::now();
-                if now >= hard_deadline
-                    || grace_finish_deadline.is_some_and(|grace| now >= grace)
-                    || (!ever_claimed && now >= claim_deadline)
-                {
-                    return "timed_out";
                 }
             }
         }
