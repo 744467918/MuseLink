@@ -291,6 +291,8 @@ struct PendingWrites {
 }
 
 struct RuntimeState {
+    // Monotonic commit instants for live claims only. Hooks never survive a restart.
+    hook_claims: HashMap<String, Instant>,
     metadata_busy: bool,
     pending: PendingWrites,
     enabled: bool,
@@ -843,6 +845,7 @@ impl AgentTaskRuntime {
             worktree_unmerged_cache: Mutex::new(HashMap::new()),
             handoff_writer: Mutex::new(()),
             state: Mutex::new(RuntimeState {
+                hook_claims: HashMap::new(),
                 metadata_busy: false,
                 pending: PendingWrites::default(),
                 enabled: initial_enabled,
@@ -1976,9 +1979,15 @@ impl AgentTaskRuntime {
             | AgentTaskStatus::Planning
             | AgentTaskStatus::AwaitingPlanReview
             | AgentTaskStatus::Running
-            | AgentTaskStatus::NeedsInput => HookTaskLifecycle::Active {
-                timeout_sec: task.spec.timeout_sec,
-            },
+            | AgentTaskStatus::NeedsInput => {
+                let Some(&claimed_at) = st.hook_claims.get(task_id) else {
+                    return HookTaskLifecycle::StopNow;
+                };
+                HookTaskLifecycle::Active {
+                    timeout_sec: task.spec.timeout_sec,
+                    claimed_at,
+                }
+            }
             AgentTaskStatus::AwaitingReview
             | AgentTaskStatus::Completed
             | AgentTaskStatus::EscalatedToUser => HookTaskLifecycle::GracefulFinish,
@@ -7187,6 +7196,7 @@ impl AgentTaskRuntime {
         let recycled = trash::move_task_dir_to_trash(&task_dir, &title, task_id);
         let mut st = io_guard.finish();
         let recycled_name = recycled.map_err(TaskError::Internal)?;
+        st.hook_claims.remove(task_id);
         st.tasks.remove(task_id);
         self.invalidate_worktree_unmerged_cache(task_id);
         st.baselines.remove(task_id);
@@ -8006,7 +8016,13 @@ impl AgentTaskRuntime {
             return Err(TaskError::Internal(err));
         }
 
+        let committed_at = Instant::now();
         for (id, task, baseline) in committed_batch {
+            if task.status == AgentTaskStatus::Claimed {
+                st.hook_claims.entry(id.clone()).or_insert(committed_at);
+            } else if task.status == AgentTaskStatus::Queued || task.status.is_terminal() {
+                st.hook_claims.remove(&id);
+            }
             st.committed_tasks.insert(id.clone(), task);
             if let Some(base) = baseline {
                 st.committed_baselines.insert(id, base);

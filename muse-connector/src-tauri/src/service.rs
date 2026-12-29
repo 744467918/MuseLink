@@ -207,6 +207,7 @@ pub(crate) fn grant_changed_msg() -> String {
 
 pub struct ServiceController {
     enqueue_hooks: Arc<EnqueueHooksRuntime>,
+    hook_settings_lock: tokio::sync::Mutex<()>,
     health_poll_changed: Arc<tokio::sync::Notify>,
     pub profile: RuntimeProfile,
     pub api: ApiState,
@@ -517,6 +518,7 @@ impl ServiceController {
         }));
         let controller = Arc::new(Self {
             enqueue_hooks: Default::default(),
+            hook_settings_lock: Default::default(),
             health_poll_changed: Default::default(),
             profile,
             api,
@@ -3398,6 +3400,9 @@ impl ServiceController {
         self: &Arc<Self>,
         config: EnqueueHooksConfig,
     ) -> Result<EnqueueHooksSnapshot, String> {
+        // Serialize publication through drain so a quick re-enable cannot
+        // run against the previous configuration's barrier.
+        let _settings = self.hook_settings_lock.lock().await;
         let ctrl = self.clone();
         let off = !config.enabled;
         tauri::async_runtime::spawn_blocking(move || ctrl.persist_enqueue_hooks(config))
@@ -3453,11 +3458,21 @@ impl ServiceController {
                         let view = run.execute(|| false, None).await;
                         ctrl.enqueue_hooks.remember(&view);
                         skipped.push(view.audit());
-                        continue;
+                        if !run.is_command() {
+                            continue;
+                        }
                     }
                     let owner = ctrl.clone();
                     let expected = candidate.clone();
                     tauri::async_runtime::spawn(async move {
+                        if run.busy()
+                            && !owner
+                                .enqueue_hooks
+                                .wait_for_command(&mut run, owner.hook_monitor(&expected))
+                                .await
+                        {
+                            return;
+                        }
                         owner.run_hook(run, Some(expected)).await;
                     });
                 }
@@ -3473,22 +3488,26 @@ impl ServiceController {
         });
     }
 
+    fn hook_monitor(&self, candidate: &QueuedHookCandidate) -> enqueue_hooks::HookTaskMonitor {
+        let events = self.agent_tasks.subscribe();
+        let tasks = Arc::clone(&self.agent_tasks);
+        let task_id = candidate.task_id.clone();
+        let expected_seq = candidate.queued_seq;
+        enqueue_hooks::HookTaskMonitor {
+            events,
+            query: Box::new(move || tasks.hook_task_lifecycle(&task_id, expected_seq)),
+        }
+    }
+
     async fn run_hook(
         self: &Arc<Self>,
         mut run: HookRun,
         expected: Option<QueuedHookCandidate>,
     ) -> EnqueueHookRunView {
-        let should_wake_commands = run.is_command() && !run.busy();
-        let monitor = expected.as_ref().map(|candidate| {
-            let events = self.agent_tasks.subscribe();
-            let tasks = Arc::clone(&self.agent_tasks);
-            let task_id = candidate.task_id.clone();
-            let expected_seq = candidate.queued_seq;
-            enqueue_hooks::HookTaskMonitor {
-                events,
-                query: Box::new(move || tasks.hook_task_lifecycle(&task_id, expected_seq)),
-            }
-        });
+        let monitor = expected
+            .as_ref()
+            .filter(|_| run.is_command())
+            .map(|candidate| self.hook_monitor(candidate));
         let view = run
             .execute(
                 || {
@@ -3510,18 +3529,11 @@ impl ServiceController {
         let _ = tauri::async_runtime::spawn_blocking(move || api.audit().record(&entry)).await;
         self.status.send_modify(|_| {});
         drop(run);
-        if should_wake_commands
-            && !self.maintenance.load(Ordering::Acquire)
-            && !self.exiting.load(Ordering::Acquire)
-            && self.agent_tasks.is_enabled()
-        {
-            self.enqueue_hooks.clear_command_busy();
-            self.dispatch_queued_hooks();
-        }
         view
     }
 
     pub async fn set_agent_tasks_enabled(&self, enabled: bool) -> Result<(), String> {
+        let _settings = self.hook_settings_lock.lock().await;
         self.update_desktop(|next| {
             next.agent_tasks_enabled = enabled;
             Ok(true)
@@ -6230,12 +6242,15 @@ mod tests {
             ctrl.enqueue_hooks.snapshot(Default::default()).recent_runs
         }
         fn claim(ctrl: &ServiceController, id: &str) {
+            claim_as(ctrl, id, "external");
+        }
+        fn claim_as(ctrl: &ServiceController, id: &str, worker: &str) {
             ctrl.agent_tasks
                 .claim_task(
                     id,
                     WorkerIdentity {
                         worker_kind: "codex".into(),
-                        worker_id: "external".into(),
+                        worker_id: worker.into(),
                         worker_name: None,
                         worker_session_id: None,
                         external_ref: None,
@@ -6420,6 +6435,12 @@ mod tests {
         const FIXTURE: &str = "service::tests::phase4b::hook_fixture";
         const LITERAL: &str = "literal \"arg\" & | $HOME $(noop) {task_id} %PATH%";
 
+        fn publish_fixture(path: std::path::PathBuf, contents: &str) {
+            let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+            std::fs::write(&tmp, contents).unwrap();
+            std::fs::rename(tmp, path).unwrap();
+        }
+
         // Re-enter just this test in a private copy of the native test executable.
         #[test]
         fn hook_fixture() {
@@ -6435,33 +6456,32 @@ mod tests {
             if args.iter().any(|s| s == "descendant") {
                 let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
                 let addr = socket.local_addr().unwrap().to_string();
-                std::fs::write(dir.join("child.port"), &addr).unwrap();
-                if let Some(tag) = args.last().filter(|s| s.starts_with("tsk_")) {
-                    std::fs::write(dir.join(format!("child-{tag}.port")), &addr).unwrap();
-                }
+                let tag = args.last().unwrap();
+                assert!(tag.starts_with("tsk_"));
+                publish_fixture(dir.join(format!("child-{tag}.port")), &addr);
                 std::thread::sleep(Duration::from_secs(30));
                 return;
             }
             let body: Value = serde_json::from_reader(std::io::stdin().lock()).unwrap();
-            std::fs::write(
-                dir.join("received.json"),
-                json!({"args":args,"body":body}).to_string(),
-            )
-            .unwrap();
+            let tag = body["task_id"].as_str().unwrap().to_owned();
+            assert!(tag.starts_with("tsk_"));
+            publish_fixture(
+                dir.join(format!("received-{tag}.json")),
+                &json!({"args":args,"body":body}).to_string(),
+            );
+            if args.last().is_some_and(|s| s == "hold") {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !dir.join(format!("release-{tag}")).exists() {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
             if args.last().is_some_and(|s| s == "slow") {
                 let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
                 let addr = socket.local_addr().unwrap().to_string();
-                std::fs::write(dir.join("parent.port"), &addr).unwrap();
-                let tag = body["task_id"].as_str().unwrap_or_default().to_owned();
-                if tag.starts_with("tsk_") {
-                    std::fs::write(dir.join(format!("parent-{tag}.port")), &addr).unwrap();
-                }
-                let mut child_args = vec!["--exact", FIXTURE, "descendant"];
-                if tag.starts_with("tsk_") {
-                    child_args.push(&tag);
-                }
+                publish_fixture(dir.join(format!("parent-{tag}.port")), &addr);
                 let mut child = std::process::Command::new(&exe)
-                    .args(child_args)
+                    .args(["--exact", FIXTURE, "descendant", &tag])
                     .spawn()
                     .unwrap();
                 child.wait().unwrap();
@@ -6472,13 +6492,6 @@ mod tests {
             let exe = ctrl.profile.home.join("queue-fixture.exe");
             std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
             exe
-        }
-
-        async fn verify_tree_gone(ctrl: &ServiceController) {
-            for file in ["parent.port", "child.port"] {
-                let addr = std::fs::read_to_string(ctrl.profile.home.join(file)).unwrap();
-                p2_wait(ctrl, || std::net::TcpListener::bind(&addr).is_ok()).await;
-            }
         }
 
         async fn verify_tagged_tree_gone(ctrl: &ServiceController, task_id: &str) {
@@ -6502,7 +6515,7 @@ mod tests {
             p2_wait(&ctrl, || !recent(&ctrl).is_empty()).await;
             assert_eq!(recent(&ctrl)[0].status, "ok");
             let data: Value = serde_json::from_slice(
-                &std::fs::read(ctrl.profile.home.join("received.json")).unwrap(),
+                &std::fs::read(ctrl.profile.home.join(format!("received-{id}.json"))).unwrap(),
             )
             .unwrap();
             assert_eq!(data["args"], json!(args));
@@ -6519,7 +6532,7 @@ mod tests {
             assert_eq!(run.status, "timed_out");
             assert!((9900..15000).contains(&run.duration_ms));
             assert_eq!(recent(&ctrl)[0], run);
-            verify_tree_gone(&ctrl).await;
+            verify_tagged_tree_gone(&ctrl, "tsk_test").await;
             cleanup(ctrl).await;
         }
 
@@ -6681,9 +6694,15 @@ mod tests {
                     );
                 }
                 ctrl.save_enqueue_hooks_config(cfg.clone()).await.unwrap();
-                p2_queue(&ctrl, &p, None, false);
+                let queued = p2_queue(&ctrl, &p, None, false);
                 let stream = if mode == 2 {
-                    p2_wait(&ctrl, || ctrl.profile.home.join("child.port").is_file()).await;
+                    p2_wait(&ctrl, || {
+                        ctrl.profile
+                            .home
+                            .join(format!("child-{queued}.port"))
+                            .is_file()
+                    })
+                    .await;
                     None
                 } else {
                     Some(request(&listener).await.0)
@@ -6707,7 +6726,7 @@ mod tests {
                         Ok(1)
                     ));
                 } else {
-                    verify_tree_gone(&ctrl).await;
+                    verify_tagged_tree_gone(&ctrl, &queued).await;
                 }
                 assert_eq!(ctrl.profile.load_desktop().unwrap().enqueue_hooks, cfg);
                 assert!(ctrl.test_enqueue_hook("ehk_queue".into()).await.is_err());
@@ -6882,6 +6901,7 @@ mod tests {
                 recent(&ctrl).iter().all(|r| r.task_id != id),
                 "claimed command must auto-extend past claim_grace"
             );
+            let submitted = Instant::now();
             ctrl.agent_tasks
                 .submit_result(
                     &id,
@@ -6892,14 +6912,10 @@ mod tests {
                     },
                 )
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            assert!(
-                recent(&ctrl).iter().all(|r| r.task_id != id),
-                "graceful finish must not kill immediately before finish_grace"
-            );
             p2_wait(&ctrl, || recent(&ctrl).iter().any(|r| r.task_id == id)).await;
             let run = recent(&ctrl).into_iter().find(|r| r.task_id == id).unwrap();
             assert_eq!(run.status, "timed_out");
+            assert!(submitted.elapsed() >= Duration::from_millis(800));
             verify_tagged_tree_gone(&ctrl, &id).await;
 
             // 2) Superseded round: release_claim + immediate re-claim by another worker MUST lock
@@ -6908,38 +6924,47 @@ mod tests {
             let id2_child = ctrl.profile.home.join(format!("child-{id2}.port"));
             p2_wait(&ctrl, || id2_child.is_file()).await;
             claim(&ctrl, &id2);
+            let released = Instant::now();
             ctrl.agent_tasks
                 .release_claim(&id2, "external", "handoff", None)
                 .unwrap();
-            // Immediately re-claim before finish_grace expires (simulating coalesced event / rapid pickup).
-            claim(&ctrl, &id2);
+            // Immediately re-claim with a distinct worker.
+            claim_as(&ctrl, &id2, "next-worker");
             p2_wait(&ctrl, || recent(&ctrl).iter().any(|r| r.task_id == id2)).await;
             let run2 = recent(&ctrl)
                 .into_iter()
                 .find(|r| r.task_id == id2)
                 .unwrap();
             assert_eq!(run2.status, "timed_out");
+            assert!(released.elapsed() >= Duration::from_millis(800));
             verify_tagged_tree_gone(&ctrl, &id2).await;
             cleanup(ctrl).await;
         }
 
         #[tokio::test]
         async fn phase4b_13_proxy_sanitization_and_broken_pipe_exit_ok() {
-            assert!(enqueue_hooks::is_safe_proxy_url("http://127.0.0.1:7890"));
-            assert!(enqueue_hooks::is_safe_proxy_url(
-                "https://proxy.local:8443/"
-            ));
-            assert!(enqueue_hooks::is_safe_proxy_url("socks5h://127.0.0.1:1080"));
-            assert!(!enqueue_hooks::is_safe_proxy_url(
-                "http://user:secret@127.0.0.1:7890"
-            ));
-            assert!(!enqueue_hooks::is_safe_proxy_url(
-                "http://token@127.0.0.1:7890"
-            ));
-            assert!(!enqueue_hooks::is_safe_proxy_url(
-                "http://127.0.0.1:7890/path?auth=1"
-            ));
-            assert!(!enqueue_hooks::is_safe_proxy_url("not-a-url"));
+            for valid in [
+                "http://127.0.0.1:7890",
+                "https://proxy.local:8443/",
+                "socks5h://127.0.0.1:1080",
+                "http://[::1]:8080",
+            ] {
+                assert!(enqueue_hooks::safe_proxy_url(valid).is_some(), "{valid}");
+            }
+            for invalid in [
+                "http://user:secret@127.0.0.1:7890",
+                "http://token@127.0.0.1:7890",
+                "http://127.0.0.1:7890/path?auth=1",
+                "http://proxy.invalid/demo-token/../",
+                "https://proxy.invalid/secret/%2e%2e",
+                "http://proxy.invalid/?auth=1",
+                "http://proxy.invalid/#secret",
+                "http://proxy.invalid/path",
+                r"http://proxy.invalid\secret\..",
+                "not-a-url",
+            ] {
+                assert_eq!(enqueue_hooks::safe_proxy_url(invalid), None, "{invalid}");
+            }
 
             // A command that exits 0 immediately without reading stdin must still report "ok".
             let (ctrl, _) = setup().await;
@@ -6952,6 +6977,177 @@ mod tests {
             .unwrap();
             let run = ctrl.test_enqueue_hook("ehk_queue".into()).await.unwrap();
             assert_eq!(run.status, "ok");
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_14_probe_and_config_change_never_dispatch_unrelated_hooks() {
+            let (ctrl, p) = setup().await;
+            let id = p2_queue(&ctrl, &p, None, false);
+            let exe = fixture(&ctrl);
+            let (listener, mut cfg) = server().await;
+            cfg.rules[0].id = "ehk_unrelated".into();
+            let mut probe = local(
+                &exe,
+                vec!["--exact".into(), FIXTURE.into(), "ignore-stdin".into()],
+            );
+            cfg.rules.push(probe.rules.pop().unwrap());
+            ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+            let run = ctrl.test_enqueue_hook("ehk_queue".into()).await.unwrap();
+            assert_eq!(run.status, "ok");
+            silent(&listener).await;
+            assert_eq!(recent(&ctrl), [run]);
+
+            ctrl.save_enqueue_hooks_config(local(
+                &exe,
+                vec!["--exact".into(), FIXTURE.into(), "hold".into()],
+            ))
+            .await
+            .unwrap();
+            let owner = ctrl.clone();
+            let task = tauri::async_runtime::spawn(async move {
+                owner.test_enqueue_hook("ehk_queue".into()).await.unwrap()
+            });
+            p2_wait(&ctrl, || {
+                ctrl.profile.home.join("received-tsk_test.json").is_file()
+            })
+            .await;
+            let (new_listener, replacement) = server().await;
+            let mut replacement = replacement;
+            replacement.rules[0].id = "ehk_new".into();
+            ctrl.save_enqueue_hooks_config(replacement).await.unwrap();
+            assert_eq!(task.await.unwrap().status, "cancelled");
+            silent(&new_listener).await;
+            assert!(recent(&ctrl).iter().all(|run| run.task_id != id));
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_15_natural_release_wakes_only_waiters_once() {
+            let (ctrl, p) = setup().await;
+            let exe = fixture(&ctrl);
+            let cfg = local(&exe, vec!["--exact".into(), FIXTURE.into(), "hold".into()]);
+            ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+            let ready = |id: &str| {
+                ctrl.profile
+                    .home
+                    .join(format!("received-{id}.json"))
+                    .is_file()
+            };
+            let release = |id: &str| {
+                std::fs::write(ctrl.profile.home.join(format!("release-{id}")), []).unwrap()
+            };
+            let mut ids = Vec::new();
+            for _ in 0..4 {
+                let id = p2_queue(&ctrl, &p, None, false);
+                if ids.len() < 2 {
+                    p2_wait(&ctrl, || ready(&id)).await;
+                } else {
+                    p2_wait(&ctrl, || {
+                        recent(&ctrl)
+                            .iter()
+                            .any(|r| r.task_id == id && r.status == "skipped_busy")
+                    })
+                    .await;
+                }
+                ids.push(id);
+            }
+            // No task transition or explicit dispatch after this point.
+            release(&ids[0]);
+            p2_wait(&ctrl, || ready(&ids[2]) || ready(&ids[3])).await;
+            assert_ne!(ready(&ids[2]), ready(&ids[3]));
+            release(&ids[1]);
+            p2_wait(&ctrl, || ready(&ids[2]) && ready(&ids[3])).await;
+            for id in &ids[2..] {
+                release(id);
+            }
+            p2_wait(&ctrl, || {
+                recent(&ctrl).iter().filter(|r| r.status == "ok").count() == 4
+            })
+            .await;
+            let runs = recent(&ctrl);
+            assert_eq!(runs.len(), 6);
+            for id in &ids[2..] {
+                let busy = runs
+                    .iter()
+                    .find(|r| r.task_id == *id && r.status == "skipped_busy")
+                    .unwrap();
+                let ok = runs
+                    .iter()
+                    .find(|r| r.task_id == *id && r.status == "ok")
+                    .unwrap();
+                assert_ne!(busy.queued_seq, 0);
+                assert_eq!(busy.queued_seq, ok.queued_seq);
+                assert!(
+                    ok.audit()
+                        .path
+                        .unwrap()
+                        .contains(&format!("queued_seq={}", ok.queued_seq))
+                );
+            }
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_16_disable_drains_before_reenable_and_discards_stale_waiters() {
+            let (ctrl, p) = setup().await;
+            let exe = fixture(&ctrl);
+            let cfg = local(&exe, vec!["--exact".into(), FIXTURE.into(), "hold".into()]);
+            ctrl.save_enqueue_hooks_config(cfg.clone()).await.unwrap();
+            let mut stop = ctrl.enqueue_hooks.subscribe();
+            let reserve = || {
+                ctrl.enqueue_hooks
+                    .reserve(&cfg.rules[0], EnqueueHookPayload::sample(), &stop)
+                    .unwrap()
+            };
+            let permits = [reserve(), reserve()];
+            assert!(permits.iter().all(|run| !run.busy()));
+            let waiting = p2_queue(&ctrl, &p, None, false);
+            p2_wait(&ctrl, || {
+                recent(&ctrl)
+                    .iter()
+                    .any(|r| r.task_id == waiting && r.status == "skipped_busy")
+            })
+            .await;
+            let mut off = cfg.clone();
+            off.enabled = false;
+            let owner = ctrl.clone();
+            let disabling = tauri::async_runtime::spawn(async move {
+                owner.save_enqueue_hooks_config(off).await.unwrap()
+            });
+            tokio::time::timeout(Duration::from_secs(5), stop.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(*stop.borrow());
+            let enable_owner = ctrl.clone();
+            let enabling = enable_owner.save_enqueue_hooks_config(cfg);
+            tokio::pin!(enabling);
+            tokio::select! {
+                biased;
+                _ = &mut enabling => panic!("re-enable passed the active drain"),
+                _ = tokio::task::yield_now() => {}
+            }
+            drop(permits);
+            assert!(!disabling.await.unwrap().config.enabled);
+            assert!(enabling.await.unwrap().config.enabled);
+            // A fresh dispatch of the same key must survive old waiter cancellation.
+            ctrl.dispatch_queued_hooks();
+            p2_wait(&ctrl, || {
+                ctrl.profile
+                    .home
+                    .join(format!("received-{waiting}.json"))
+                    .is_file()
+            })
+            .await;
+            std::fs::write(ctrl.profile.home.join(format!("release-{waiting}")), []).unwrap();
+            p2_wait(&ctrl, || {
+                recent(&ctrl)
+                    .iter()
+                    .any(|r| r.task_id == waiting && r.status == "ok")
+            })
+            .await;
+            assert_eq!(recent(&ctrl).len(), 2);
             cleanup(ctrl).await;
         }
     }

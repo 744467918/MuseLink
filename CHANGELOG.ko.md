@@ -33,6 +33,8 @@
   - 사용자 확인 기반 관리형 CLI 자동 이어받기 상한을 `MAX_AUTO_CONTINUES = 10`으로 완화하고 `dispatch_only` / `require_task_approval`이 데스크톱과 페어링된 `/approval` 모두를 허용함을 명확히 했습니다.
 
 ### 수정
+- **대기열 명령의 의도치 않은 실행과 중복 사용 중 기록 수정** ([#79](https://github.com/Aenvo/MuseLink/issues/79))
+  - 실행 슬롯이 비면 유효한 대기 명령만 실행됩니다. 테스트 종료나 설정 변경으로 관련 없는 알림이 전송되지 않습니다. 프록시 주소 검증을 강화하고 실제 수령 시각을 기준으로 시간 초과를 판단합니다.
 - **협업 토큰에 쓰기 가능 디렉터리가 없을 때의 HTTP 403 오류 코드 분리**([#75](https://github.com/Aenvo/MuseLink/issues/75)): 협업 권한은 켜져 있으나 읽기·쓰기가 모두 가능한 로컬 루트가 없는 경우 `agent_tasks_disabled` 대신 `token_missing_writable_root`를 반환하도록 수정했습니다.
 - **Windows 샌드박스 초기화 실패와 Worktree Git 메타데이터 쓰기 거부 진단 안내 구분**([#78](https://github.com/Aenvo/MuseLink/issues/78)): 연결된 Worktree에서 `git commit`이 거부될 때 작업을 조기 해제하지 않고 미커밋 결과를 제출하도록 안내를 보완했습니다.
 

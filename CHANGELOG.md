@@ -33,6 +33,8 @@
   - 同步将人工确认驱动的托管 CLI 续跑上限放宽至 `MAX_AUTO_CONTINUES = 10`，并明确 `dispatch_only` / `require_task_approval` 均允许主人通过桌面端或已配对 `/approval` 确认。
 
 ### 修复
+- **修复入队命令误触发与重复忙碌记录** ([#79](https://github.com/Aenvo/MuseLink/issues/79))
+  - 命令槽满时，仅等待中的有效命令会在有空位后继续。测试结束和配置切换不会补发无关通知。收紧代理地址过滤，并按实际认领时间判断超时。
 - **区分协作权限禁用与缺少可写目录的 HTTP 403 错误提示**（[#75](https://github.com/Aenvo/MuseLink/issues/75)）：令牌开启了协作权限但缺少同时具备读写权限的本地根目录时，不再误报 `agent_tasks_disabled`，改为返回独立的 `token_missing_writable_root` 错误码与清晰提示。
 - **区分 Windows 沙箱初始化失败与 Worktree Git 元数据拒写指引**（[#78](https://github.com/Aenvo/MuseLink/issues/78)）：完善受限环境下执行 `git commit` 被拒时的指引与诊断分类，避免 Worker 误释放任务或把两类 Windows 故障混为一谈。
 

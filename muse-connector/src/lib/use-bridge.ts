@@ -382,6 +382,7 @@ export interface EnqueueHooksConfig {
 }
 export interface EnqueueHookRunView {
   rule_id: string;
+  queued_seq: number;
   rule_label: string;
   task_id: string;
   event: string;

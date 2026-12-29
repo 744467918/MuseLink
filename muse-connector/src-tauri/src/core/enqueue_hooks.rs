@@ -31,7 +31,10 @@ pub(crate) enum HookTaskLifecycle {
     /// Still queued and unclaimed for this queued_seq (covered by the startup / claim grace window).
     Queued,
     /// Claimed and actively worked on for this queued_seq; follow task timeout up to the hard cap.
-    Active { timeout_sec: u64 },
+    Active {
+        timeout_sec: u64,
+        claimed_at: Instant,
+    },
     /// Submitted for review, completed, or escalated; allow a brief graceful exit window.
     GracefulFinish,
     /// Task was released/requeued or superseded to a newer queued_seq; lock graceful finish and never revive.
@@ -95,6 +98,8 @@ pub struct EnqueueHookPayload {
 pub struct EnqueueHookRunView {
     pub rule_id: String,
     pub rule_label: String,
+    #[serde(default)]
+    pub queued_seq: u64,
     pub task_id: String,
     pub event: String,
     pub status: String,
@@ -418,7 +423,7 @@ pub(crate) struct EnqueueHooksRuntime {
 struct RunState {
     cancel: watch::Sender<bool>,
     seen: HashMap<(String, String), (u64, Instant)>,
-    command_busy_notified: HashSet<(String, String, u64)>,
+    waiting_commands: HashSet<(String, String, u64)>,
     recent: VecDeque<EnqueueHookRunView>,
     #[cfg(test)]
     claim_grace: Duration,
@@ -444,7 +449,7 @@ impl Default for EnqueueHooksRuntime {
             state: Mutex::new(RunState {
                 cancel: watch::channel(false).0,
                 seen: HashMap::new(),
-                command_busy_notified: HashSet::new(),
+                waiting_commands: HashSet::new(),
                 recent: VecDeque::new(),
                 #[cfg(test)]
                 claim_grace: Duration::from_secs(ENQUEUE_HOOK_COMMAND_CLAIM_GRACE_SECS),
@@ -478,11 +483,7 @@ impl EnqueueHooksRuntime {
         let mut st = self.state.lock().unwrap();
         st.cancel.send_replace(true);
         st.cancel = watch::channel(false).0;
-        st.command_busy_notified.clear();
-    }
-
-    pub fn clear_command_busy(&self) {
-        self.state.lock().unwrap().command_busy_notified.clear();
+        st.waiting_commands.clear();
     }
 
     pub async fn drain(&self) {
@@ -517,7 +518,7 @@ impl EnqueueHooksRuntime {
                 return None;
             }
             if is_command
-                && st.command_busy_notified.contains(&(
+                && st.waiting_commands.contains(&(
                     rule.id.clone(),
                     payload.task_id.clone(),
                     payload.queued_seq,
@@ -536,20 +537,9 @@ impl EnqueueHooksRuntime {
             let key = (rule.id.clone(), payload.task_id.clone());
             if !is_command || permit.is_some() {
                 st.seen.insert(key, (payload.queued_seq, Instant::now()));
-                if is_command {
-                    st.command_busy_notified.remove(&(
-                        rule.id.clone(),
-                        payload.task_id.clone(),
-                        payload.queued_seq,
-                    ));
-                }
             } else {
-                // Command pool is saturated: record one skipped_busy without permanently burning
-                // `seen`, so releasing a command permit can automatically wake this queued task.
-                if st.command_busy_notified.len() > 256 {
-                    st.command_busy_notified.clear();
-                }
-                st.command_busy_notified.insert((
+                // Exactly one waiter and one busy audit per rule and queue generation.
+                st.waiting_commands.insert((
                     rule.id.clone(),
                     payload.task_id.clone(),
                     payload.queued_seq,
@@ -573,6 +563,50 @@ impl EnqueueHooksRuntime {
         })
     }
 
+    // Keep the original rule and cancellation channel. A released permit wakes
+    // only a real waiter, even when the previous owner was a test or drain().
+    pub async fn wait_for_command(&self, run: &mut HookRun, mut monitor: HookTaskMonitor) -> bool {
+        debug_assert!(run.is_command() && run.busy() && run.payload.event == "task_queued");
+        let permit = self.command_slots.clone().acquire_owned();
+        tokio::pin!(permit);
+        let acquired = loop {
+            if *run.cancel.borrow() || (monitor.query)() != HookTaskLifecycle::Queued {
+                break None;
+            }
+            tokio::select! {
+                biased;
+                _ = run.cancel.changed() => return false,
+                result = &mut permit => break result.ok(),
+                event = monitor.events.changed() => {
+                    if event.is_err() {
+                        break None;
+                    }
+                }
+            }
+        };
+        // A claim and the permit may have become ready in the same poll.
+        let acquired = acquired.filter(|_| (monitor.query)() == HookTaskLifecycle::Queued);
+        let mut st = self.state.lock().unwrap();
+        let key = (run.rule.id.clone(), run.payload.task_id.clone());
+        let seq = run.payload.queued_seq;
+        // cancel() invalidates and clears old keys under this same mutex.
+        // Never remove a new configuration's identically named waiter.
+        if *run.cancel.borrow()
+            || !st
+                .waiting_commands
+                .remove(&(key.0.clone(), key.1.clone(), seq))
+        {
+            return false;
+        }
+        let Some(permit) = acquired else { return false };
+        if st.seen.get(&key).is_some_and(|(last, _)| *last >= seq) {
+            return false;
+        }
+        st.seen.insert(key, (seq, Instant::now()));
+        run.permit = Some(permit);
+        true
+    }
+
     pub fn remember(&self, run: &EnqueueHookRunView) {
         let mut st = self.state.lock().unwrap();
         st.recent.push_front(run.clone());
@@ -590,8 +624,8 @@ impl EnqueueHookRunView {
             authed: true,
             root: None,
             path: Some(format!(
-                "{} {} {} {}",
-                self.rule_id, self.task_id, self.event, self.status
+                "{} {} {} {} queued_seq={}",
+                self.rule_id, self.task_id, self.event, self.status, self.queued_seq
             )),
             code: match self.status.as_str() {
                 "ok" => 200,
@@ -720,6 +754,7 @@ impl HookRun {
         EnqueueHookRunView {
             rule_id: self.rule.id.clone(),
             rule_label: self.rule.label.clone(),
+            queued_seq: self.payload.queued_seq,
             task_id: self.payload.task_id.clone(),
             event: self.payload.event.into(),
             status: status.into(),
@@ -874,21 +909,47 @@ const SAFE_HOOK_ENV_VARS: &[&str] = &[
 const SAFE_HOOK_PROXY_ENV_VARS: &[&str] =
     &["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"];
 
-pub(crate) fn is_safe_proxy_url(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-        return false;
+// Validate raw authority syntax before URL parsing can collapse dot segments.
+// Only forward the parsed, canonical endpoint, never the original environment value.
+pub(crate) fn safe_proxy_url(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    let (_, rest) = text.split_once("://")?;
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty()
+        || authority.contains(['/', '\\', '@', '?', '#', '%'])
+        || text.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
     }
-    let Ok(url) = reqwest::Url::parse(trimmed) else {
-        return false;
-    };
-    matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
+    let url = reqwest::Url::parse(text).ok()?;
+    (matches!(url.scheme(), "http" | "https" | "socks5" | "socks5h")
         && url.host_str().is_some()
         && url.username().is_empty()
         && url.password().is_none()
         && url.query().is_none()
         && url.fragment().is_none()
-        && matches!(url.path(), "" | "/")
+        && matches!(url.path(), "" | "/"))
+    .then(|| url.to_string())
+}
+
+fn configure_hook_env(
+    cmd: &mut tokio::process::Command,
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+) {
+    cmd.env_clear();
+    for key in SAFE_HOOK_ENV_VARS {
+        if let Some(val) = get(key) {
+            cmd.env(key, val);
+        }
+    }
+    for key in SAFE_HOOK_PROXY_ENV_VARS {
+        if let Some(val) = get(key)
+            && let Some(text) = val.to_str()
+            && let Some(endpoint) = safe_proxy_url(text)
+        {
+            cmd.env(key, endpoint);
+        }
+    }
 }
 
 fn is_pipe_closed(err: &std::io::Error) -> bool {
@@ -900,6 +961,79 @@ fn is_pipe_closed(err: &std::io::Error) -> bool {
         return true;
     }
     false
+}
+
+struct CommandDeadlines {
+    claim: Instant,
+    hard: Instant,
+    finish: Option<Instant>,
+    finish_grace: Duration,
+    claimed: bool,
+    retired: bool,
+}
+
+impl CommandDeadlines {
+    fn new(start: Instant, budget: CommandBudget) -> Self {
+        Self {
+            claim: start + budget.claim_grace,
+            hard: start + Duration::from_secs(ENQUEUE_HOOK_COMMAND_MAX_RUNTIME_SECS),
+            finish: None,
+            finish_grace: budget.finish_grace,
+            claimed: false,
+            retired: false,
+        }
+    }
+
+    fn next(&self) -> Instant {
+        self.finish
+            .unwrap_or(if self.claimed { self.hard } else { self.claim })
+            .min(self.hard)
+    }
+
+    // Reconcile the committed state before adjudicating a timer tie. An on-time
+    // claim remains valid even when its notification was delayed/coalesced.
+    fn update(&mut self, state: HookTaskLifecycle, now: Instant) -> Result<Instant, &'static str> {
+        use HookTaskLifecycle::*;
+        if state == StopNow {
+            return Err("cancelled");
+        }
+        if now >= self.hard || self.finish.is_some_and(|d| now >= d) {
+            return Err("timed_out");
+        }
+        match state {
+            Queued if !self.claimed => {}
+            Superseded | Queued => {
+                self.retired = true;
+                self.finish.get_or_insert(now + self.finish_grace);
+            }
+            Active {
+                claimed_at,
+                timeout_sec,
+            } if !self.retired => {
+                if claimed_at >= self.claim {
+                    return Err("timed_out");
+                }
+                if !self.claimed {
+                    self.claimed = true;
+                    let secs = timeout_sec
+                        .saturating_add(60)
+                        .min(ENQUEUE_HOOK_COMMAND_MAX_RUNTIME_SECS);
+                    self.hard = claimed_at + Duration::from_secs(secs);
+                }
+                self.finish = None;
+            }
+            GracefulFinish => {
+                self.finish.get_or_insert(now + self.finish_grace);
+            }
+            _ => {}
+        }
+        let next = self.next();
+        if now >= next {
+            Err("timed_out")
+        } else {
+            Ok(next)
+        }
+    }
 }
 
 async fn command(
@@ -918,21 +1052,8 @@ async fn command(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .env_clear()
         .kill_on_drop(true);
-    for key in SAFE_HOOK_ENV_VARS {
-        if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
-    for key in SAFE_HOOK_PROXY_ENV_VARS {
-        if let Some(val) = std::env::var_os(key)
-            && let Some(text) = val.to_str()
-            && is_safe_proxy_url(text)
-        {
-            cmd.env(key, text.trim());
-        }
-    }
+    configure_hook_env(&mut cmd, |key| std::env::var_os(key));
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
@@ -940,6 +1061,12 @@ async fn command(
     }
     #[cfg(unix)]
     cmd.process_group(0);
+    if *cancel.borrow() {
+        return "cancelled";
+    }
+    if budget.test_deadline.is_some_and(|d| Instant::now() >= d) {
+        return "timed_out";
+    }
     let Ok(mut child) = cmd.spawn() else {
         return "failed";
     };
@@ -981,133 +1108,124 @@ async fn command(
         };
     };
 
-    let started = Instant::now();
-    let max_runtime = Duration::from_secs(ENQUEUE_HOOK_COMMAND_MAX_RUNTIME_SECS);
-    let mut hard_deadline = started + max_runtime;
-    let claim_deadline = started + budget.claim_grace;
-    let mut claimed_at: Option<Instant> = None;
-    let mut retired = false;
-    let mut grace_finish_deadline: Option<Instant> = None;
+    let mut deadlines = CommandDeadlines::new(Instant::now(), budget);
     let mut events_open = true;
-
-    let evaluate = |claimed_at: &mut Option<Instant>,
-                    retired: &mut bool,
-                    hard_deadline: &mut Instant,
-                    grace_finish_deadline: &mut Option<Instant>|
-     -> Option<&'static str> {
-        match query() {
-            HookTaskLifecycle::StopNow => Some("cancelled"),
-            HookTaskLifecycle::Superseded => {
-                *retired = true;
-                grace_finish_deadline.get_or_insert_with(|| Instant::now() + budget.finish_grace);
-                None
-            }
-            HookTaskLifecycle::Queued => {
-                if claimed_at.is_some() {
-                    *retired = true;
-                    grace_finish_deadline
-                        .get_or_insert_with(|| Instant::now() + budget.finish_grace);
-                }
-                None
-            }
-            HookTaskLifecycle::Active { timeout_sec } => {
-                if *retired {
-                    return None;
-                }
-                let anchor = *claimed_at.get_or_insert_with(Instant::now);
-                *grace_finish_deadline = None;
-                let bounded_secs = timeout_sec.saturating_add(60).clamp(
-                    ENQUEUE_HOOK_COMMAND_CLAIM_GRACE_SECS,
-                    ENQUEUE_HOOK_COMMAND_MAX_RUNTIME_SECS,
-                );
-                *hard_deadline = anchor + Duration::from_secs(bounded_secs);
-                None
-            }
-            HookTaskLifecycle::GracefulFinish => {
-                grace_finish_deadline.get_or_insert_with(|| Instant::now() + budget.finish_grace);
-                None
-            }
-        }
-    };
-
-    if let Some(early) = evaluate(
-        &mut claimed_at,
-        &mut retired,
-        &mut hard_deadline,
-        &mut grace_finish_deadline,
-    ) {
-        return early;
-    }
-
     loop {
         if *cancel.borrow() {
             return "cancelled";
         }
-        let next_deadline = if let Some(grace) = grace_finish_deadline {
-            grace.min(hard_deadline)
-        } else if claimed_at.is_none() {
-            claim_deadline.min(hard_deadline)
-        } else {
-            hard_deadline
+        let next = match deadlines.update(query(), Instant::now()) {
+            Ok(next) => next,
+            Err(status) => return status,
         };
-        if Instant::now() >= next_deadline {
-            if let Some(early) = evaluate(
-                &mut claimed_at,
-                &mut retired,
-                &mut hard_deadline,
-                &mut grace_finish_deadline,
-            ) {
-                return early;
-            }
-            let now = Instant::now();
-            if now >= hard_deadline
-                || grace_finish_deadline.is_some_and(|grace| now >= grace)
-                || (claimed_at.is_none() && now >= claim_deadline)
-            {
-                return "timed_out";
-            }
-            continue;
-        }
-        let sleep_until = tokio::time::sleep_until(tokio::time::Instant::from_std(next_deadline));
         tokio::select! {
             biased;
             _ = cancel.changed() => return "cancelled",
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(next)) => {}
             status = &mut wait_child => return status,
-            _ = sleep_until => {
-                if let Some(early) = evaluate(
-                    &mut claimed_at,
-                    &mut retired,
-                    &mut hard_deadline,
-                    &mut grace_finish_deadline,
-                ) {
-                    return early;
-                }
-                let now = Instant::now();
-                if now >= hard_deadline
-                    || grace_finish_deadline.is_some_and(|grace| now >= grace)
-                    || (claimed_at.is_none() && now >= claim_deadline)
-                {
-                    return "timed_out";
-                }
+            changed = events.changed(), if events_open => {
+                events_open = changed.is_ok();
             }
-            changed = async {
-                if events_open {
-                    events.changed().await.is_ok()
-                } else {
-                    std::future::pending::<bool>().await
+        }
+    }
+}
+
+#[cfg(test)]
+mod phase4b_deadlines {
+    use super::*;
+    use HookTaskLifecycle::*;
+
+    fn deadlines(now: Instant) -> CommandDeadlines {
+        CommandDeadlines::new(
+            now,
+            CommandBudget {
+                test_deadline: None,
+                claim_grace: Duration::from_secs(60),
+                finish_grace: Duration::from_secs(15),
+            },
+        )
+    }
+
+    #[test]
+    fn committed_claim_wins_delay_but_not_late_claim_or_repeated_events() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let active = |s| Active {
+            claimed_at: at(s),
+            timeout_sec: 300,
+        };
+        let mut timer = deadlines(start);
+        assert_eq!(timer.update(Queued, at(59)), Ok(at(60)));
+        assert_eq!(timer.update(active(59), at(61)), Ok(at(419)));
+        assert_eq!(timer.update(active(59), at(418)), Ok(at(419)));
+        assert_eq!(timer.update(active(59), at(419)), Err("timed_out"));
+        for s in [60, 61] {
+            assert_eq!(deadlines(start).update(active(s), at(62)), Err("timed_out"));
+        }
+        assert_eq!(deadlines(start).update(Queued, at(60)), Err("timed_out"));
+        let long = Active {
+            claimed_at: at(10),
+            timeout_sec: u64::MAX,
+        };
+        assert_eq!(deadlines(start).update(long, at(12)), Ok(at(1810)));
+    }
+
+    #[test]
+    fn coalesced_requeue_gets_one_grace_even_on_claim_deadline() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut timer = deadlines(start);
+        assert_eq!(timer.update(Superseded, at(60)), Ok(at(75)));
+        assert_eq!(timer.update(Superseded, at(65)), Ok(at(75)));
+        let active = Active {
+            claimed_at: at(61),
+            timeout_sec: 300,
+        };
+        assert_eq!(timer.update(active, at(74)), Ok(at(75)));
+        assert_eq!(timer.update(active, at(75)), Err("timed_out"));
+        assert_eq!(timer.update(StopNow, at(75)), Err("cancelled"));
+        let mut timer = deadlines(start);
+        assert_eq!(timer.update(GracefulFinish, at(59)), Ok(at(74)));
+        assert_eq!(timer.update(GracefulFinish, at(74)), Err("timed_out"));
+    }
+
+    #[test]
+    fn command_environment_and_pipe_errors() {
+        let mut cmd = tokio::process::Command::new("fixture");
+        cmd.env("MUSE_TEST_SECRET", "dummy");
+        configure_hook_env(&mut cmd, |key| {
+            Some(
+                match key {
+                    "HTTP_PROXY" | "http_proxy" => "http://proxy.invalid/private/../",
+                    "HTTPS_PROXY" | "https_proxy" => "HTTPS://PROXY.INVALID:8443",
+                    "PATH" => "test-path",
+                    _ => return None,
                 }
-            } => {
-                if !changed {
-                    events_open = false;
-                } else if let Some(early) = evaluate(
-                    &mut claimed_at,
-                    &mut retired,
-                    &mut hard_deadline,
-                    &mut grace_finish_deadline,
-                ) {
-                    return early;
-                }
-            }
+                .into(),
+            )
+        });
+        let vars = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().to_ascii_lowercase(),
+                    v.unwrap().to_string_lossy().into_owned(),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        assert_eq!(vars.len(), 2);
+        assert_eq!(vars["https_proxy"], "https://proxy.invalid:8443/");
+        assert_eq!(vars["path"], "test-path");
+        assert!(is_pipe_closed(&std::io::ErrorKind::BrokenPipe.into()));
+        assert!(!is_pipe_closed(
+            &std::io::ErrorKind::PermissionDenied.into()
+        ));
+        for code in [232, 233] {
+            assert_eq!(
+                is_pipe_closed(&std::io::Error::from_raw_os_error(code)),
+                cfg!(windows)
+            );
         }
     }
 }

@@ -33,6 +33,8 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
   - Raised human-driven managed CLI auto-continue bound to `MAX_AUTO_CONTINUES = 10` and clarified that `dispatch_only` / `require_task_approval` accept both desktop and paired `/approval` confirmations.
 
 ### Fixed
+- **Prevented unintended enqueue commands and duplicate busy records** ([#79](https://github.com/Aenvo/MuseLink/issues/79))
+  - When slots fill up, only valid waiting commands resume as capacity returns. Finishing a test or switching configurations no longer triggers unrelated notifications. Proxy filtering is stricter and timeouts use the recorded claim time.
 - **Distinct HTTP 403 error code when a collaboration token lacks a writable root** ([#75](https://github.com/Aenvo/MuseLink/issues/75)): Tokens with collaboration enabled but no local directory granting both read and write now return `token_missing_writable_root` instead of misleadingly returning `agent_tasks_disabled`.
 - **Clearer diagnostics separating Windows sandbox provisioning failures from worktree Git metadata denials** ([#78](https://github.com/Aenvo/MuseLink/issues/78)): Improved worker guidance when `git commit` is blocked inside linked worktrees so agents submit uncommitted results instead of releasing tasks prematurely.
 
