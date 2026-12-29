@@ -3450,7 +3450,7 @@ impl ServiceController {
                         continue;
                     };
                     if run.busy() {
-                        let view = run.execute(|| false).await;
+                        let view = run.execute(|| false, None).await;
                         ctrl.enqueue_hooks.remember(&view);
                         skipped.push(view.audit());
                         continue;
@@ -3478,17 +3478,29 @@ impl ServiceController {
         mut run: HookRun,
         expected: Option<QueuedHookCandidate>,
     ) -> EnqueueHookRunView {
+        let monitor = expected.as_ref().map(|candidate| {
+            let events = self.agent_tasks.subscribe();
+            let tasks = Arc::clone(&self.agent_tasks);
+            let task_id = candidate.task_id.clone();
+            enqueue_hooks::HookTaskMonitor {
+                events,
+                query: Box::new(move || tasks.hook_task_lifecycle(&task_id)),
+            }
+        });
         let view = run
-            .execute(|| {
-                !self.maintenance.load(Ordering::Acquire)
-                    && !self.exiting.load(Ordering::Acquire)
-                    && self.agent_tasks.is_enabled()
-                    && expected.as_ref().is_none_or(|candidate| {
-                        self.agent_tasks
-                            .queued_hook_candidates()
-                            .contains(candidate)
-                    })
-            })
+            .execute(
+                || {
+                    !self.maintenance.load(Ordering::Acquire)
+                        && !self.exiting.load(Ordering::Acquire)
+                        && self.agent_tasks.is_enabled()
+                        && expected.as_ref().is_none_or(|candidate| {
+                            self.agent_tasks
+                                .queued_hook_candidates()
+                                .contains(candidate)
+                        })
+                },
+                monitor,
+            )
             .await;
         self.enqueue_hooks.remember(&view);
         let entry = view.audit();
@@ -6721,6 +6733,104 @@ mod tests {
             assert_eq!(body["task_id"], "tsk_test");
             assert_eq!(body["schema_version"], 1);
             assert_eq!(ctrl.snapshot().enqueue_hooks.recent_runs, [run]);
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_11_command_auto_extends_on_claim_isolates_webhooks_and_cancels_tree() {
+            let (ctrl, p) = setup().await;
+            ctrl.enqueue_hooks
+                .set_test_timings(Duration::from_millis(500), Duration::from_millis(400));
+            let exe = fixture(&ctrl);
+            let (listener, mut cfg) = server().await;
+            cfg.rules[0].id = "ehk_wh".into();
+            cfg.rules[0].target_workers = vec!["claude".into()];
+            let mut cmd_rule = local(&exe, vec!["--exact".into(), FIXTURE.into(), "slow".into()])
+                .rules
+                .pop()
+                .unwrap();
+            cmd_rule.id = "ehk_cmd".into();
+            cmd_rule.target_workers = vec!["codex".into()];
+            cfg.rules.push(cmd_rule);
+            ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+
+            // 1) Unclaimed slow command times out after claim_grace (~500ms) and cleans up tree.
+            let t_unclaimed = p2_queue(&ctrl, &p, Some(LocalCliTool::Codex), false);
+            p2_wait(&ctrl, || !recent(&ctrl).is_empty()).await;
+            assert_eq!(recent(&ctrl)[0].task_id, t_unclaimed);
+            assert_eq!(recent(&ctrl)[0].status, "timed_out");
+            verify_tree_gone(&ctrl).await;
+            let _ = std::fs::remove_file(ctrl.profile.home.join("parent.port"));
+            let _ = std::fs::remove_file(ctrl.profile.home.join("child.port"));
+
+            // 2) Claimed slow command auto-extends past claim_grace (500ms), does NOT starve webhooks,
+            //    and terminates immediately with tree cleanup when the task is cancelled.
+            let t_claimed = p2_queue(&ctrl, &p, Some(LocalCliTool::Codex), false);
+            p2_wait(&ctrl, || ctrl.profile.home.join("child.port").is_file()).await;
+            claim(&ctrl, &t_claimed);
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            assert!(
+                recent(&ctrl).iter().all(|r| r.task_id != t_claimed),
+                "claimed command hook must stay alive past 500ms claim_grace"
+            );
+
+            // While command slot is busy, a webhook for another task still fires promptly!
+            let t_wh = p2_queue(&ctrl, &p, Some(LocalCliTool::Claude), false);
+            let body = accept(&listener).await;
+            assert_eq!(body["task_id"], t_wh);
+
+            // Cancelling the claimed task immediately stops the running hook process tree.
+            ctrl.agent_tasks
+                .cancel_task(None, "desktop:local", &t_claimed, Some("stop hook"))
+                .unwrap();
+            p2_wait(&ctrl, || {
+                recent(&ctrl).iter().any(|r| r.task_id == t_claimed)
+            })
+            .await;
+            let run = recent(&ctrl)
+                .into_iter()
+                .find(|r| r.task_id == t_claimed)
+                .unwrap();
+            assert_eq!(run.status, "cancelled");
+            verify_tree_gone(&ctrl).await;
+            cleanup(ctrl).await;
+        }
+
+        #[tokio::test]
+        async fn phase4b_12_command_graceful_finish_reaps_hung_cli_after_submit() {
+            let (ctrl, p) = setup().await;
+            ctrl.enqueue_hooks
+                .set_test_timings(Duration::from_millis(500), Duration::from_millis(350));
+            let exe = fixture(&ctrl);
+            ctrl.save_enqueue_hooks_config(local(
+                &exe,
+                vec!["--exact".into(), FIXTURE.into(), "slow".into()],
+            ))
+            .await
+            .unwrap();
+            let id = p2_queue(&ctrl, &p, None, false);
+            p2_wait(&ctrl, || ctrl.profile.home.join("child.port").is_file()).await;
+            claim(&ctrl, &id);
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            assert!(
+                recent(&ctrl).is_empty(),
+                "claimed command must auto-extend past claim_grace"
+            );
+            // Submit result -> GracefulFinish starts 350ms grace window; hung slow fixture is reaped.
+            ctrl.agent_tasks
+                .submit_result(
+                    &id,
+                    "external",
+                    ResultSubmitInput {
+                        summary: "done".into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            p2_wait(&ctrl, || !recent(&ctrl).is_empty()).await;
+            assert_eq!(recent(&ctrl)[0].task_id, id);
+            assert_eq!(recent(&ctrl)[0].status, "timed_out");
+            verify_tree_gone(&ctrl).await;
             cleanup(ctrl).await;
         }
     }

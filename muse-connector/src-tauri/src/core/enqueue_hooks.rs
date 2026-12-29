@@ -22,6 +22,21 @@ pub const MAX_CONCURRENT_ENQUEUE_HOOKS: usize = 2;
 pub const MAX_ENQUEUE_HOOK_RECENT_RUNS: usize = 20;
 pub const ENQUEUE_HOOK_WEBHOOK_TIMEOUT_SECS: u64 = 5;
 pub const ENQUEUE_HOOK_COMMAND_TIMEOUT_SECS: u64 = 10;
+pub const ENQUEUE_HOOK_COMMAND_CLAIM_GRACE_SECS: u64 = 60;
+pub const ENQUEUE_HOOK_COMMAND_MAX_RUNTIME_SECS: u64 = 1800;
+pub const ENQUEUE_HOOK_COMMAND_FINISH_GRACE_SECS: u64 = 15;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HookTaskLifecycle {
+    /// Still queued and unclaimed (covered by the startup / claim grace window).
+    Queued,
+    /// Claimed and actively worked on; follow the task timeout up to the hard cap.
+    Active { timeout_sec: u64 },
+    /// Submitted for review, completed, or escalated; allow a brief graceful exit window.
+    GracefulFinish,
+    /// Cancelled, denied, expired, timed out, failed, archived, or deleted; terminate immediately.
+    StopNow,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -393,7 +408,8 @@ impl EnqueueHookRule {
 }
 
 pub(crate) struct EnqueueHooksRuntime {
-    slots: Arc<Semaphore>,
+    webhook_slots: Arc<Semaphore>,
+    command_slots: Arc<Semaphore>,
     state: Mutex<RunState>,
 }
 
@@ -401,12 +417,18 @@ struct RunState {
     cancel: watch::Sender<bool>,
     seen: HashMap<(String, String), (u64, Instant)>,
     recent: VecDeque<EnqueueHookRunView>,
+    #[cfg(test)]
+    claim_grace: Duration,
+    #[cfg(test)]
+    finish_grace: Duration,
 }
 
 pub(crate) struct HookRun {
     rule: EnqueueHookRule,
     payload: EnqueueHookPayload,
     cancel: watch::Receiver<bool>,
+    claim_grace: Duration,
+    finish_grace: Duration,
     // Keep this until the run has been recorded, including cancellation cleanup.
     permit: Option<OwnedSemaphorePermit>,
 }
@@ -414,17 +436,29 @@ pub(crate) struct HookRun {
 impl Default for EnqueueHooksRuntime {
     fn default() -> Self {
         Self {
-            slots: Arc::new(Semaphore::new(MAX_CONCURRENT_ENQUEUE_HOOKS)),
+            webhook_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_ENQUEUE_HOOKS)),
+            command_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_ENQUEUE_HOOKS)),
             state: Mutex::new(RunState {
                 cancel: watch::channel(false).0,
                 seen: HashMap::new(),
                 recent: VecDeque::new(),
+                #[cfg(test)]
+                claim_grace: Duration::from_secs(ENQUEUE_HOOK_COMMAND_CLAIM_GRACE_SECS),
+                #[cfg(test)]
+                finish_grace: Duration::from_secs(ENQUEUE_HOOK_COMMAND_FINISH_GRACE_SECS),
             }),
         }
     }
 }
 
 impl EnqueueHooksRuntime {
+    #[cfg(test)]
+    pub fn set_test_timings(&self, claim_grace: Duration, finish_grace: Duration) {
+        let mut st = self.state.lock().unwrap();
+        st.claim_grace = claim_grace;
+        st.finish_grace = finish_grace;
+    }
+
     pub fn snapshot(&self, config: EnqueueHooksConfig) -> EnqueueHooksSnapshot {
         EnqueueHooksSnapshot {
             config,
@@ -444,11 +478,14 @@ impl EnqueueHooksRuntime {
 
     pub async fn drain(&self) {
         // Invalidation precedes this barrier. No state lock is held while waiting.
-        drop(
-            self.slots
-                .acquire_many(MAX_CONCURRENT_ENQUEUE_HOOKS as u32)
-                .await,
-        );
+        let _webhooks = self
+            .webhook_slots
+            .acquire_many(MAX_CONCURRENT_ENQUEUE_HOOKS as u32)
+            .await;
+        let _commands = self
+            .command_slots
+            .acquire_many(MAX_CONCURRENT_ENQUEUE_HOOKS as u32)
+            .await;
     }
 
     pub fn reserve(
@@ -470,11 +507,24 @@ impl EnqueueHooksRuntime {
             }
             st.seen.insert(key, (payload.queued_seq, Instant::now()));
         }
+        let slots = match rule.action {
+            EnqueueHookAction::LoopbackWebhook { .. } => &self.webhook_slots,
+            EnqueueHookAction::LocalCommand { .. } => &self.command_slots,
+        };
+        #[cfg(test)]
+        let (claim_grace, finish_grace) = (st.claim_grace, st.finish_grace);
+        #[cfg(not(test))]
+        let (claim_grace, finish_grace) = (
+            Duration::from_secs(ENQUEUE_HOOK_COMMAND_CLAIM_GRACE_SECS),
+            Duration::from_secs(ENQUEUE_HOOK_COMMAND_FINISH_GRACE_SECS),
+        );
         Some(HookRun {
             rule: rule.clone(),
             payload,
             cancel: cancel.clone(),
-            permit: self.slots.clone().try_acquire_owned().ok(),
+            claim_grace,
+            finish_grace,
+            permit: slots.clone().try_acquire_owned().ok(),
         })
     }
 
@@ -516,12 +566,21 @@ impl EnqueueHookRunView {
     }
 }
 
+pub(crate) struct HookTaskMonitor {
+    pub events: watch::Receiver<u64>,
+    pub query: Box<dyn Fn() -> HookTaskLifecycle + Send + Sync>,
+}
+
 impl HookRun {
     pub fn busy(&self) -> bool {
         self.permit.is_none()
     }
 
-    pub async fn execute(&mut self, still_queued: impl Fn() -> bool) -> EnqueueHookRunView {
+    pub async fn execute(
+        &mut self,
+        still_queued: impl Fn() -> bool,
+        task_monitor: Option<HookTaskMonitor>,
+    ) -> EnqueueHookRunView {
         let started = Instant::now();
         let triggered_at = now_iso();
         let status = if self.busy() {
@@ -529,40 +588,52 @@ impl HookRun {
         } else if *self.cancel.borrow() {
             "cancelled"
         } else {
-            let action = &self.rule.action;
-            let seconds = match action {
-                EnqueueHookAction::LoopbackWebhook { .. } => ENQUEUE_HOOK_WEBHOOK_TIMEOUT_SECS,
-                EnqueueHookAction::LocalCommand { .. } => ENQUEUE_HOOK_COMMAND_TIMEOUT_SECS,
-            };
-            let stop = self.cancel.clone();
-            let work = async {
-                match action {
-                    EnqueueHookAction::LoopbackWebhook { url } => {
+            match &self.rule.action {
+                EnqueueHookAction::LoopbackWebhook { url } => {
+                    let stop = self.cancel.clone();
+                    let url = url.clone();
+                    let payload = self.payload.clone();
+                    let work = async {
                         if !still_queued() || *stop.borrow() {
                             return "cancelled";
                         }
-                        webhook(url, &self.payload).await
-                    }
-                    EnqueueHookAction::LocalCommand { program, args } => {
-                        let path = program.clone();
-                        if !tauri::async_runtime::spawn_blocking(move || program_valid(&path))
-                            .await
-                            .unwrap_or(false)
-                        {
-                            return "failed";
-                        }
-                        if !still_queued() || *stop.borrow() {
-                            return "cancelled";
-                        }
-                        command(program, args, &self.payload).await
+                        webhook(&url, &payload).await
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = self.cancel.changed() => "cancelled",
+                        _ = tokio::time::sleep(Duration::from_secs(ENQUEUE_HOOK_WEBHOOK_TIMEOUT_SECS)) => "timed_out",
+                        result = work => result,
                     }
                 }
-            };
-            tokio::select! {
-                biased;
-                _ = self.cancel.changed() => "cancelled",
-                _ = tokio::time::sleep(Duration::from_secs(seconds)) => "timed_out",
-                result = work => result,
+                EnqueueHookAction::LocalCommand { program, args } => {
+                    let path = program.clone();
+                    let valid = tokio::select! {
+                        biased;
+                        _ = self.cancel.changed() => None,
+                        res = tauri::async_runtime::spawn_blocking(move || program_valid(&path)) => Some(res.unwrap_or(false)),
+                    };
+                    match valid {
+                        None => "cancelled",
+                        Some(false) => "failed",
+                        Some(true) => {
+                            if !still_queued() || *self.cancel.borrow() {
+                                "cancelled"
+                            } else {
+                                command(
+                                    program,
+                                    args,
+                                    &self.payload,
+                                    &mut self.cancel,
+                                    task_monitor,
+                                    self.claim_grace,
+                                    self.finish_grace,
+                                )
+                                .await
+                            }
+                        }
+                    }
+                }
             }
         };
         EnqueueHookRunView {
@@ -634,7 +705,87 @@ fn contain_and_resume(child: &tokio::process::Child) -> std::io::Result<super::j
     Ok(job)
 }
 
-async fn command(program: &str, args: &[String], payload: &EnqueueHookPayload) -> &'static str {
+const SAFE_HOOK_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "NO_COLOR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    #[cfg(windows)]
+    "SystemRoot",
+    #[cfg(windows)]
+    "SystemDrive",
+    #[cfg(windows)]
+    "WINDIR",
+    #[cfg(windows)]
+    "COMSPEC",
+    #[cfg(windows)]
+    "PATHEXT",
+    #[cfg(windows)]
+    "USERPROFILE",
+    #[cfg(windows)]
+    "HOMEDRIVE",
+    #[cfg(windows)]
+    "HOMEPATH",
+    #[cfg(windows)]
+    "APPDATA",
+    #[cfg(windows)]
+    "LOCALAPPDATA",
+    #[cfg(windows)]
+    "PROGRAMDATA",
+    #[cfg(windows)]
+    "PROGRAMFILES",
+    #[cfg(windows)]
+    "PROGRAMFILES(X86)",
+    #[cfg(windows)]
+    "COMMONPROGRAMFILES",
+    #[cfg(windows)]
+    "TEMP",
+    #[cfg(windows)]
+    "TMP",
+    #[cfg(windows)]
+    "NUMBER_OF_PROCESSORS",
+    #[cfg(windows)]
+    "PROCESSOR_ARCHITECTURE",
+    #[cfg(unix)]
+    "TMPDIR",
+    #[cfg(unix)]
+    "XDG_CONFIG_HOME",
+    #[cfg(unix)]
+    "XDG_DATA_HOME",
+    #[cfg(unix)]
+    "XDG_CACHE_HOME",
+    #[cfg(unix)]
+    "XDG_STATE_HOME",
+    #[cfg(unix)]
+    "XDG_RUNTIME_DIR",
+    #[cfg(unix)]
+    "DBUS_SESSION_BUS_ADDRESS",
+    #[cfg(unix)]
+    "SSH_AUTH_SOCK",
+];
+
+async fn command(
+    program: &str,
+    args: &[String],
+    payload: &EnqueueHookPayload,
+    cancel: &mut watch::Receiver<bool>,
+    task_monitor: Option<HookTaskMonitor>,
+    claim_grace: Duration,
+    finish_grace: Duration,
+) -> &'static str {
     let Ok(bytes) = serde_json::to_vec(payload) else {
         return "failed";
     };
@@ -645,13 +796,15 @@ async fn command(program: &str, args: &[String], payload: &EnqueueHookPayload) -
         .stderr(Stdio::null())
         .env_clear()
         .kill_on_drop(true);
+    for key in SAFE_HOOK_ENV_VARS {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
-        if let Some(root) = std::env::var_os("SystemRoot") {
-            cmd.env("SystemRoot", root);
-        }
     }
     #[cfg(unix)]
     cmd.process_group(0);
@@ -664,16 +817,124 @@ async fn command(program: &str, args: &[String], payload: &EnqueueHookPayload) -
     };
     #[cfg(unix)]
     let _tree = ProcessGroup(child.id().unwrap_or_default() as libc::pid_t);
-    let Some(mut input) = child.stdin.take() else {
-        return "failed";
+
+    let wait_child = async {
+        if let Some(mut input) = child.stdin.take() {
+            if let Err(err) = input.write_all(&bytes).await
+                && err.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return "failed";
+            }
+            drop(input);
+        }
+        if child.wait().await.is_ok_and(|s| s.success()) {
+            "ok"
+        } else {
+            "failed"
+        }
     };
-    if input.write_all(&bytes).await.is_err() {
-        return "failed";
+    tokio::pin!(wait_child);
+
+    let Some(HookTaskMonitor { mut events, query }) = task_monitor else {
+        return tokio::select! {
+            biased;
+            _ = cancel.changed() => "cancelled",
+            _ = tokio::time::sleep(Duration::from_secs(ENQUEUE_HOOK_COMMAND_TIMEOUT_SECS)) => "timed_out",
+            status = &mut wait_child => status,
+        };
+    };
+
+    let started = Instant::now();
+    let max_runtime = Duration::from_secs(ENQUEUE_HOOK_COMMAND_MAX_RUNTIME_SECS);
+    let mut hard_deadline = started + max_runtime;
+    let claim_deadline = started + claim_grace;
+    let mut ever_claimed = false;
+    let mut grace_finish_deadline: Option<Instant> = None;
+    let mut events_open = true;
+
+    let evaluate = |ever_claimed: &mut bool,
+                    hard_deadline: &mut Instant,
+                    grace_finish_deadline: &mut Option<Instant>|
+     -> Option<&'static str> {
+        match query() {
+            HookTaskLifecycle::Queued => {
+                if *ever_claimed {
+                    grace_finish_deadline.get_or_insert_with(|| Instant::now() + finish_grace);
+                }
+                None
+            }
+            HookTaskLifecycle::Active { timeout_sec } => {
+                *ever_claimed = true;
+                *grace_finish_deadline = None;
+                let bounded_secs = timeout_sec.saturating_add(60).clamp(
+                    ENQUEUE_HOOK_COMMAND_CLAIM_GRACE_SECS,
+                    ENQUEUE_HOOK_COMMAND_MAX_RUNTIME_SECS,
+                );
+                *hard_deadline = started + Duration::from_secs(bounded_secs);
+                None
+            }
+            HookTaskLifecycle::GracefulFinish => {
+                grace_finish_deadline.get_or_insert_with(|| Instant::now() + finish_grace);
+                None
+            }
+            HookTaskLifecycle::StopNow => Some("cancelled"),
+        }
+    };
+
+    if let Some(early) = evaluate(
+        &mut ever_claimed,
+        &mut hard_deadline,
+        &mut grace_finish_deadline,
+    ) {
+        return early;
     }
-    drop(input);
-    if child.wait().await.is_ok_and(|s| s.success()) {
-        "ok"
-    } else {
-        "failed"
+
+    loop {
+        let next_deadline = if let Some(grace) = grace_finish_deadline {
+            grace.min(hard_deadline)
+        } else if !ever_claimed {
+            claim_deadline.min(hard_deadline)
+        } else {
+            hard_deadline
+        };
+        let sleep_until = tokio::time::sleep_until(tokio::time::Instant::from_std(next_deadline));
+        tokio::select! {
+            biased;
+            _ = cancel.changed() => return "cancelled",
+            status = &mut wait_child => return status,
+            changed = async {
+                if events_open {
+                    events.changed().await.is_ok()
+                } else {
+                    std::future::pending::<bool>().await
+                }
+            } => {
+                if !changed {
+                    events_open = false;
+                } else if let Some(early) = evaluate(
+                    &mut ever_claimed,
+                    &mut hard_deadline,
+                    &mut grace_finish_deadline,
+                ) {
+                    return early;
+                }
+            }
+            _ = sleep_until => {
+                if let Some(early) = evaluate(
+                    &mut ever_claimed,
+                    &mut hard_deadline,
+                    &mut grace_finish_deadline,
+                ) {
+                    return early;
+                }
+                let now = Instant::now();
+                if now >= hard_deadline
+                    || grace_finish_deadline.is_some_and(|grace| now >= grace)
+                    || (!ever_claimed && now >= claim_deadline)
+                {
+                    return "timed_out";
+                }
+            }
+        }
     }
 }

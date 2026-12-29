@@ -1939,6 +1939,43 @@ impl AgentTaskRuntime {
         items
     }
 
+    pub(crate) fn hook_task_lifecycle(
+        &self,
+        task_id: &str,
+    ) -> crate::core::enqueue_hooks::HookTaskLifecycle {
+        use crate::core::enqueue_hooks::HookTaskLifecycle;
+        let st = self.state.lock().unwrap();
+        let Some(task) = st.tasks.get(task_id) else {
+            return HookTaskLifecycle::StopNow;
+        };
+        if st.is_effectively_archived(task) {
+            return HookTaskLifecycle::StopNow;
+        }
+        match task.status {
+            AgentTaskStatus::Queued => HookTaskLifecycle::Queued,
+            AgentTaskStatus::Claimed
+            | AgentTaskStatus::Planning
+            | AgentTaskStatus::AwaitingPlanReview
+            | AgentTaskStatus::Running
+            | AgentTaskStatus::NeedsInput => HookTaskLifecycle::Active {
+                timeout_sec: task.spec.timeout_sec,
+            },
+            AgentTaskStatus::AwaitingReview
+            | AgentTaskStatus::Completed
+            | AgentTaskStatus::EscalatedToUser => HookTaskLifecycle::GracefulFinish,
+            AgentTaskStatus::WaitingDependencies
+            | AgentTaskStatus::BlockedByDependency
+            | AgentTaskStatus::AwaitingApproval
+            | AgentTaskStatus::AwaitingMuseAck
+            | AgentTaskStatus::MuseAcked
+            | AgentTaskStatus::Failed
+            | AgentTaskStatus::TimedOut
+            | AgentTaskStatus::Cancelled
+            | AgentTaskStatus::Denied
+            | AgentTaskStatus::Expired => HookTaskLifecycle::StopNow,
+        }
+    }
+
     /// 轻量只读筛选等待自动派发本机 CLI 的排队任务：不执行任何 Git 子进程或磁盘体积统计。
     /// - 按任务创建与入队序号 **FIFO 升序** 调度，防止多任务并发派发时先入队任务被后入队任务无限插队饥饿；
     /// - 默认不原地重复自拉起已交棒（`previous_attempt.is_some()`）的任务以防死循环，但当用户在交棒后
