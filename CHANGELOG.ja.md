@@ -22,7 +22,7 @@
   - 署名とロールバック防止：`core/scheduled_grants.rs` は追加依存なしの RFC 2104 HMAC-SHA256 と乱数生成鍵で予定表に署名し単調改訂アンカーを併用（鍵は Windows DPAPI / macOS Keychain / Linux `secret-tool` で保護保管、キーリング不可時の Unix は `core/token/private.rs` の保護ファイルへフォールバック）、決定論的 `exec_scope_fingerprint` に紐づけて再起動やメモ変更で誤失効しないよう設計（編集時は一時停止・スキップ・未使用状態を保持し競合検証を実施、Tier 3 開始前には夏時間切替を含む実時間 24 時間上限を再検証）。実行中ウィンドウはメモリ限定で、再起動／一時停止中の見逃し枠は補填しません。
   - デスクトップ・リモート UI：`scheduled-grants-section.tsx`・`scheduled-grant-dialog.tsx`・`App.tsx` 予告バー（`expected_start_at_ms` 付きで誤スキップ防止）を追加し、`remote_approval_api.rs`・`remote_approval_assets/*` に PIN 不要の停止 API と `POST /api/task-reviews/{id}/decide`（`expected_review_seq` 検証・全操作 PIN 検証・絶対パス伏せ字・`token_id = None` を遵守）を追加。
 - **制御されたローカルキュー通知（Hook）と受注専用スペースに対応**（[#79](https://github.com/Aenvo/MuseLink/issues/79)）：タスクスペースを「外部受注のみ（CLI 自動起動なし）」に設定でき、承認済みタスクが待機キューに入った際に最小限のメタデータのみを送信するオプトイン・デスクトップ専用キュー通知（ループバック HTTP Webhook または固定引数・シェル非経由のローカルプログラム）を追加しました。高リスク承認ゲートでは発火しません。
-  - 安全境界：スペース方針に `disable_auto_cli` を追加。`core/enqueue_hooks.rs` は `http://127.0.0.1:<port>` / `http://[::1]:<port>` リテラルのみ許可（リダイレクト・プロキシ無効）し、ネットワーク／リパース／シェル実行ファイルを拒否、`env_clear()` と独立書き込み保護バケット（`DynamicWriteProtected.enqueue_hooks`）、プロセスツリー回収（Windows `ChildJob` / Unix `killpg`）、および `suspend_for_update` / `shutdown` / オフ切替時の即時キャンセル・待機を実装。
+  - 安全境界：スペース方針に `disable_auto_cli` を追加。`core/enqueue_hooks.rs` は `http://127.0.0.1:<port>` / `http://[::1]:<port>` リテラルのみ許可（リダイレクト・プロキシ無効）し、ネットワーク／リパース／シェル実行ファイルを拒否、`env_clear()`（プロキシ環境変数は資格情報なしの正規化エンドポイントのみ転送）と独立書き込み保護バケット（`DynamicWriteProtected.enqueue_hooks`）、専用スロットでの待機キュー制御（テスト終了や設定切替時に無関係な通知を再発火しない）および実受注時刻ベースの適応タイムアウト延長、プロセスツリー回収（Windows `ChildJob` / Unix `killpg`）、`suspend_for_update` / `shutdown` / オフ切替時の即時キャンセル・待機を実装。
 - **Tailscale 読み取り専用メッシュ点検・状態チェック間隔・未知 MCP クライアントの任意公開を追加**（[#75](https://github.com/Aenvo/MuseLink/issues/75)・[#76](https://github.com/Aenvo/MuseLink/issues/76)）：「接続」に完全読み取り専用の「読み取り専用点検」ダイアログを追加し、非ループバックで待受中の共有・リモートポートやコピー可能な確認コマンドを提示します（OS 設定は変更しません）。「設定 → 一般」に安定時の状態チェック間隔（`15 / 30 / 60 / 120` 秒）を追加し、未知のローカル MCP クライアントは既定でローカル表示のみとし「Agent を接続」から「Muse に公開」を切り替えられます（30 分非アクティブで自動非表示）。
   - `tunnel.rs::run_tailscale_mesh_audit`・`tailscale-mesh-audit-dialog.tsx`・`service.rs::set_health_poll_interval`・`local-mcp-card.tsx`・`discovered_mcp_clients` を追加。
 
@@ -33,8 +33,6 @@
   - ユーザー確認駆動の管理下 CLI 自動続行上限を `MAX_AUTO_CONTINUES = 10` へ引き上げ、`dispatch_only` / `require_task_approval` がデスクトップとペアリング済み `/approval` の双方を許可することを明確化。
 
 ### 修正
-- **キュー通知コマンドの意図しない起動とビジー記録の重複を修正** ([#79](https://github.com/Aenvo/MuseLink/issues/79))
-  - 実行枠が空くと、有効な待機中のコマンドだけが再開します。テスト終了や設定変更で無関係な通知が送られる問題を修正しました。プロキシの検証を強化し、実際の受注時刻を基準にタイムアウトを判定します。
 - **協業トークンに書き込み可能ディレクトリがない場合の HTTP 403 エラーコードを分離**（[#75](https://github.com/Aenvo/MuseLink/issues/75)）：協業権限は有効でも読み書き両方を備えたローカルルートがない場合に `agent_tasks_disabled` と誤報告せず、`token_missing_writable_root` を返すよう修正しました。
 - **Windows サンドボックス初期化失敗と Worktree Git メタデータ書込拒否の診断案内を区別**（[#78](https://github.com/Aenvo/MuseLink/issues/78)）：リンクされた Worktree 内で `git commit` が拒否された際に、誤ってタスクを解放せず未コミット成果を提出できるよう案内を改善しました。
 

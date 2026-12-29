@@ -22,7 +22,7 @@
   - 定时规则与防篡改：`core/scheduled_grants.rs` 使用零新增依赖的 RFC 2104 HMAC-SHA256 与随机生成密钥对计划表签名并配单机防回滚锚点（密钥经 Windows DPAPI / macOS Keychain / Linux `secret-tool` 保护存储；无 Keyring 或受限创建/重置时 Unix 端回退至 `core/token/private.rs` 受保护文件），绑定确定性 `exec_scope_fingerprint`（不含进程随机盐与备注，重启与改备注不误杀闹钟；编辑保留暂停/跳过/闲置状态并校验版本防并发覆写；Tier 3 激活前额外按真实时间戳复核滑动 24h 上限以防夏令时越界）；运行中窗口严格仅存内存，重启落窗或暂停连接时不补放。
   - 桌面与远程界面：新增 `scheduled-grants-section.tsx`、`scheduled-grant-dialog.tsx` 与 `App.tsx` 安静预警条（带 `expected_start_at_ms` 防错跳窗口）；`remote_approval_api.rs` 与 `remote_approval_assets/*` 新增免 PIN 跳过/暂停/急停路由及 `POST /api/task-reviews/{id}/decide`（带跨轮次 `expected_review_seq` 防误批、全动作 PIN 校验、本机绝对路径脱敏与 `token_id = None` 人工确认语义）。
 - **新增受控本机入队通知（Hook）与空间仅认领池**（[#79](https://github.com/Aenvo/MuseLink/issues/79)）：任务空间可设为「仅等待外部认领（不自动启动 CLI）」，方便多个外部 MCP 工具自主接单；同时新增默认关闭、仅限桌面端配置的本机入队通知（支持回环 HTTP Webhook 与固定参数无 Shell 本机程序），在已批准任务进入待认领队列时仅发送脱敏元数据通知，高风险审批节点绝不自动触发。
-  - 空间池与 Hook 安全边界：空间策略新增 `disable_auto_cli`；`core/enqueue_hooks.rs` 严格校验 `http://127.0.0.1:<port>` / `http://[::1]:<port>` 字面量（禁重定向与代理），本机程序禁止网络路径/重解析点/Shell 解释器、强制 `env_clear()` 与动态写保护独立桶（`DynamicWriteProtected.enqueue_hooks`），以 Windows `ChildJob` / Unix `killpg` 回收整棵子进程树并在 `suspend_for_update` / `shutdown` / 关闭总开关时即时取消排空。
+  - 空间池与 Hook 安全边界：空间策略新增 `disable_auto_cli`；`core/enqueue_hooks.rs` 严格校验 `http://127.0.0.1:<port>` / `http://[::1]:<port>` 字面量（禁重定向与代理），本机程序禁止网络路径/重解析点/Shell 解释器、强制 `env_clear()`（代理环境变量严格净化为无凭据规范端点）与动态写保护独立桶（`DynamicWriteProtected.enqueue_hooks`），采用独立并发槽位并在槽满时按队列有序等待（测试结束与配置切换不补发无关通知）、按实际认领时间自适应延长超时，以 Windows `ChildJob` / Unix `killpg` 回收整棵子进程树并在 `suspend_for_update` / `shutdown` / 关闭总开关时即时取消排空。
 - **新增 Tailscale 组网一键只读自查、稳态轮询间隔与未知 MCP 客户端按需公开**（[#75](https://github.com/Aenvo/MuseLink/issues/75)、[#76](https://github.com/Aenvo/MuseLink/issues/76)）：「连接」页新增全程只读的「一键只读自查」弹窗，检测同网设备、Tailscale 健康提示及暴露在非回环地址的高风险端口并提供可复制排查命令（不修改系统设置）；「设置 → 常规」新增稳态健康检查间隔（`15 / 30 / 60 / 120` 秒）；未知本机 MCP 客户端接入后默认仅本地显示，可在「连接 Agent」页一键开启「向 Muse 公开」（30 分钟未活跃自动隐藏）。
   - 对应 `tunnel.rs::run_tailscale_mesh_audit`、`tailscale-mesh-audit-dialog.tsx`、`service.rs::set_health_poll_interval`、`local-mcp-card.tsx` 与 `discovered_mcp_clients`。
 
@@ -33,8 +33,6 @@
   - 同步将人工确认驱动的托管 CLI 续跑上限放宽至 `MAX_AUTO_CONTINUES = 10`，并明确 `dispatch_only` / `require_task_approval` 均允许主人通过桌面端或已配对 `/approval` 确认。
 
 ### 修复
-- **修复入队命令误触发与重复忙碌记录** ([#79](https://github.com/Aenvo/MuseLink/issues/79))
-  - 命令槽满时，仅等待中的有效命令会在有空位后继续。测试结束和配置切换不会补发无关通知。收紧代理地址过滤，并按实际认领时间判断超时。
 - **区分协作权限禁用与缺少可写目录的 HTTP 403 错误提示**（[#75](https://github.com/Aenvo/MuseLink/issues/75)）：令牌开启了协作权限但缺少同时具备读写权限的本地根目录时，不再误报 `agent_tasks_disabled`，改为返回独立的 `token_missing_writable_root` 错误码与清晰提示。
 - **区分 Windows 沙箱初始化失败与 Worktree Git 元数据拒写指引**（[#78](https://github.com/Aenvo/MuseLink/issues/78)）：完善受限环境下执行 `git commit` 被拒时的指引与诊断分类，避免 Worker 误释放任务或把两类 Windows 故障混为一谈。
 

@@ -815,6 +815,12 @@ impl AgentTaskRuntime {
             {
                 task.last_decision_seq = task.last_change_seq;
             }
+            if task.status == AgentTaskStatus::Queued
+                && task.queued_seq == 0
+                && task.last_change_seq > 0
+            {
+                task.queued_seq = task.last_change_seq;
+            }
         }
         let committed_spaces = spaces.clone();
         let committed_tasks = tasks.clone();
@@ -7783,9 +7789,10 @@ impl AgentTaskRuntime {
                 });
             if enters_or_refreshes_queue {
                 task.queued_seq = task.last_change_seq;
-            } else if task.status == AgentTaskStatus::Queued
-                && task.queued_seq == 0
+            } else if task.queued_seq == 0
                 && prev_change_seq > 0
+                && (task.status == AgentTaskStatus::Queued
+                    || events.iter().any(|e| e.kind == "claimed"))
             {
                 task.queued_seq = prev_change_seq;
             }

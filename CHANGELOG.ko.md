@@ -22,7 +22,7 @@
   - 서명 및 롤백 방지: `core/scheduled_grants.rs`는 추가 의존성 없는 RFC 2104 HMAC-SHA256과 무작위 생성 키로 일정을 서명하고 단조 개정 앵커를 병행(키는 Windows DPAPI / macOS Keychain / Linux `secret-tool`로 보호 저장, 키링 불가 시 Unix는 `core/token/private.rs` 보호 파일 폴백)하며 결정론적 `exec_scope_fingerprint`에 바인딩해 재시작이나 메모 변경 시 오작동을 방지했습니다(편집 시 일시 중지·건너뛰기·미사용 상태 보존 및 충돌 검증, Tier 3 시작 전 서머타임 포함 실측 24시간 상한 재검증). 실행 중 창은 메모리에만 존재하며 재시작/일시 중지 중 놓친 창은 소급 적용하지 않습니다.
   - 데스크톱 및 원격 UI: `scheduled-grants-section.tsx`, `scheduled-grant-dialog.tsx`, `App.tsx` 예고 막대(`expected_start_at_ms` 전달로 오건너뛰기 방지)를 추가하고 `remote_approval_api.rs` 및 `remote_approval_assets/*`에 PIN 없는 중지 경로와 `POST /api/task-reviews/{id}/decide`(라운드 간 `expected_review_seq` 검증·전 동작 PIN 검증·절대 경로 마스킹·`token_id = None` 준수)를 추가했습니다.
 - **통제된 로컬 대기열 알림(Hook) 및 수령 전용 스페이스 지원**([#79](https://github.com/Aenvo/MuseLink/issues/79)): 작업 스페이스를 「외부 수령만 대기(CLI 자동 실행 안 함)」로 설정할 수 있고, 승인된 작업이 대기열에 들어갈 때 마스킹된 메타데이터만 전송하는 기본 꺼짐·데스크톱 전용 대기열 알림(루프백 HTTP Webhook 또는 고정 인수·셸 미사용 로컬 프로그램)을 추가했습니다. 고위험 승인 단계에서는 자동 실행되지 않습니다.
-  - 보안 경계: 스페이스 정책에 `disable_auto_cli` 추가. `core/enqueue_hooks.rs`는 `http://127.0.0.1:<port>` / `http://[::1]:<port>` 리터럴만 허용(리다이렉트·프록시 비활성화), 네트워크/리파스/셸 실행 파일 거부, `env_clear()` 및 독립 쓰기 보호 버킷(`DynamicWriteProtected.enqueue_hooks`), 전체 프로세스 트리 종료(Windows `ChildJob` / Unix `killpg`), `suspend_for_update` / `shutdown` / 꺼짐 전환 시 즉시 취소·대기를 구현했습니다.
+  - 보안 경계: 스페이스 정책에 `disable_auto_cli` 추가. `core/enqueue_hooks.rs`는 `http://127.0.0.1:<port>` / `http://[::1]:<port>` 리터럴만 허용(리다이렉트·프록시 비활성화), 네트워크/리파스/셸 실행 파일 거부, `env_clear()`(프록시 환경 변수는 자격 증명 없는 정규화 엔드포인트만 전달) 및 독립 쓰기 보호 버킷(`DynamicWriteProtected.enqueue_hooks`), 전용 슬롯 기반 대기열 제어(테스트 종료나 설정 전환 시 무관한 알림 재발송 방지)와 실제 수령 시각 기준 적응형 시간 연장, 전체 프로세스 트리 종료(Windows `ChildJob` / Unix `killpg`), `suspend_for_update` / `shutdown` / 꺼짐 전환 시 즉시 취소·대기를 구현했습니다.
 - **Tailscale 읽기 전용 메시 점검, 상태 점검 간격 설정 및 알 수 없는 MCP 클라이언트 선택 공개 추가**([#75](https://github.com/Aenvo/MuseLink/issues/75), [#76](https://github.com/Aenvo/MuseLink/issues/76)): **연결**에 읽기 전용 「읽기 전용 점검」 대화 상자를 추가해 비루프백 주소에 노출된 공유·원격 포트, 같은 Tailnet 기기 수, 상태 알림 및 복사 가능한 강화 명령을 안내합니다(OS 설정 미변경). **설정 → 일반**에 안정 시 상태 점검 간격(`15 / 30 / 60 / 120`초)을 추가했고, 알 수 없는 로컬 MCP 클라이언트는 기본으로 로컬에만 표시하며 **Agent 연결**에서 「Muse에 공개」로 노출할 수 있습니다(30분 유휴 시 자동 숨김).
   - `tunnel.rs::run_tailscale_mesh_audit`, `tailscale-mesh-audit-dialog.tsx`, `service.rs::set_health_poll_interval`, `local-mcp-card.tsx`, `discovered_mcp_clients` 추가.
 
@@ -33,8 +33,6 @@
   - 사용자 확인 기반 관리형 CLI 자동 이어받기 상한을 `MAX_AUTO_CONTINUES = 10`으로 완화하고 `dispatch_only` / `require_task_approval`이 데스크톱과 페어링된 `/approval` 모두를 허용함을 명확히 했습니다.
 
 ### 수정
-- **대기열 명령의 의도치 않은 실행과 중복 사용 중 기록 수정** ([#79](https://github.com/Aenvo/MuseLink/issues/79))
-  - 실행 슬롯이 비면 유효한 대기 명령만 실행됩니다. 테스트 종료나 설정 변경으로 관련 없는 알림이 전송되지 않습니다. 프록시 주소 검증을 강화하고 실제 수령 시각을 기준으로 시간 초과를 판단합니다.
 - **협업 토큰에 쓰기 가능 디렉터리가 없을 때의 HTTP 403 오류 코드 분리**([#75](https://github.com/Aenvo/MuseLink/issues/75)): 협업 권한은 켜져 있으나 읽기·쓰기가 모두 가능한 로컬 루트가 없는 경우 `agent_tasks_disabled` 대신 `token_missing_writable_root`를 반환하도록 수정했습니다.
 - **Windows 샌드박스 초기화 실패와 Worktree Git 메타데이터 쓰기 거부 진단 안내 구분**([#78](https://github.com/Aenvo/MuseLink/issues/78)): 연결된 Worktree에서 `git commit`이 거부될 때 작업을 조기 해제하지 않고 미커밋 결과를 제출하도록 안내를 보완했습니다.
 

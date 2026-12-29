@@ -7150,6 +7150,75 @@ mod tests {
             assert_eq!(recent(&ctrl).len(), 2);
             cleanup(ctrl).await;
         }
+
+        #[tokio::test]
+        async fn phase4b_17_legacy_v075_queued_task_claim_extends_instead_of_superseding() {
+            let (ctrl, p) = setup().await;
+            let id = p2_queue(&ctrl, &p, None, false);
+            let saved_profile = ctrl.profile.clone();
+            ctrl.shutdown().await;
+            drop(ctrl);
+
+            // Simulate a v0.7.5 persisted Queued task whose meta.json has no queued_seq field.
+            let meta_path = saved_profile
+                .home
+                .join("agent-tasks")
+                .join("tasks")
+                .join(&id)
+                .join("meta.json");
+            let mut meta: Value =
+                serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+            meta.as_object_mut().unwrap().remove("queued_seq");
+            std::fs::write(&meta_path, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+
+            let ctrl = ServiceController::open_inner(saved_profile, Some(0));
+            ctrl.agent_tasks.set_enabled(true);
+            ctrl.agent_tasks.set_mcp_status(true, Some(18796), None);
+            let candidate = ctrl
+                .agent_tasks
+                .queued_hook_candidates()
+                .into_iter()
+                .find(|c| c.task_id == id)
+                .expect("legacy queued task must remain dispatchable after upgrade");
+            assert!(candidate.queued_seq > 0);
+
+            ctrl.enqueue_hooks
+                .set_test_timings(Duration::from_millis(400), Duration::from_millis(300));
+            let exe = fixture(&ctrl);
+            let cfg = local(&exe, vec!["--exact".into(), FIXTURE.into(), "hold".into()]);
+            ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
+            ctrl.dispatch_queued_hooks();
+            let received = ctrl.profile.home.join(format!("received-{id}.json"));
+            p2_wait(&ctrl, || received.is_file()).await;
+
+            claim(&ctrl, &id);
+            assert!(
+                matches!(
+                    ctrl.agent_tasks
+                        .hook_task_lifecycle(&id, candidate.queued_seq),
+                    enqueue_hooks::HookTaskLifecycle::Active { .. }
+                ),
+                "claiming a legacy v0.7.5 queued task must enter Active, not Superseded"
+            );
+
+            // Wait past claim_grace + finish_grace to prove the hook was extended, not killed.
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            assert!(
+                recent(&ctrl).iter().all(|r| r.task_id != id),
+                "legacy queued task hook must stay alive after claim"
+            );
+
+            std::fs::write(ctrl.profile.home.join(format!("release-{id}")), []).unwrap();
+            p2_wait(&ctrl, || {
+                recent(&ctrl)
+                    .iter()
+                    .any(|r| r.task_id == id && r.status == "ok")
+            })
+            .await;
+            let run = recent(&ctrl).into_iter().find(|r| r.task_id == id).unwrap();
+            assert_eq!(run.queued_seq, candidate.queued_seq);
+            cleanup(ctrl).await;
+        }
     }
     #[tokio::test]
     async fn phase4_05_health_base_and_recovery_backoff() {
