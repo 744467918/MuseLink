@@ -366,8 +366,8 @@ export function ConnectAgentButton({
       className={cn(
         "inline-flex w-full cursor-pointer items-center justify-center gap-2 rounded-full border px-3.5 py-2 text-[13px] leading-snug font-medium text-foreground transition-colors focus-visible:outline focus-visible:outline-ring",
         active
-          ? "border-foreground/35 bg-muted"
-          : "border-border bg-card/70 hover:border-foreground/30 hover:bg-muted/65",
+          ? "border-foreground/35 bg-surface-rail-active"
+          : "border-border bg-card/70 hover:border-foreground/30 hover:bg-surface-rail-hover",
         className,
       )}
     >

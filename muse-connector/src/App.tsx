@@ -568,8 +568,8 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
           "group relative flex w-full cursor-pointer items-center rounded-md text-[13px] font-medium transition-colors focus-visible:outline focus-visible:outline-ring",
           railCollapsed ? "h-[34px] justify-center px-0" : "h-[34px] justify-between gap-2 px-2.5",
           active
-            ? "bg-muted text-foreground"
-            : "text-muted-foreground hover:bg-muted/55 hover:text-foreground",
+            ? "bg-surface-rail-active text-foreground"
+            : "text-muted-foreground hover:bg-surface-rail-hover hover:text-foreground",
         )}
       >
         <span className={cn("flex min-w-0 items-center", railCollapsed ? "justify-center" : "gap-2.5")}>
@@ -1152,8 +1152,8 @@ function AppContent({ bridge }: { bridge: BridgeModel }) {
                         className={cn(
                           "relative flex h-9 w-full cursor-pointer items-center justify-center rounded-md border transition-colors",
                           page === "agents"
-                            ? "border-foreground/30 bg-muted text-foreground"
-                            : "border-border bg-card/70 text-foreground hover:border-foreground/30 hover:bg-muted/65",
+                            ? "border-foreground/30 bg-surface-rail-active text-foreground"
+                            : "border-border bg-card/70 text-foreground hover:border-foreground/30 hover:bg-surface-rail-hover",
                         )}
                       >
                         <Bot className="size-4" />

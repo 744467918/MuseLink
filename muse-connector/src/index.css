@@ -5,6 +5,8 @@
   color-scheme: dark;
   --background: #080808;
   --surface-rail: #0a0a0a;
+  --surface-rail-hover: #141416;
+  --surface-rail-active: #1c1c1f;
   --foreground: #fafafa;
   --card: #0f0f10;
   --card-foreground: #fafafa;
@@ -63,6 +65,8 @@
 @theme inline {
   --color-background: var(--background);
   --color-surface-rail: var(--surface-rail);
+  --color-surface-rail-hover: var(--surface-rail-hover);
+  --color-surface-rail-active: var(--surface-rail-active);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
   --color-card-foreground: var(--card-foreground);
@@ -180,6 +184,12 @@ html:hover::-webkit-scrollbar-thumb, html:hover *::-webkit-scrollbar-thumb {
 }
 html:hover::-webkit-scrollbar-thumb:hover, html:hover *::-webkit-scrollbar-thumb:hover {
   background-color: var(--scrollbar-thumb-hover);
+}
+html:hover [data-slot="dialog-content"]:not(:hover)::-webkit-scrollbar-thumb,
+html:hover [data-slot="dialog-content"]:not(:hover) *::-webkit-scrollbar-thumb,
+html:hover [data-slot="alert-dialog-content"]:not(:hover)::-webkit-scrollbar-thumb,
+html:hover [data-slot="alert-dialog-content"]:not(:hover) *::-webkit-scrollbar-thumb {
+  background-color: transparent;
 }
 [data-slot="dialog-content"], [data-slot="alert-dialog-content"], [data-slot="select-content"] {
   overscroll-behavior: contain;

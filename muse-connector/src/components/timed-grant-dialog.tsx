@@ -264,17 +264,15 @@ export default function TimedGrantDialog({
           <div className="flex flex-col gap-1.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-caption font-medium text-muted-foreground">{t("Muse 令牌")}</span>
-              {isMultiMode ? (
+              {isMultiMode && !isFull ? (
                 <div className="flex items-center gap-2.5 text-xs">
-                  {!isFull ? (
-                    <button
-                      type="button"
-                      onClick={handleQuickSelect}
-                      className="cursor-pointer font-medium text-foreground underline underline-offset-2 hover:opacity-80"
-                    >
-                      {quickSelectLabel}
-                    </button>
-                  ) : null}
+                  <button
+                    type="button"
+                    onClick={handleQuickSelect}
+                    className="cursor-pointer font-medium text-foreground underline underline-offset-2 hover:opacity-80"
+                  >
+                    {quickSelectLabel}
+                  </button>
                   <span className="tabular-nums text-muted-foreground">
                     {t("已选 {0}/{1}", selectedIds.length, tokens.length)}
                   </span>

@@ -2249,6 +2249,34 @@ fn open_tool_setup(tool: String, app: tauri::AppHandle) -> Result<(), String> {
             #[cfg(not(target_os = "macos"))]
             unreachable!()
         }
+        "os_sharing_settings" => {
+            if cfg!(windows) {
+                "ms-settings:network-advancedsettings"
+            } else if cfg!(target_os = "macos") {
+                "x-apple.systempreferences:com.apple.Sharing-Settings.extension"
+            } else {
+                return Err(profile::msg(
+                    "当前系统暂不支持直接打开共享设置，请使用下方排查命令检查",
+                    "Opening sharing settings directly is not supported on this OS; use the commands below to inspect",
+                    "この OS では共有設定を直接開けません。下のコマンドで確認してください",
+                    "이 OS에서는 공유 설정을 직접 열 수 없습니다. 아래 명령으로 확인하세요",
+                ));
+            }
+        }
+        "os_remote_desktop_settings" => {
+            if cfg!(windows) {
+                "ms-settings:remotedesktop"
+            } else if cfg!(target_os = "macos") {
+                "x-apple.systempreferences:com.apple.Sharing-Settings.extension"
+            } else {
+                return Err(profile::msg(
+                    "当前系统暂不支持直接打开远程桌面设置，请使用下方排查命令检查",
+                    "Opening remote desktop settings directly is not supported on this OS; use the commands below to inspect",
+                    "この OS ではリモートデスクトップ設定を直接開けません。下のコマンドで確認してください",
+                    "이 OS에서는 원격 데스크톱 설정을 직접 열 수 없습니다. 아래 명령으로 확인하세요",
+                ));
+            }
+        }
         _ => {
             return Err(profile::msg(
                 "未知帮助入口",

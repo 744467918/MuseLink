@@ -1460,7 +1460,12 @@ export function LocalMcpPage({
       )}
 
       {enabled ? (
-        <EnqueueHooksSection bridge={bridge} snapshot={snapshot.enqueue_hooks} />
+        <EnqueueHooksSection
+          bridge={bridge}
+          snapshot={snapshot.enqueue_hooks}
+          spaces={tasksSnap?.spaces ?? []}
+          connectedWorkers={tasksSnap?.connected_mcp_workers ?? []}
+        />
       ) : null}
     </div>
   );

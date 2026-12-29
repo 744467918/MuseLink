@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { CardTitle } from "@/components/ui/card";
 import { FieldError } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { AppTooltip } from "@/components/ui/tooltip";
 import { setupRootTarget } from "@/lib/setup-progress";
 import { accessOperations, accessPolicyKey, editFileAccessPolicy, folderGrantEnabled, hasFileGrant } from "@/lib/agent-setup";
 import type { BridgeModel, FileAccessMode, FileAccessPolicy, Snapshot } from "@/lib/use-bridge";
@@ -697,9 +698,11 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, networkAliases, p
                   className="flex min-w-0 items-center gap-2 rounded-md border px-3 py-2 focus-visible:outline focus-visible:outline-ring"
                 >
                   <NetworkStatus path={path} network={true} volumes={macNetwork ? volumes : undefined} />
-                  <Button variant="ghost" type="button" size="icon-sm" aria-label={t("移除目录 {0}", name)} disabled={busy} onClick={() => void removeAttachedNetworkFolder(name)}>
-                    <Trash2 />
-                  </Button>
+                  <AppTooltip content={t("移除目录")}>
+                    <Button variant="ghost" type="button" size="icon-sm" aria-label={t("移除目录 {0}", name)} disabled={busy} onClick={() => void removeAttachedNetworkFolder(name)}>
+                      <Trash2 />
+                    </Button>
+                  </AppTooltip>
                 </div>
               ))}
               {!diskConfirmationRequired && attachedNetworkFolders.length > 0 ? (
@@ -781,9 +784,11 @@ function AccessEditor({ bridge, saved, initialRoots, warnings, networkAliases, p
                   className="flex min-w-0 items-center gap-2 rounded-md border px-3 py-2 focus-visible:outline focus-visible:outline-ring"
                 >
                   <NetworkStatus path={path} network={isFolderNetworkRoot(name, path)} volumes={macNetwork ? volumes : undefined} />
-                  <Button variant="ghost" type="button" size="icon-sm" aria-label={t("移除目录 {0}", name)} disabled={busy} onClick={() => void removeFolder(name)}>
-                    <Trash2 />
-                  </Button>
+                  <AppTooltip content={t("移除目录")}>
+                    <Button variant="ghost" type="button" size="icon-sm" aria-label={t("移除目录 {0}", name)} disabled={busy} onClick={() => void removeFolder(name)}>
+                      <Trash2 />
+                    </Button>
+                  </AppTooltip>
                 </div>
               ))}
               {hasFolderNetworkRoots ? (

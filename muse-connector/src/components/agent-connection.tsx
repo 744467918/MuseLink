@@ -15,6 +15,7 @@ import {
   Minus,
   Plus,
   RefreshCw,
+  Settings,
   ShieldAlert,
   Trash2,
 } from "lucide-react";
@@ -32,11 +33,11 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { AppTooltip, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { publicAddress } from "@/lib/setup-progress";
 import { agentTrial, connectorBrief, formatTokenLabel, hasFileGrant, markCollabBriefSynced, tokenCapabilities } from "@/lib/agent-setup";
 import type {
@@ -432,7 +433,7 @@ export default function AgentConnection({
       note: "",
       enabled: true,
       scopes: ensured,
-      desktopDecisionOnly: false,
+      desktopDecisionOnly: true,
       rootMode: "global",
       selectedRoots: [],
     });
@@ -839,9 +840,10 @@ export default function AgentConnection({
                       token.agent_task_role === "dispatch_only" ||
                       token.require_task_approval
                     ) {
-                      caps.push(t("协作（需人工确认）"));
+                      caps.push(t("协作"));
                     } else {
                       caps.push(t("协作"));
+                      caps.push(t("审批与验收"));
                     }
                   }
 
@@ -883,7 +885,7 @@ export default function AgentConnection({
                                     className="inline-flex cursor-help items-center text-muted-foreground hover:text-foreground"
                                     aria-label={t("名称同步说明")}
                                   >
-                                    <Info className="size-3.5" />
+                                    <Info className="size-3.5 translate-y-[0.5px]" />
                                   </span>
                                 </TooltipTrigger>
                                 <TooltipContent className="max-w-64">
@@ -963,23 +965,45 @@ export default function AgentConnection({
                             />
                           </Button>
                         ) : null}
-                        <Button size="sm" variant="ghost" disabled={busy} onClick={() => openEditDialog(token)}>
-                          {t("编辑")}
-                        </Button>
-                        <Button size="sm" variant="ghost" disabled={busy} onClick={() => requestRotate(token)}>
-                          <RefreshCw data-icon="inline-start" />
-                          {t("轮换")}
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className="text-status-error hover:text-status-error"
-                          disabled={busy}
-                          onClick={() => requestRevoke(token)}
-                        >
-                          <Trash2 data-icon="inline-start" />
-                          {t("撤销")}
-                        </Button>
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          <AppTooltip content={t("编辑令牌")}>
+                            <Button
+                              type="button"
+                              size="icon-sm"
+                              variant="ghost"
+                              disabled={busy}
+                              aria-label={t("编辑令牌")}
+                              onClick={() => openEditDialog(token)}
+                            >
+                              <Settings />
+                            </Button>
+                          </AppTooltip>
+                          <AppTooltip content={t("轮换令牌")}>
+                            <Button
+                              type="button"
+                              size="icon-sm"
+                              variant="ghost"
+                              disabled={busy}
+                              aria-label={t("轮换令牌")}
+                              onClick={() => requestRotate(token)}
+                            >
+                              <RefreshCw />
+                            </Button>
+                          </AppTooltip>
+                          <AppTooltip content={t("撤销令牌")}>
+                            <Button
+                              type="button"
+                              size="icon-sm"
+                              variant="ghost"
+                              className="text-status-error hover:text-status-error"
+                              disabled={busy}
+                              aria-label={t("撤销令牌")}
+                              onClick={() => requestRevoke(token)}
+                            >
+                              <Trash2 />
+                            </Button>
+                          </AppTooltip>
+                        </div>
                       </div>
 
                       {rowCopy && !rowCopy.copied ? (
@@ -1022,24 +1046,11 @@ export default function AgentConnection({
           {editor ? (
             <FieldGroup className="gap-4">
               {editor.mode === "edit" && editor.token ? (
-                <div className="flex items-center justify-between gap-2 rounded-md border bg-muted/40 px-3 py-2.5">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <span className="shrink-0 text-caption text-muted-foreground">{t("Muse 名称")}</span>
-                    <span className="truncate text-sm font-medium text-foreground">
-                      {editor.token.muse_name ?? (editor.token.last_used_at ? t("未同步（已接入）") : t("等待 Muse 首次接入同步"))}
-                    </span>
-                  </div>
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <span className="inline-flex shrink-0 cursor-help items-center gap-1 text-caption text-muted-foreground">
-                        <span>{t("随 Muse 同步")}</span>
-                        <Info className="size-3.5" />
-                      </span>
-                    </TooltipTrigger>
-                    <TooltipContent className="max-w-64">
-                      {t("由对应 Muse 首次接入或经你同意改名后自动同步，本机不可手动修改。")}
-                    </TooltipContent>
-                  </Tooltip>
+                <div className="flex min-w-0 items-center gap-2 rounded-md border bg-muted/40 px-3 py-2.5">
+                  <span className="shrink-0 text-sm text-muted-foreground">{t("Muse 名称")}</span>
+                  <span className="truncate text-sm font-medium text-foreground">
+                    {editor.token.muse_name ?? (editor.token.last_used_at ? t("未同步（已接入）") : t("等待 Muse 首次接入同步"))}
+                  </span>
                 </div>
               ) : null}
 
@@ -1053,9 +1064,6 @@ export default function AgentConnection({
                   placeholder={t("例如：后端开发、只读审阅")}
                   onChange={(event) => setEditor(prev => prev ? { ...prev, note: event.target.value } : null)}
                 />
-                <FieldDescription>
-                  {t("仅保存在本机且 AI 无法修改，用于列表、日志和审批弹窗中快速辨认。")}
-                </FieldDescription>
               </Field>
 
               <div className="flex flex-col gap-2">
@@ -1094,9 +1102,14 @@ export default function AgentConnection({
                               if (key === "read" && !checked && nextScopes.agent_tasks) {
                                 nextScopes.agent_tasks = false;
                               }
+                              const disablesDecisions =
+                                (key === "agent_tasks" && !checked) ||
+                                (key === "write" && !checked) ||
+                                (key === "read" && !checked);
                               return {
                                 ...prev,
                                 scopes: nextScopes,
+                                desktopDecisionOnly: disablesDecisions ? true : prev.desktopDecisionOnly,
                               };
                             });
                           }}
@@ -1118,31 +1131,78 @@ export default function AgentConnection({
                     }
                     return rowContent;
                   })}
+
+                  {(() => {
+                    const decisionsAvailable =
+                      globalAllows.agent_tasks_write &&
+                      Boolean(editor.scopes.agent_tasks) &&
+                      Boolean(editor.scopes.write);
+                    const allowTaskDecisions = decisionsAvailable && !editor.desktopDecisionOnly;
+                    const decisionRow = (
+                      <label
+                        className={cn(
+                          "flex items-center justify-between gap-2 rounded-md border px-3 py-2.5 text-sm",
+                          decisionsAvailable ? "cursor-pointer" : "cursor-not-allowed",
+                        )}
+                      >
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <span
+                            className={cn(
+                              "truncate",
+                              decisionsAvailable ? "text-foreground" : "text-muted-foreground/70",
+                            )}
+                          >
+                            {t("审批与验收任务")}
+                          </span>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <span
+                                tabIndex={0}
+                                onClick={(event) => event.preventDefault()}
+                                className="inline-flex shrink-0 cursor-help items-center text-muted-foreground hover:text-foreground"
+                                aria-label={t("审批与验收任务")}
+                              >
+                                <Info className="size-3.5 translate-y-[0.5px]" />
+                              </span>
+                            </TooltipTrigger>
+                            <TooltipContent className="max-w-72 leading-5">
+                              {t("允许 Muse 直接批准协作空间内的方案及验收结果（受任务空间规则约束）。关闭时，这些决定只能由人工在本机或远程审批设备手动确认。")}
+                            </TooltipContent>
+                          </Tooltip>
+                        </span>
+                        <Switch
+                          checked={allowTaskDecisions}
+                          disabled={!decisionsAvailable}
+                          onCheckedChange={(checked) => {
+                            if (!decisionsAvailable) return;
+                            setEditor((prev) =>
+                              prev ? { ...prev, desktopDecisionOnly: !checked } : null,
+                            );
+                          }}
+                        />
+                      </label>
+                    );
+
+                    if (!decisionsAvailable) {
+                      return (
+                        <Tooltip>
+                          <TooltipTrigger asChild>{decisionRow}</TooltipTrigger>
+                          <TooltipContent>
+                            {t("需同时开启「写入与建目录」和「Agent 任务协作」")}
+                          </TooltipContent>
+                        </Tooltip>
+                      );
+                    }
+                    return decisionRow;
+                  })()}
                 </div>
 
-                {globalAllows.agent_tasks_read && editor.scopes.agent_tasks ? (
-                  !editor.scopes.write || !globalAllows.agent_tasks_write ? (
-                    <p className="text-caption text-muted-foreground">
-                      {t("未开启写入权限：此令牌仅可查看任务进度与提供建议，无法派单或审批。")}
-                    </p>
-                  ) : (
-                    <label className="flex cursor-pointer items-center justify-between gap-3 rounded-md border bg-muted/25 px-3 py-2 text-sm">
-                      <div className="flex min-w-0 flex-col gap-0.5">
-                        <span className="text-xs font-medium text-foreground">
-                          {t("审批与验收需人工确认")}
-                        </span>
-                        <span className="text-[11px] text-muted-foreground">
-                          {t("允许此 Muse 派单与回复，但入箱审批、方案批准与最终验收需由你确认（桌面端或远程审批台）。")}
-                        </span>
-                      </div>
-                      <Switch
-                        checked={editor.desktopDecisionOnly}
-                        onCheckedChange={(checked) =>
-                          setEditor((prev) => (prev ? { ...prev, desktopDecisionOnly: checked } : null))
-                        }
-                      />
-                    </label>
-                  )
+                {globalAllows.agent_tasks_read &&
+                editor.scopes.agent_tasks &&
+                (!editor.scopes.write || !globalAllows.agent_tasks_write) ? (
+                  <p className="text-caption text-muted-foreground">
+                    {t("未开启写入权限：此令牌仅可查看任务进度与提供建议，无法派单或审批。")}
+                  </p>
                 ) : null}
               </div>
 
