@@ -47,6 +47,7 @@ use super::exec_policy::ExecRequest;
 use super::exec_runtime::{ExecJobStatus, ExecRuntime, ExecSubmitError, MAX_STATUS_WAIT_MS};
 use super::handle;
 use super::path_guard;
+use super::raw_uploads::{self as raw, RawUploads};
 use super::remote_approval::RemoteApprovalRuntime;
 use super::remote_approval_api;
 use super::search::{SearchError, SearchRequest};
@@ -107,6 +108,11 @@ pub struct ApiOptions {
     pub max_chunk_read: u64,
     pub max_raw_read: u64,
     pub max_write: u64,
+    pub max_raw_write_chunk: u64,
+    pub max_raw_write_file: u64,
+    pub max_raw_write_staging: u64,
+    pub max_concurrent_raw_uploads: usize,
+    pub raw_upload_idle_ttl_secs: u64,
     pub list_max: usize,
 }
 
@@ -121,8 +127,26 @@ impl Default for ApiOptions {
             max_chunk_read: MAX_CHUNK_READ_BYTES,
             max_raw_read: MAX_RAW_READ_BYTES,
             max_write: MAX_WRITE_BYTES,
+            max_raw_write_chunk: raw::DEFAULT_RAW_WRITE_CHUNK_BYTES,
+            max_raw_write_file: raw::DEFAULT_RAW_WRITE_MAX_FILE_BYTES,
+            max_raw_write_staging: raw::DEFAULT_RAW_WRITE_MAX_STAGING_BYTES,
+            max_concurrent_raw_uploads: raw::MAX_CONCURRENT_RAW_UPLOADS,
+            raw_upload_idle_ttl_secs: raw::RAW_UPLOAD_IDLE_TTL_SECS,
             list_max: LIST_MAX_ENTRIES,
         }
+    }
+}
+
+impl ApiOptions {
+    fn raw_chunk(&self) -> u64 {
+        self.max_raw_write_chunk.min(raw::MAX_RAW_WRITE_CHUNK_BYTES)
+    }
+    fn raw_file(&self) -> u64 {
+        self.max_raw_write_file
+            .min(raw::MAX_RAW_WRITE_FILE_BYTES_CAP)
+    }
+    fn raw_ttl(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.raw_upload_idle_ttl_secs)
     }
 }
 
@@ -169,7 +193,10 @@ impl Stats {
                 self.read_bytes
                     .fetch_add(bytes.unwrap_or(0), Ordering::Relaxed);
             }
-            if matches!(endpoint, "/api/write" | "/agent/v1/write") {
+            if matches!(endpoint, "/api/write" | "/agent/v1/write")
+                || (endpoint.starts_with("/agent/v1/write/uploads/")
+                    && endpoint.ends_with("/commit"))
+            {
                 self.written_bytes
                     .fetch_add(bytes.unwrap_or(0), Ordering::Relaxed);
             }
@@ -225,6 +252,7 @@ struct Inner {
     paths: BridgePaths,
     token: RwLock<String>,
     config: RwLock<BridgeConfig>,
+    raw_uploads: RawUploads,
     file_commits: RwLock<()>,
     token_update: RwLock<()>,
     legacy_enabled: AtomicBool,
@@ -265,6 +293,7 @@ impl ApiState {
                     paths: BridgePaths::default(),
                     token: RwLock::new(tok),
                     config: RwLock::new(cfg),
+                    raw_uploads: RawUploads::default(),
                     file_commits: RwLock::new(()),
                     token_update: RwLock::new(()),
                     legacy_enabled: AtomicBool::new(false),
@@ -306,6 +335,7 @@ impl ApiState {
                     paths,
                     token: RwLock::new(tok),
                     config: RwLock::new(cfg),
+                    raw_uploads: RawUploads::default(),
                     file_commits: RwLock::new(()),
                     token_update: RwLock::new(()),
                     legacy_enabled: AtomicBool::new(false),
@@ -592,6 +622,40 @@ impl ApiState {
         *self.inner.token.write().unwrap() = new_token;
         Ok(true)
     }
+    pub(crate) fn raw_uploads(&self) -> &RawUploads {
+        &self.inner.raw_uploads
+    }
+
+    pub(crate) fn reconcile_uploads(&self) {
+        let Some(access) = self.access() else {
+            self.raw_uploads().abort_all();
+            return;
+        };
+        self.raw_uploads().retain(|session| {
+            let u = &session.upload;
+            let Some(principal) = access.principal_by_id(&u.owner.token_id) else {
+                return false;
+            };
+            access.token_rotation_epoch(&u.owner.token_id) == u.owner.rotation_epoch
+                && access
+                    .resolve_agent_file_for(&principal, Operation::Write, &u.root, &u.rel)
+                    .is_ok_and(|current| current.path == u.resolved.path)
+        });
+    }
+
+    pub(crate) async fn pause_uploads(&self) {
+        let api = self.clone();
+        tokio::task::spawn_blocking(move || api.raw_uploads().pause())
+            .await
+            .expect("upload cleanup worker");
+    }
+
+    pub(crate) async fn gc_uploads(&self) {
+        let api = self.clone();
+        let _ = tokio::task::spawn_blocking(move || api.raw_uploads().gc(api.options().raw_ttl()))
+            .await;
+    }
+
     fn options(&self) -> &ApiOptions {
         &self.inner.options
     }
@@ -771,11 +835,12 @@ fn record_response(
             | "/agent/v1/mkdir"
             | "/agent/v1/search"
             | "/agent/v1/locations/desktop"
-    ) || (state.legacy_api_enabled()
-        && matches!(
-            endpoint,
-            "/api/list" | "/api/read" | "/api/write" | "/api/mkdir"
-        ));
+    ) || endpoint.starts_with("/agent/v1/write/uploads")
+        || (state.legacy_api_enabled()
+            && matches!(
+                endpoint,
+                "/api/list" | "/api/read" | "/api/write" | "/api/mkdir"
+            ));
     if is_active_file_endpoint {
         // Keep all requests in the audit and diagnostics. File activity has a
         // separate counter and only authenticated attempts update its time.
@@ -902,6 +967,12 @@ pub fn router(state: ApiState) -> Router {
         .route("/list", get(list))
         .route("/read", get(read))
         .route("/write", post(write_ep))
+        .route("/write/uploads", post(upload_init))
+        .route(
+            "/write/uploads/{id}",
+            get(upload_status).delete(upload_status).put(upload_chunk),
+        )
+        .route("/write/uploads/{id}/commit", post(upload_commit))
         .route("/mkdir", post(mkdir_ep))
         .route("/exec", post(agent_exec_submit))
         .route("/exec/{job_id}", get(agent_exec_status))
@@ -1472,6 +1543,14 @@ async fn agent_roots(State(state): State<ApiState>, request: Request) -> Respons
         let searchable = !search.is_empty() && matches!(phase, "ready" | "directory_search");
         Some(json!({
             "exec": enabled,
+            "write_capabilities": {
+                "max_inline_write_bytes": task_state.options().max_write,
+                "raw_upload_supported": true,
+                "max_raw_chunk_bytes": task_state.options().raw_chunk(),
+                "max_raw_file_bytes": task_state.options().raw_file(),
+                "resumable_offset": true,
+                "sha256_verify": true,
+            },
             "exec_capabilities": {
                 "enabled": enabled,
                 "default_timeout_sec": DEFAULT_TIMEOUT_SEC,
@@ -3755,6 +3834,467 @@ fn changed_response(
     )
 }
 
+fn upload_hash(value: &Value, key: &str) -> Result<Option<String>, ()> {
+    let Some(value) = value.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let raw = value.as_str().ok_or(())?;
+    let hex = match raw.strip_prefix("sha256-") {
+        Some(hex) => hex,
+        None if key == "expected_sha256" => raw,
+        None => return Err(()),
+    };
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(());
+    }
+    Ok(Some(hex.to_ascii_lowercase()))
+}
+
+struct UploadRequest<'a> {
+    state: &'a ApiState,
+    parts: &'a axum::http::request::Parts,
+}
+
+impl UploadRequest<'_> {
+    fn reply(&self, status: u16, body: Value) -> Response {
+        respond(self.state, self.parts, status, body, true, None, None, None)
+    }
+
+    fn failure(&self, status: u16, error: &str) -> Response {
+        self.reply(status, json!({"error":error}))
+    }
+
+    fn error(&self, root: &str, rel: &str, error: raw::Error) -> Response {
+        match error {
+            raw::Error::Missing => self.failure(404, "upload not found"),
+            raw::Error::Busy => self.failure(409, "upload chunk already in progress"),
+            raw::Error::Paused => self.failure(503, "uploads paused"),
+            raw::Error::Full => self.failure(429, "too many active uploads"),
+            raw::Error::Quota => self.failure(507, "upload staging quota exceeded"),
+            raw::Error::File(error) => file_error(self.state, self.parts, root, rel, error, None),
+        }
+    }
+
+    // Caller holds the same access read guard as write_sync. Rotation and
+    // revocation callbacks hold its write side, including session cleanup.
+    fn owner(&self) -> Result<raw::Owner, Box<Response>> {
+        let s = self.state;
+        if let Some(response) = reject_changed_credential(s, self.parts) {
+            return Err(Box::new(response));
+        }
+        let Some(principal) = s.agent_principal(auth_header(self.parts)) else {
+            return Err(Box::new(unauthorized_response(s, self.parts)));
+        };
+        let rotation_epoch = s
+            .access()
+            .unwrap()
+            .token_rotation_epoch(&principal.token_id);
+        s.raw_uploads().gc(s.options().raw_ttl());
+        Ok(raw::Owner {
+            token_id: principal.token_id,
+            rotation_epoch,
+        })
+    }
+
+    fn lookup(&self, id: &str) -> Result<Arc<raw::Session>, Box<Response>> {
+        let owner = self.owner()?;
+        self.state
+            .raw_uploads()
+            .get(id, &owner)
+            .map_err(|_| Box::new(self.failure(404, "upload not found")))
+    }
+
+    fn check_target(
+        &self,
+        upload: &raw::Upload,
+        op: Operation,
+    ) -> Result<path_guard::Resolved, Box<Response>> {
+        match resolve_file_request(self.state, self.parts, &upload.root, &upload.rel, op) {
+            Ok(current) if current.path == upload.resolved.path => Ok(current),
+            Ok(_) => Err(Box::new(changed_response(
+                self.state,
+                self.parts,
+                &upload.root,
+                &upload.rel,
+            ))),
+            Err(response) => Err(Box::new(response)),
+        }
+    }
+
+    fn status(&self, session: &raw::Session, created: bool) -> Response {
+        let upload = &session.upload;
+        let status = match session.status(self.state.options().raw_ttl()) {
+            Ok(status) => status,
+            Err(e) => return self.error(&upload.root, &upload.rel, e),
+        };
+        let mut body = json!({
+            "upload_id": session.id, "total_bytes": upload.total, "received_bytes": status.received,
+            "chunk_max_bytes": self.state.options().raw_chunk(), "expires_at": status.expires_at,
+        });
+        if created {
+            body["root"] = json!(upload.root);
+            body["path"] = json!(upload.rel);
+        }
+        respond(
+            self.state,
+            self.parts,
+            if created { 201 } else { 200 },
+            body,
+            true,
+            Some(&upload.root),
+            Some(&upload.rel),
+            None,
+        )
+    }
+}
+
+async fn upload_init(State(s): State<ApiState>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let data = match post_gate_limited(&s, &parts, body, 4096).await {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    blocking_response(s.inner.file_jobs.clone(), move || {
+        let _guard = s.access_guard();
+        let r = UploadRequest {
+            state: &s,
+            parts: &parts,
+        };
+        let owner = match r.owner() {
+            Ok(owner) => owner,
+            Err(response) => return *response,
+        };
+        if !data.is_object() {
+            return r.failure(400, "json object required");
+        }
+        let (Some(root), Some(rel), Some(total)) = (
+            data["root"].as_str(),
+            data["path"].as_str(),
+            data["total_bytes"].as_u64(),
+        ) else {
+            return r.failure(400, "root, path and total_bytes required");
+        };
+        if total > s.options().raw_file() {
+            return r.reply(
+                413,
+                json!({"error":"file too large","max_bytes":s.options().raw_file()}),
+            );
+        }
+        let Ok(expected) = upload_hash(&data, "expected_sha256") else {
+            return r.failure(400, "invalid expected_sha256");
+        };
+        let Ok(if_version) = upload_hash(&data, "if_version") else {
+            return r.failure(400, "invalid edit version");
+        };
+        let resolved = match resolve_file_request(&s, &parts, root, rel, Operation::Write) {
+            Ok(resolved) => resolved,
+            Err(response) => return response,
+        };
+        let upload = raw::Upload {
+            owner,
+            root: root.to_owned(),
+            rel: rel.to_owned(),
+            resolved,
+            total,
+            expected,
+            if_version,
+        };
+        match s.raw_uploads().begin(upload, s.options()) {
+            Ok(session) => r.status(&session, true),
+            Err(e) => r.error(root, rel, e),
+        }
+    })
+    .await
+}
+
+async fn upload_status(
+    State(s): State<ApiState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let (parts, _) = req.into_parts();
+    blocking_response(s.inner.file_jobs.clone(), move || {
+        let _guard = s.access_guard();
+        if let Some(response) = get_auth_failure(&s, &parts) {
+            return response;
+        }
+        let r = UploadRequest {
+            state: &s,
+            parts: &parts,
+        };
+        let session = match r.lookup(&id) {
+            Ok(session) => session,
+            Err(response) => return *response,
+        };
+        if parts.method == axum::http::Method::DELETE {
+            if !s.raw_uploads().abort(&session) {
+                return r.failure(404, "upload not found");
+            }
+            return r.reply(200, json!({"ok":true}));
+        }
+        r.status(&session, false)
+    })
+    .await
+}
+
+async fn upload_commit(
+    State(s): State<ApiState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let data = match post_gate_limited(&s, &parts, body, 4096).await {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    blocking_response(s.inner.file_jobs.clone(), move || {
+        let _guard = s.access_guard();
+        let r = UploadRequest {
+            state: &s,
+            parts: &parts,
+        };
+        let session = match r.lookup(&id) {
+            Ok(session) => session,
+            Err(response) => return *response,
+        };
+        let upload = &session.upload;
+        let flight = match session.acquire() {
+            Ok(flight) => flight,
+            Err(e) => return r.error(&upload.root, &upload.rel, e),
+        };
+        if !data.is_object() {
+            return r.failure(400, "json object required");
+        }
+        let Ok(expected) = upload_hash(&data, "expected_sha256") else {
+            return r.failure(400, "invalid expected_sha256");
+        };
+        if matches!((&expected, &upload.expected), (Some(a),Some(b)) if a != b) {
+            return r.failure(400, "inconsistent expected_sha256");
+        }
+        match session.status(s.options().raw_ttl()) {
+            Ok(status) if status.received != upload.total => {
+                return r.failure(409, "incomplete upload");
+            }
+            Err(e) => return r.error(&upload.root, &upload.rel, e),
+            _ => {}
+        }
+        let digest = flight.digest();
+        if expected
+            .as_ref()
+            .or(upload.expected.as_ref())
+            .is_some_and(|e| e != &digest)
+        {
+            s.raw_uploads().abort(&session);
+            return r.failure(422, "sha256 mismatch");
+        }
+
+        if let Err(response) = r.check_target(upload, Operation::Write) {
+            s.raw_uploads().abort(&session);
+            return *response;
+        }
+        let conditional = upload.if_version.is_some();
+        let _ordinary = (!conditional).then(|| s.inner.file_commits.read().unwrap());
+        let _exclusive = conditional.then(|| s.inner.file_commits.write().unwrap());
+        if let Some(version) = &upload.if_version {
+            use sha2::{Digest, Sha256};
+            use std::io::Read;
+            let target = match r.check_target(upload, Operation::Read) {
+                Ok(target) => target,
+                Err(response) => return *response,
+            };
+            let mismatch = || r.failure(412, "edit version changed; reread");
+            let file = match handle::read(&target) {
+                Ok(file) => file,
+                Err(handle::Error::Missing) => return mismatch(),
+                Err(e) => return r.error(&upload.root, &upload.rel, raw::Error::File(e)),
+            };
+            let mut hash = Sha256::new();
+            let limit = s.options().raw_file();
+            match std::io::copy(&mut file.take(limit + 1), &mut hash) {
+                Ok(n) if n <= limit && format!("{:x}", hash.finalize()) == *version => {}
+                Ok(_) => return mismatch(),
+                Err(e) => return r.error(&upload.root, &upload.rel, raw::Error::File(e.into())),
+            }
+        }
+        if let Err(response) = r.check_target(upload, Operation::Write) {
+            s.raw_uploads().abort(&session);
+            return *response;
+        }
+        if let Err(e) = s.raw_uploads().finish(&flight) {
+            return r.error(&upload.root, &upload.rel, e);
+        }
+        s.mark_index_dirty();
+        respond(
+            &s,
+            &parts,
+            200,
+            json!({"ok":true, "bytes":upload.total, "sha256":digest,
+            "edit_version": format!("sha256-{digest}")}),
+            true,
+            Some(&upload.root),
+            Some(&upload.rel),
+            Some(upload.total),
+        )
+    })
+    .await
+}
+
+fn prepare_chunk(
+    s: &ApiState,
+    parts: &axum::http::request::Parts,
+    id: &str,
+) -> Result<(raw::Flight, u64), Box<Response>> {
+    let _guard = s.access_guard();
+    if let Some(response) = get_auth_failure(s, parts) {
+        return Err(Box::new(response));
+    }
+    let r = UploadRequest { state: s, parts };
+    let session = r.lookup(id)?;
+    let upload = &session.upload;
+    let media = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .unwrap_or("")
+        .trim();
+    if !media.eq_ignore_ascii_case("application/octet-stream") {
+        return Err(Box::new(
+            r.failure(415, "application/octet-stream required"),
+        ));
+    }
+    let Some(offset) = query_map(parts.uri.query())
+        .get("offset")
+        .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|v| v.parse::<u64>().ok())
+    else {
+        return Err(Box::new(r.failure(400, "invalid offset")));
+    };
+    let flight = session
+        .acquire()
+        .map_err(|e| Box::new(r.error(&upload.root, &upload.rel, e)))?;
+    r.check_target(upload, Operation::Write)?;
+    let status = session
+        .status(s.options().raw_ttl())
+        .map_err(|e| Box::new(r.error(&upload.root, &upload.rel, e)))?;
+    if offset != status.received {
+        return Err(Box::new(r.reply(
+            409,
+            json!({
+                "error":"offset mismatch",
+                "expected_offset":status.received,
+                "total_bytes":upload.total,
+            }),
+        )));
+    }
+    let limit = s.options().raw_chunk().min(upload.total - offset);
+    if let Some(length) = parts.headers.get(header::CONTENT_LENGTH) {
+        let Some(length) = length.to_str().ok().and_then(|v| v.parse::<u64>().ok()) else {
+            return Err(Box::new(r.failure(400, "invalid content length")));
+        };
+        if length > limit {
+            return Err(Box::new(r.failure(413, "chunk too large")));
+        }
+    }
+    Ok((flight, limit))
+}
+
+async fn upload_chunk(
+    State(s): State<ApiState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    use axum::body::HttpBody;
+    use std::future::poll_fn;
+    let (parts, mut body) = req.into_parts();
+    let state = s.clone();
+    let headers = parts.clone();
+    let unavailable = || json_resp(500, &json!({"error":"upload worker unavailable"}));
+    let Ok(slot) = s.inner.file_jobs.clone().acquire_owned().await else {
+        return unavailable();
+    };
+    let (mut flight, mut remaining) = match tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        prepare_chunk(&state, &headers, &id)
+    })
+    .await
+    {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(response)) => return *response,
+        Err(_) => return unavailable(),
+    };
+    let session = flight.0.clone();
+    let ttl = s.options().raw_ttl();
+    // Do not hold a worker, access guard or filesystem lock while awaiting the network.
+    let result = loop {
+        let frame = tokio::select! {
+            _ = session.cancelled() => break Err((404, "upload not found")),
+            frame = tokio::time::timeout(ttl, poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx))) => frame,
+        };
+        let frame = match frame {
+            Ok(Some(Ok(frame))) => frame,
+            Ok(None) => break Ok(()),
+            Ok(Some(Err(_))) => break Err((400, "upload interrupted")),
+            Err(_) => break Err((408, "upload timed out")),
+        };
+        let Ok(bytes) = frame.into_data() else {
+            continue;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        let Some(left) = remaining.checked_sub(bytes.len() as u64) else {
+            break Err((413, "chunk too large"));
+        };
+        remaining = left;
+        let state = s.clone();
+        let write = tokio::task::spawn_blocking(move || {
+            let result = flight.append(&bytes);
+            if matches!(result, Err(raw::Error::File(_))) {
+                state.raw_uploads().abort(&flight.0);
+            }
+            (flight, result)
+        })
+        .await;
+        let Ok((guard, written)) = write else {
+            return unavailable();
+        };
+        flight = guard;
+        match written {
+            Ok(()) => {}
+            Err(raw::Error::Missing) => break Err((404, "upload not found")),
+            Err(_) => break Err((500, "upload write failed")),
+        }
+    };
+    blocking_response(s.inner.file_jobs.clone(), move || {
+        let _flight = flight;
+        let r = UploadRequest {
+            state: &s,
+            parts: &parts,
+        };
+        if let Err((code, message)) = result {
+            return r.failure(code, message);
+        }
+        let upload = &session.upload;
+        let status = match session.status(ttl) {
+            Ok(status) => status,
+            Err(e) => return r.error(&upload.root, &upload.rel, e),
+        };
+        r.reply(
+            200,
+            json!({
+                "ok": true,
+                "upload_id": session.id,
+                "received_bytes": status.received,
+                "total_bytes": upload.total,
+                "remaining_bytes": upload.total - status.received,
+                "expires_at": status.expires_at,
+            }),
+        )
+    })
+    .await
+}
+
 async fn write_ep(State(s): State<ApiState>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let body_json = match write_gate(&s, &parts, body).await {
@@ -5625,6 +6165,469 @@ mod tests {
             .issue_agent_token(|key| e.state.audit().protect_secret(key))
             .unwrap();
         (fixture, key)
+    }
+
+    mod phase4c {
+        use super::*;
+        use std::{fs, time::Duration};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const BASE: &str = "/agent/v1/write/uploads";
+
+        struct Client {
+            env: Env,
+            root: PathBuf,
+            key: String,
+        }
+
+        impl Client {
+            fn new(opts: ApiOptions) -> Self {
+                let env = setup(false, opts);
+                let (root, key) = setup_agent_file_grant(&env);
+                Self { env, root, key }
+            }
+            async fn request(
+                &self,
+                method: &str,
+                uri: &str,
+                bytes: impl Into<Body>,
+                code: u16,
+            ) -> Value {
+                let req = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {}", self.key))
+                    .header(header::CONTENT_TYPE, "application/octet-stream; test=1")
+                    .body(bytes.into())
+                    .unwrap();
+                let resp = self.env.app.clone().oneshot(req).await.unwrap();
+                let actual = resp.status().as_u16();
+                let bytes = to_bytes(resp.into_body(), 65536).await.unwrap();
+                let value: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(actual, code, "{method} {uri}: {value}");
+                value
+            }
+            async fn init(&self, path: &str, total: u64, mut extras: Value, code: u16) -> String {
+                extras["root"] = json!("fixture");
+                extras["path"] = json!(path);
+                extras["total_bytes"] = json!(total);
+                let body = self.request("POST", BASE, extras.to_string(), code).await;
+                if code != 201 {
+                    return String::new();
+                }
+                assert_eq!(body["received_bytes"], 0);
+                assert_eq!(body["path"], path);
+                assert!(body["expires_at"].is_string());
+                let id = body["upload_id"].as_str().unwrap();
+                assert!(id.starts_with("upl_"));
+                format!("{BASE}/{id}")
+            }
+            async fn start(&self, total: u64) -> String {
+                self.init("out", total, json!({}), 201).await
+            }
+            async fn put(&self, url: &str, offset: u64, bytes: &'static [u8], code: u16) -> Value {
+                self.request("PUT", &format!("{url}?offset={offset}"), bytes, code)
+                    .await
+            }
+            async fn commit(&self, url: &str, code: u16) -> Value {
+                self.request("POST", &format!("{url}/commit"), "", code)
+                    .await
+            }
+            fn temps(&self) -> usize {
+                fs::read_dir(&self.root)
+                    .unwrap()
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with(".muse-"))
+                    .count()
+            }
+
+            // Force two independent frames without relying on TCP packet boundaries.
+            async fn stalled(
+                &self,
+                url: &str,
+            ) -> (tokio::net::TcpStream, tokio::task::JoinHandle<()>) {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let app = self.env.app.clone();
+                let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+                socket.write_all(format!("PUT {url}?offset=0 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nab\r\n",self.key).as_bytes()).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while self.request("GET", url, "", 200).await["received_bytes"] != 2 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                (socket, server)
+            }
+        }
+
+        #[tokio::test]
+        async fn phase4c_01_binary_commit_audit() {
+            let c = Client::new(default_opts());
+            let data = b"\x00\xff\x80abc";
+            let version = edit_version(data);
+            let url = c
+                .init(
+                    "out",
+                    6,
+                    json!({"expected_sha256":format!("sha256-{}",version[7..].to_uppercase())}),
+                    201,
+                )
+                .await;
+            for (n, bytes) in data.chunks(2).enumerate() {
+                let body = c.put(&url, n as u64 * 2, bytes, 200).await;
+                assert_eq!(body["remaining_bytes"], 4 - 2 * n);
+                assert!(!c.root.join("out").exists());
+            }
+            let result = c.commit(&url, 200).await;
+            assert_eq!(
+                result,
+                json!({"ok":true,"bytes":6,"sha256":&version[7..],"edit_version":version})
+            );
+            assert_eq!(fs::read(c.root.join("out")).unwrap(), data);
+            assert_eq!(c.temps(), 0);
+            assert_eq!(c.env.state.stats_snapshot()["written_bytes"], 6);
+            assert_eq!(
+                c.env.state.stats_snapshot()["file_activity"]["written_bytes"],
+                6
+            );
+            let log = fs::read_to_string(&c.env.state.inner.paths.audit).unwrap();
+            let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+            assert_eq!(last["endpoint"], format!("{url}/commit"));
+            assert_eq!(last["root"], "fixture");
+            assert_eq!(last["path"], "out");
+            assert_eq!(last["bytes"], 6);
+            assert_eq!(last["code"], 200);
+        }
+
+        #[tokio::test]
+        async fn phase4c_02_resume_offset() {
+            let c = Client::new(default_opts());
+            let url = c.start(4).await;
+            c.put(&url, 0, b"ab", 200).await;
+            assert_eq!(
+                c.put(&url, 1, b"c", 409).await,
+                json!({"error":"offset mismatch","expected_offset":2,"total_bytes":4})
+            );
+            let status = c.request("GET", &url, "", 200).await;
+            assert_eq!(status["received_bytes"], 2);
+            assert!(status.get("path").is_none());
+            c.put(&url, status["received_bytes"].as_u64().unwrap(), b"cd", 200)
+                .await;
+            c.commit(&url, 200).await;
+            assert_eq!(fs::read(c.root.join("out")).unwrap(), b"abcd");
+        }
+
+        #[tokio::test]
+        async fn phase4c_03_mismatch_preserves_original() {
+            let c = Client::new(default_opts());
+            fs::write(c.root.join("out"), "v1").unwrap();
+            c.init("out", 2, json!({"expected_sha256":"bad"}), 400)
+                .await;
+            let url = c.start(2).await;
+            c.put(&url, 0, b"v2", 200).await;
+            let failure = c
+                .request(
+                    "POST",
+                    &format!("{url}/commit"),
+                    json!({"expected_sha256":&edit_version(b"wrong")[7..]}).to_string(),
+                    422,
+                )
+                .await;
+            assert_eq!(failure["error"], "sha256 mismatch");
+            c.request("GET", &url, "", 404).await;
+            assert_eq!(c.temps(), 0);
+            assert_eq!(fs::read(c.root.join("out")).unwrap(), b"v1");
+        }
+
+        #[tokio::test]
+        async fn phase4c_04_incomplete_and_conflicting_hash() {
+            let c = Client::new(default_opts());
+            let url = c
+                .init(
+                    "out",
+                    2,
+                    json!({"expected_sha256":edit_version(b"ab")}),
+                    201,
+                )
+                .await;
+            c.put(&url, 0, b"a", 200).await;
+            assert_eq!(c.commit(&url, 409).await["error"], "incomplete upload");
+            c.put(&url, 1, b"b", 200).await;
+            c.request(
+                "POST",
+                &format!("{url}/commit"),
+                json!({"expected_sha256":edit_version(b"x")}).to_string(),
+                400,
+            )
+            .await;
+            c.request(
+                "POST",
+                &format!("{url}/commit"),
+                r#"{"expected_sha256":null}"#,
+                200,
+            )
+            .await;
+            let null_init = c
+                .init(
+                    "out-null",
+                    0,
+                    json!({"expected_sha256": null, "if_version": null}),
+                    201,
+                )
+                .await;
+            c.commit(&null_init, 200).await;
+        }
+
+        #[tokio::test]
+        async fn phase4c_05_stream_limits_and_partial_progress() {
+            let c = Client::new(ApiOptions {
+                max_raw_write_file: 5,
+                max_raw_write_chunk: 3,
+                ..default_opts()
+            });
+            assert_eq!(
+                c.request(
+                    "POST",
+                    BASE,
+                    r#"{"root":"fixture","path":"out","total_bytes":6}"#,
+                    413
+                )
+                .await["max_bytes"],
+                5
+            );
+            let url = c.start(5).await;
+            c.request("PUT", &url, "a", 400).await;
+            let (code, _, _) = call(
+                &c.env.app,
+                "PUT",
+                &format!("{url}?offset=0"),
+                Some(&c.key),
+                "a",
+            )
+            .await;
+            assert_eq!(code, 415);
+            let req = Request::builder()
+                .method("PUT")
+                .uri(format!("{url}?offset=0"))
+                .header(header::AUTHORIZATION, format!("Bearer {}", c.key))
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(header::CONTENT_LENGTH, "4")
+                .body(Body::from("a"))
+                .unwrap();
+            assert_eq!(c.env.app.clone().oneshot(req).await.unwrap().status(), 413);
+            let (mut socket, server) = c.stalled(&url).await;
+            socket.write_all(b"2\r\ncd\r\n0\r\n\r\n").await.unwrap();
+            let mut reply = String::new();
+            tokio::time::timeout(Duration::from_secs(5), socket.read_to_string(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+            server.abort();
+            assert!(reply.starts_with("HTTP/1.1 413"), "{reply}");
+            assert_eq!(c.request("GET", &url, "", 200).await["received_bytes"], 2);
+            c.put(&url, 2, b"cd", 200).await;
+            c.put(&url, 4, b"ef", 413).await;
+            assert_eq!(c.request("GET", &url, "", 200).await["received_bytes"], 4);
+            c.put(&url, 4, b"e", 200).await;
+            assert_eq!(
+                c.commit(&url, 200).await["edit_version"],
+                edit_version(b"abcde")
+            );
+            assert_eq!(fs::read(c.root.join("out")).unwrap(), b"abcde");
+        }
+
+        #[tokio::test]
+        async fn phase4c_06_reservations_and_expiry() {
+            let c = Client::new(ApiOptions {
+                max_concurrent_raw_uploads: 2,
+                max_raw_write_staging: 5,
+                raw_upload_idle_ttl_secs: 1,
+                ..default_opts()
+            });
+            let url = c.start(4).await;
+            c.init("x", 2, json!({}), 507).await;
+            c.start(1).await;
+            c.init("x", 1, json!({}), 429).await;
+            assert_eq!(c.temps(), 2);
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            c.request("GET", &url, "", 404).await;
+            assert_eq!(c.temps(), 0);
+            let next = c.start(5).await;
+            c.request("DELETE", &next, "", 200).await;
+            assert_eq!(c.temps(), 0);
+        }
+
+        #[tokio::test]
+        async fn phase4c_07_owner_isolation() {
+            let mut c = Client::new(default_opts());
+            let url = c.start(1).await;
+            let other = c
+                .env
+                .state
+                .access()
+                .unwrap()
+                .issue_agent_token(|_| {})
+                .unwrap();
+            let original = std::mem::replace(&mut c.key, other);
+            c.request("GET", &url, "", 404).await;
+            c.put(&url, 0, b"a", 404).await;
+            c.commit(&url, 404).await;
+            c.request("DELETE", &url, "", 404).await;
+            c.key = original;
+            c.put(&url, 0, b"a", 200).await;
+            c.commit(&url, 200).await;
+        }
+
+        #[tokio::test]
+        async fn phase4c_08_path_and_dynamic_protection() {
+            use crate::core::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+            let mut c = Client::new(default_opts());
+            let access = c.env.state.access().unwrap().clone();
+            let read_only = access
+                .create_agent_token(
+                    AgentTokenDraft {
+                        scopes: AgentTokenScopes {
+                            write: false,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    false,
+                    |_| {},
+                )
+                .unwrap();
+            let original = std::mem::replace(&mut c.key, read_only.secret);
+            c.init("out", 0, json!({}), 403).await;
+            c.key = original;
+            c.init("../outside", 0, json!({}), 400).await;
+            fs::write(c.root.join("out"), "old").unwrap();
+            let url = c.start(0).await;
+            access.apply_cli_write_protection(vec![fs::canonicalize(c.root.join("out")).unwrap()]);
+            c.commit(&url, 403).await;
+            c.init("out", 0, json!({}), 403).await;
+            assert_eq!(fs::read(c.root.join("out")).unwrap(), b"old");
+            assert_eq!(c.temps(), 0);
+            let link = c.root.join("link");
+            #[cfg(windows)]
+            if let Err(e) = std::os::windows::fs::symlink_dir(&c.env.root, &link) {
+                assert!(
+                    matches!(e.raw_os_error(), Some(5 | 1314))
+                        && std::env::var_os("MUSE_CONNECTOR_REQUIRE_SYMLINK_TESTS").is_none(),
+                    "{e}"
+                );
+                return;
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&c.env.root, &link).unwrap();
+            let (code, _, _) = call(
+                &c.env.app,
+                "POST",
+                BASE,
+                Some(&c.key),
+                r#"{"root":"fixture","path":"link/x","total_bytes":0}"#,
+            )
+            .await;
+            assert!(matches!(code, 400 | 403));
+            assert_eq!(fs::read_dir(&c.env.root).unwrap().count(), 0);
+        }
+
+        #[tokio::test]
+        async fn phase4c_09_destination_and_version() {
+            let c = Client::new(default_opts());
+            let target = c.root.join("out");
+            for action in ["create", "replace", "remove"] {
+                let url = c.start(0).await;
+                if action != "create" {
+                    fs::rename(&target, c.root.join(action)).unwrap();
+                }
+                if action != "remove" {
+                    fs::write(&target, action).unwrap();
+                }
+                assert_eq!(c.commit(&url, 409).await["error"], "path changed; retry");
+                if action == "remove" {
+                    assert!(!target.exists());
+                } else {
+                    assert_eq!(fs::read_to_string(&target).unwrap(), action);
+                }
+                assert_eq!(c.temps(), 0);
+            }
+            fs::write(&target, "old").unwrap();
+            c.init("out", 0, json!({"if_version":"invalid"}), 400).await;
+            let stale = c
+                .init("out", 0, json!({"if_version":edit_version(b"stale")}), 201)
+                .await;
+            assert_eq!(
+                c.commit(&stale, 412).await["error"],
+                "edit version changed; reread"
+            );
+            assert_eq!(fs::read(&target).unwrap(), b"old");
+            c.request("DELETE", &stale, "", 200).await;
+            let fresh = c
+                .init("out", 0, json!({"if_version":edit_version(b"old")}), 201)
+                .await;
+            c.commit(&fresh, 200).await;
+            assert_eq!(fs::read(&target).unwrap(), b"");
+        }
+
+        #[tokio::test]
+        async fn phase4c_10_busy_cancel_and_empty() {
+            let c = Client::new(default_opts());
+            let url = c.start(3).await;
+            let (socket, server) = c.stalled(&url).await;
+            assert_eq!(
+                c.put(&url, 2, b"c", 409).await["error"],
+                "upload chunk already in progress"
+            );
+            c.request("DELETE", &url, "", 200).await;
+            assert_eq!(c.temps(), 0);
+            c.request("GET", &url, "", 404).await;
+            drop(socket);
+            server.abort();
+            let empty = c.start(0).await;
+            assert_eq!(
+                c.commit(&empty, 200).await["edit_version"],
+                edit_version(b"")
+            );
+            assert_eq!(fs::metadata(c.root.join("out")).unwrap().len(), 0);
+        }
+
+        #[tokio::test]
+        async fn phase4c_11_capabilities_and_abort_all() {
+            let c = Client::new(default_opts());
+            let roots = c.request("GET", "/agent/v1/roots", "", 200).await;
+            assert_eq!(
+                roots["write_capabilities"],
+                json!({"max_inline_write_bytes":10485760,
+                "raw_upload_supported":true,"max_raw_chunk_bytes":16777216,"max_raw_file_bytes":1073741824,
+                "resumable_offset":true,"sha256_verify":true})
+            );
+            let url = c.start(5).await;
+            c.start(10).await;
+            assert_eq!(c.temps(), 2);
+            c.env.state.raw_uploads().abort_all();
+            assert_eq!(c.temps(), 0);
+            c.request("GET", &url, "", 404).await;
+        }
+
+        #[tokio::test]
+        async fn phase4c_12_inline_and_staged_share_destination_checks() {
+            let c = Client::new(default_opts());
+            let url = c.start(0).await;
+            let result = c
+                .request(
+                    "POST",
+                    "/agent/v1/write",
+                    r#"{"root":"fixture","path":"out","content":"inline"}"#,
+                    200,
+                )
+                .await;
+            assert_eq!(result["edit_version"], edit_version(b"inline"));
+            c.commit(&url, 409).await;
+            assert_eq!(fs::read(c.root.join("out")).unwrap(), b"inline");
+            assert_eq!(c.temps(), 0);
+        }
     }
 
     #[tokio::test]

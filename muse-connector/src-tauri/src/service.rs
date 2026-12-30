@@ -1042,6 +1042,7 @@ impl ServiceController {
             return Err(error);
         }
         let access = self.access.clone();
+        let uploads_api = self.api.clone();
         let exec = self.exec.clone();
         let agent_tasks = self.agent_tasks.clone();
         let logs = self.logs.clone();
@@ -1085,6 +1086,7 @@ impl ServiceController {
                 update,
                 global_exec,
                 move || {
+                    uploads_api.reconcile_uploads();
                     let result = if !enabled {
                         exec.abort_token(
                             &tid,
@@ -1170,6 +1172,7 @@ impl ServiceController {
             return Err(error);
         }
         let access = self.access.clone();
+        let uploads_api = self.api.clone();
         let exec = self.exec.clone();
         let agent_tasks = self.agent_tasks.clone();
         let api = self.api.clone();
@@ -1189,6 +1192,7 @@ impl ServiceController {
                     logs.protect_secret(secret);
                 },
                 move |new_rotation_epoch| {
+                    uploads_api.raw_uploads().abort_token(&tid);
                     exec.abort_token(
                         &tid,
                         &msg(
@@ -1250,6 +1254,7 @@ impl ServiceController {
     pub async fn revoke_agent_token(&self, id: &str) -> Result<(), String> {
         let _update = self.access_update.lock().await;
         let access = self.access.clone();
+        let uploads_api = self.api.clone();
         let exec = self.exec.clone();
         let agent_tasks = self.agent_tasks.clone();
         let logs = self.logs.clone();
@@ -1261,6 +1266,7 @@ impl ServiceController {
             let revoke_err_cb = revoke_err.clone();
             let agent_tasks_cb = agent_tasks.clone();
             let removed = access.revoke_agent_token_and_reconcile(&token_id, move || {
+                uploads_api.raw_uploads().abort_token(&tid);
                 exec.abort_token(
                     &tid,
                     &msg(
@@ -1349,6 +1355,7 @@ impl ServiceController {
     pub async fn revoke_all_agent_tokens(&self) -> Result<(), String> {
         let _update = self.access_update.lock().await;
         let access = self.access.clone();
+        let uploads_api = self.api.clone();
         let exec = self.exec.clone();
         let agent_tasks = self.agent_tasks.clone();
         let logs = self.logs.clone();
@@ -1357,6 +1364,7 @@ impl ServiceController {
                 Arc::new(std::sync::Mutex::new(None));
             let revoke_err_cb = revoke_err.clone();
             access.revoke_all_agent_tokens_and_reconcile(move || {
+                uploads_api.raw_uploads().abort_all();
                 exec.abort_all(&msg(
                     "Muse 专用令牌已全部撤销",
                     "All Muse tokens were revoked",
@@ -1712,9 +1720,13 @@ impl ServiceController {
         let next_disks = policy.disks.clone();
 
         let access = self.access.clone();
+        let uploads_api = self.api.clone();
         let exec = self.exec.clone();
         tokio::task::spawn_blocking(move || {
-            access.save_and_reconcile(policy, legacy_read_only, || exec.reconcile_access())
+            access.save_and_reconcile(policy, legacy_read_only, || {
+                uploads_api.reconcile_uploads();
+                exec.reconcile_access();
+            })
         })
         .await
         .map_err(|_| {
@@ -2438,6 +2450,7 @@ impl ServiceController {
                 if controller.exiting.load(Ordering::Relaxed) {
                     break;
                 }
+                controller.api.gc_uploads().await;
                 controller.supervise().await;
                 let retry = controller.runtime.lock().await.retries;
                 let base = controller
@@ -2678,6 +2691,7 @@ impl ServiceController {
             runtime.actual_port = listener.local_addr().map_err(|e| e.to_string())?.port();
             let (tx, rx) = watch::channel(false);
             let api = self.api.clone();
+            api.raw_uploads().resume();
             runtime.api_task = Some(tokio::spawn(async move {
                 api::serve_listener(api, listener, rx).await
             }));
@@ -2809,6 +2823,7 @@ impl ServiceController {
         }
     }
     async fn stop_api(&self, runtime: &mut Runtime) {
+        self.api.pause_uploads().await;
         self.schedules().connection(false);
         if let Some(tx) = runtime.shutdown.take() {
             let _ = tx.send(true);
@@ -2824,6 +2839,7 @@ impl ServiceController {
         }
     }
     async fn stop_locked(&self, runtime: &mut Runtime) -> Result<(), String> {
+        self.api.pause_uploads().await;
         self.schedules().connection(false);
         self.access.cancel_search();
         self.exec.abort_all(&msg(
@@ -5510,6 +5526,7 @@ impl ServiceController {
         token_id: &str,
         actor: &str,
     ) -> Result<bool, String> {
+        let uploads_api = self.api.clone();
         let exec = self.exec.clone();
         let agent_tasks = self.agent_tasks.clone();
         let tid = token_id.to_owned();
@@ -5520,6 +5537,7 @@ impl ServiceController {
         let changed = self
             .access
             .disable_agent_token_and_reconcile(token_id, move || {
+                uploads_api.raw_uploads().abort_token(&tid);
                 exec.abort_token(
                     &tid,
                     &msg(
@@ -5577,6 +5595,7 @@ impl ServiceController {
 
     pub async fn shutdown(&self) {
         self.exiting.store(true, Ordering::Release);
+        self.api.pause_uploads().await;
         self.schedules().set_lifecycle_offline(true);
         self.enqueue_hooks.cancel();
         self.enqueue_hooks.drain().await;
@@ -5616,6 +5635,7 @@ impl ServiceController {
     }
     pub async fn suspend_for_update(&self) -> Result<(), String> {
         self.maintenance.store(true, Ordering::Release);
+        self.api.pause_uploads().await;
         self.schedules().set_lifecycle_offline(true);
         self.exec.revoke_timed_grants(
             TimedRevokeTarget::All,
@@ -6102,6 +6122,196 @@ mod tests {
             home: std::env::temp_dir().join(format!("muse-service-{}", token::generate())),
             onboarding_qa: false,
         }
+    }
+
+    #[tokio::test]
+    async fn phase4c_07_11_controller_reclaims_staged_files() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::Request;
+        use tower::ServiceExt;
+        async fn send(
+            ctrl: &ServiceController,
+            key: &str,
+            method: &str,
+            url: &str,
+            data: &str,
+            code: u16,
+        ) -> Value {
+            let req = Request::builder()
+                .method(method)
+                .uri(url)
+                .header("authorization", format!("Bearer {key}"))
+                .header("content-type", "application/octet-stream")
+                .body(Body::from(data.to_owned()))
+                .unwrap();
+            let resp = api::router(ctrl.api.clone()).oneshot(req).await.unwrap();
+            let status = resp.status().as_u16();
+            let body: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 8192).await.unwrap()).unwrap();
+            assert_eq!(status, code, "{method} {url} {body}");
+            body
+        }
+
+        let mut p = profile();
+        p.onboarding_qa = true;
+        let root = p.home.join("files/work");
+        std::fs::create_dir_all(&root).unwrap();
+        let ctrl = ServiceController::open_inner(p.clone(), Some(0));
+        ctrl.save_file_access(AccessPolicy {
+            mode: ScopeMode::Folders,
+            roots: [("work".into(), root.clone())].into(),
+            read: GrantScope::Folders,
+            write: GrantScope::Folders,
+            search: GrantScope::Folders,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let base = "/agent/v1/write/uploads";
+        for action in [
+            "rotate",
+            "disable",
+            "narrow_roots",
+            "policy_read_only",
+            "emergency",
+            "revoke",
+            "all",
+            "pause",
+            "update",
+            "exit",
+        ] {
+            if action == "policy_read_only" || action == "emergency" {
+                ctrl.save_file_access(AccessPolicy {
+                    mode: ScopeMode::Folders,
+                    roots: [
+                        ("work".into(), root.clone()),
+                        ("other".into(), p.home.join("files/other")),
+                    ]
+                    .into_iter()
+                    .inspect(|(_, dir)| {
+                        let _ = std::fs::create_dir_all(dir);
+                    })
+                    .collect(),
+                    read: GrantScope::Folders,
+                    write: GrantScope::Folders,
+                    search: GrantScope::Folders,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            }
+            let issued = ctrl
+                .create_agent_token(AgentTokenDraft::default())
+                .await
+                .unwrap();
+            let key = &issued.secret;
+            let id = &issued.token.id;
+            if matches!(action, "pause" | "update" | "exit") {
+                ctrl.toggle(true).await.unwrap();
+            }
+            if action == "narrow_roots" {
+                let other = p.home.join("files/other");
+                std::fs::create_dir_all(&other).unwrap();
+                ctrl.save_file_access(AccessPolicy {
+                    mode: ScopeMode::Folders,
+                    roots: [("work".into(), root.clone()), ("other".into(), other)].into(),
+                    read: GrantScope::Folders,
+                    write: GrantScope::Folders,
+                    search: GrantScope::Folders,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            }
+            let data = send(
+                &ctrl,
+                key,
+                "POST",
+                base,
+                r#"{"root":"work","path":"out","total_bytes":1}"#,
+                201,
+            )
+            .await;
+            let url = format!("{base}/{}", data["upload_id"].as_str().unwrap());
+            send(&ctrl, key, "PUT", &format!("{url}?offset=0"), "a", 200).await;
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+            match action {
+                "rotate" => {
+                    let next = ctrl.rotate_agent_token(id).await.unwrap();
+                    send(&ctrl, &next.secret, "GET", &url, "", 404).await;
+                }
+                "disable" => {
+                    ctrl.update_agent_token(
+                        id,
+                        AgentTokenUpdate {
+                            enabled: false,
+                            scopes: Default::default(),
+                            note: String::new(),
+                            roots: None,
+                            agent_task_inbox_mode: Default::default(),
+                            agent_task_role: Default::default(),
+                            require_task_approval: false,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+                "narrow_roots" => {
+                    ctrl.update_agent_token(
+                        id,
+                        AgentTokenUpdate {
+                            enabled: true,
+                            scopes: Default::default(),
+                            note: String::new(),
+                            roots: Some(["other".into()].into()),
+                            agent_task_inbox_mode: Default::default(),
+                            agent_task_role: Default::default(),
+                            require_task_approval: false,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+                "policy_read_only" => {
+                    ctrl.save_file_access(AccessPolicy {
+                        mode: ScopeMode::Folders,
+                        roots: [("work".into(), root.clone())].into(),
+                        read: GrantScope::Folders,
+                        write: GrantScope::Off,
+                        search: GrantScope::Folders,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                }
+                "emergency" => {
+                    assert!(ctrl.disable_agent_token_emergency(id, "test").unwrap());
+                }
+                "revoke" => ctrl.revoke_agent_token(id).await.unwrap(),
+                "all" => ctrl.revoke_all_agent_tokens().await.unwrap(),
+                "pause" => {
+                    ctrl.toggle(false).await.unwrap();
+                }
+                "update" => {
+                    ctrl.suspend_for_update().await.unwrap();
+                    ctrl.resume_after_update_failure().await;
+                }
+                _ => ctrl.shutdown().await,
+            }
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "{action}");
+            let code = if matches!(
+                action,
+                "pause" | "update" | "exit" | "narrow_roots" | "policy_read_only"
+            ) {
+                404
+            } else {
+                401
+            };
+            send(&ctrl, key, "PUT", &format!("{url}?offset=1"), "", code).await;
+            send(&ctrl, key, "POST", &format!("{url}/commit"), "", code).await;
+        }
+        drop(ctrl);
+        let _ = std::fs::remove_dir_all(p.home);
     }
 
     mod phase4b {

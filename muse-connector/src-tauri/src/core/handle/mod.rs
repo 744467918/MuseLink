@@ -7,6 +7,44 @@ mod unix;
 #[cfg(unix)]
 pub(crate) use unix::*;
 
+use super::path_guard::Resolved;
+
+fn staged_target(target: &Resolved) -> Resolved {
+    Resolved {
+        root: target.root.clone(),
+        path: target.path.clone(),
+        requested_root: target.requested_root.clone(),
+        requested_relative: target.requested_relative.clone(),
+        reject_reparse: target.reject_reparse,
+    }
+}
+
+impl StagedWrite {
+    pub(crate) fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        use std::io::Write;
+        self.temp.as_mut().ok_or(Error::Changed)?.write_all(bytes)?;
+        Ok(())
+    }
+
+    pub(crate) fn abort(self) {
+        // Drop always owns cleanup, including early returns and unwinding.
+        drop(self);
+    }
+}
+
+pub(crate) fn write_with(
+    target: &Resolved,
+    write_body: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<(), Error> {
+    let staged = begin_staged_write(target)?;
+    // A callback may replace its &mut File. Retain the original for verification.
+    write_body(&mut staged.temp.as_ref().ok_or(Error::Changed)?.try_clone()?)?;
+    #[cfg(unix)]
+    return staged.commit_inner(false);
+    #[cfg(windows)]
+    staged.commit()
+}
+
 /// Transient in-memory directory identity used to deduplicate folder grants
 /// according to the host filesystem's actual object identity rather than path casing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

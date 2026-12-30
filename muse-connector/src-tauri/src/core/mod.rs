@@ -21,6 +21,7 @@ mod index_storage;
 pub(crate) mod job;
 pub(crate) mod mcp_server;
 pub mod path_guard;
+pub(crate) mod raw_uploads;
 pub(crate) mod remote_approval;
 pub(crate) mod remote_approval_api;
 pub(crate) mod sandbox;

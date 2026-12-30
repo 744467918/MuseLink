@@ -421,18 +421,21 @@ pub(crate) fn mkdir(target: &Resolved) -> Result<(), Error> {
 }
 
 pub(crate) fn write(target: &Resolved, bytes: &[u8]) -> Result<(), Error> {
-    write_with(target, |temp| temp.write_all(bytes))
+    super::write_with(target, |temp| temp.write_all(bytes))
 }
 
-pub(crate) fn write_with(
-    target: &Resolved,
-    write_body: impl FnOnce(&mut File) -> std::io::Result<()>,
-) -> Result<(), Error> {
-    let path = relative(target)?;
-    let name = path.file_name().ok_or(Error::IsDirectory)?;
-    let directories = ensure_directory(target, path.parent().ok_or(Error::Escape)?)?;
-    let directory = directories.last().unwrap();
-    let identity = || match open_relative(
+pub(crate) struct StagedWrite {
+    target: Resolved,
+    directories: Vec<File>,
+    name: OsString,
+    original: Option<(u64, u64)>,
+    temp_name: OsString,
+    pub(super) temp: Option<File>,
+    committed: bool,
+}
+
+fn destination(directory: &File, name: &OsStr) -> Result<Option<(u64, u64)>, Error> {
+    match open_relative(
         directory,
         name,
         FILE_READ_ATTRIBUTES,
@@ -443,48 +446,80 @@ pub(crate) fn write_with(
         Ok(file) => file_id(&file).map(Some),
         Err(Error::Missing) => Ok(None),
         Err(error) => Err(error),
-    };
-    let original = identity()?;
+    }
+}
 
-    let temp = (0..4)
-        .find_map(|_| {
-            let name = format!(".muse-{}.tmp", crate::core::token::generate());
-            match open_relative(
-                directory,
-                OsStr::new(&name),
-                GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
-                FILE_CREATE,
-                FILE_NON_DIRECTORY_FILE,
-                0,
-            ) {
-                Err(Error::Exists) => None,
-                result => Some(result),
-            }
-        })
-        .ok_or(Error::Changed)??;
-    let result: Result<_, Error> = (|| {
-        // Keep ownership of the original handle even if `write_body` replaces its `&mut File`.
-        write_body(&mut temp.try_clone()?)?;
-        temp.sync_all()?;
-        if identity().map_err(|_| Error::Changed)? != original {
+pub(crate) fn begin_staged_write(target: &Resolved) -> Result<StagedWrite, Error> {
+    let path = relative(target)?;
+    let name = path.file_name().ok_or(Error::IsDirectory)?;
+    let directories = ensure_directory(target, path.parent().ok_or(Error::Escape)?)?;
+    let directory = directories.last().ok_or(Error::Changed)?;
+    let original = destination(directory, name)?;
+    let (temp_name, temp) = private_temp(directory)?;
+    Ok(StagedWrite {
+        target: super::staged_target(target),
+        directories,
+        name: name.to_owned(),
+        original,
+        temp_name: temp_name.into(),
+        temp: Some(temp),
+        committed: false,
+    })
+}
+
+impl StagedWrite {
+    fn validate(&self, expected: Option<(u64, u64)>) -> Result<(), Error> {
+        // Every component is pinned without FILE_SHARE_DELETE. Re-walk without
+        // creating anything to detect a change above the authorized root too.
+        let mut current = open_root(&self.target, 0)?;
+        let parent = relative(&self.target)?.parent().ok_or(Error::Changed)?;
+        for component in parent.components() {
+            current = open_relative(
+                &current,
+                component.as_os_str(),
+                FILE_READ_ATTRIBUTES,
+                FILE_OPEN,
+                FILE_DIRECTORY_FILE,
+                SHARE_DIRECTORY,
+            )?;
+        }
+        if file_id(&current)? != file_id(self.directories.last().ok_or(Error::Changed)?)?
+            || destination(&current, &self.name)? != expected
+        {
             return Err(Error::Changed);
         }
-        rename(&temp, directory, name)?;
-        // Query `file_id` AFTER rename (while handle is still open) so FAT32/exFAT
-        // volumes that reassign `FileIndex` on rename match the live post-rename ID.
-        let id = file_id(&temp)?;
-        Ok(id)
-    })();
-    if result.is_err() {
-        // Never overwrite the original write/size/change error if cleanup also fails.
-        let _ = delete_on_close(&temp);
+        Ok(())
     }
-    let id = result?;
-    drop(temp);
-    if identity().map_err(|_| Error::Changed)? != Some(id) {
-        return Err(Error::Changed);
+
+    pub(crate) fn commit(mut self) -> Result<(), Error> {
+        let temp = self.temp.as_ref().ok_or(Error::Changed)?;
+        temp.sync_all()?;
+        let directory = self.directories.last().ok_or(Error::Changed)?;
+        // Attribute-only lookup does not require sharing the file's data.
+        if destination(directory, &self.temp_name).map_err(|_| Error::Changed)?
+            != Some(file_id(temp)?)
+        {
+            return Err(Error::Changed);
+        }
+        self.validate(self.original).map_err(|_| Error::Changed)?;
+        rename_inner(temp, directory, &self.name, self.original.is_some())?;
+        // Never disposition the destination on a post-rename verification error.
+        self.committed = true;
+        // FAT/exFAT can reassign FileIndex on rename. Query before closing.
+        let id = file_id(temp)?;
+        drop(self.temp.take());
+        self.validate(Some(id)).map_err(|_| Error::Changed)
     }
-    Ok(())
+}
+
+impl Drop for StagedWrite {
+    fn drop(&mut self) {
+        if !self.committed
+            && let Some(temp) = &self.temp
+        {
+            let _ = delete_on_close(temp);
+        }
+    }
 }
 
 /// Create an exclusive (`share_mode = 0`) temporary file inside a pinned directory handle.
@@ -509,6 +544,10 @@ pub(crate) fn private_temp(directory: &File) -> Result<(String, File), Error> {
 }
 
 pub(crate) fn rename(file: &File, directory: &File, name: &OsStr) -> Result<(), Error> {
+    rename_inner(file, directory, name, true)
+}
+
+fn rename_inner(file: &File, directory: &File, name: &OsStr, replace: bool) -> Result<(), Error> {
     let wide: Vec<u16> = name.encode_wide().collect();
     let name_size = size_of_val(wide.as_slice());
     let size = (offset_of!(FILE_RENAME_INFORMATION, FileName) + name_size)
@@ -518,7 +557,7 @@ pub(crate) fn rename(file: &File, directory: &File, name: &OsStr) -> Result<(), 
     let mut io_status = IO_STATUS_BLOCK::default();
     // The storage is aligned and large enough for both the fixed header and the complete name.
     let status = unsafe {
-        (*info).Anonymous.ReplaceIfExists = true;
+        (*info).Anonymous.ReplaceIfExists = replace;
         (*info).RootDirectory = raw(directory);
         (*info).FileNameLength = name_size as u32;
         let name_buffer = info
@@ -534,7 +573,10 @@ pub(crate) fn rename(file: &File, directory: &File, name: &OsStr) -> Result<(), 
             FileRenameInformation,
         )
     };
-    status_result(status)
+    match status_result(status) {
+        Err(Error::Exists) if !replace => Err(Error::Changed),
+        result => result,
+    }
 }
 
 pub(crate) fn delete_on_close(file: &File) -> Result<(), Error> {
