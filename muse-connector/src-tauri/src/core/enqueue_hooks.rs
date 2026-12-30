@@ -1189,16 +1189,49 @@ async fn command(
             )),
         );
     }
-    let Ok(mut child) = cmd.spawn() else {
-        return (
-            "failed",
-            Some(msg(
-                "无法启动本机程序",
-                "Failed to start local program",
-                "ローカルプログラムを起動できませんでした",
-                "로컬 프로그램을 시작할 수 없습니다",
-            )),
-        );
+    let mut child = {
+        #[cfg(unix)]
+        let spawned = {
+            let mut attempt = 0u8;
+            loop {
+                match cmd.spawn() {
+                    Ok(child) => break Ok(child),
+                    Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && attempt < 5 => {
+                        attempt += 1;
+                        if *cancel.borrow() {
+                            return ("cancelled", None);
+                        }
+                        if budget.test_deadline.is_some_and(|d| Instant::now() >= d) {
+                            return (
+                                "timed_out",
+                                Some(msg(
+                                    "手动测试在 10 秒内未退出",
+                                    "Manual test did not exit within 10s",
+                                    "手動テストが 10 秒以内に終了しませんでした",
+                                    "수동 테스트가 10초 이내에 종료되지 않았습니다",
+                                )),
+                            );
+                        }
+                        tokio::time::sleep(Duration::from_millis(25 * u64::from(attempt))).await;
+                    }
+                    Err(err) => break Err(err),
+                }
+            }
+        };
+        #[cfg(not(unix))]
+        let spawned = cmd.spawn();
+        let Ok(child) = spawned else {
+            return (
+                "failed",
+                Some(msg(
+                    "无法启动本机程序",
+                    "Failed to start local program",
+                    "ローカルプログラムを起動できませんでした",
+                    "로컬 프로그램을 시작할 수 없습니다",
+                )),
+            );
+        };
+        child
     };
     #[cfg(windows)]
     let Ok(_tree) = contain_and_resume(&child) else {

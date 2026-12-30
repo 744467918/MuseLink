@@ -6706,7 +6706,10 @@ mod tests {
 
         fn fixture(ctrl: &ServiceController) -> std::path::PathBuf {
             let exe = ctrl.profile.home.join("queue-fixture.exe");
-            std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+            let src = std::env::current_exe().unwrap();
+            if std::fs::hard_link(&src, &exe).is_err() {
+                std::fs::copy(&src, &exe).unwrap();
+            }
             exe
         }
 
@@ -7192,7 +7195,7 @@ mod tests {
             .await
             .unwrap();
             let run = ctrl.test_enqueue_hook("ehk_queue".into()).await.unwrap();
-            assert_eq!(run.status, "ok");
+            assert_eq!(run.status, "ok", "{run:?}");
             cleanup(ctrl).await;
         }
 
@@ -7210,7 +7213,7 @@ mod tests {
             cfg.rules.push(probe.rules.pop().unwrap());
             ctrl.save_enqueue_hooks_config(cfg).await.unwrap();
             let run = ctrl.test_enqueue_hook("ehk_queue".into()).await.unwrap();
-            assert_eq!(run.status, "ok");
+            assert_eq!(run.status, "ok", "{run:?}");
             silent(&listener).await;
             assert_eq!(recent(&ctrl), [run]);
 
