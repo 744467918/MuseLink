@@ -1058,10 +1058,17 @@ impl Engine {
                     if v.status != ScheduleRuleStatus::Enabled {
                         continue;
                     }
-                    if v.skip_next_start_ms.is_some_and(|start| start <= now) {
-                        v.skip_next_start_ms = None;
-                        v.rule_revision = v.rule_revision.saturating_add(1);
-                        changed = true;
+                    if let Some(skipped) = v.skip_next_start_ms {
+                        // A timezone change while offline can move the skipped start past
+                        // the old UTC deadline. Re-evaluate from the last recorded intent.
+                        let pending = skipped > now
+                            || v.pattern.next(v.updated_at_ms).is_some_and(|s| s > now);
+                        let next = pending.then(|| v.pattern.next(now)).flatten();
+                        if next != Some(skipped) {
+                            v.skip_next_start_ms = next;
+                            v.rule_revision = v.rule_revision.saturating_add(1);
+                            changed = true;
+                        }
                     }
                     if matches!(v.pattern,SchedulePattern::Once{start_at_ms,..} if start_at_ms<=now)
                     {
@@ -1365,21 +1372,39 @@ impl Engine {
         }
     }
 
-    fn sync_utc_offset(&mut self, now: i64, current_offset_sec: i32) {
+    fn sync_utc_offset(&mut self, rt: &ScheduledGrantRuntime, now: i64, current_offset_sec: i32) {
         if self.utc_offset_sec == current_offset_sec {
             return;
         }
         self.utc_offset_sec = current_offset_sec;
-        for r in &self.rules {
-            if r.view.status == ScheduleRuleStatus::Enabled
-                && matches!(r.view.pattern, SchedulePattern::Recurring { .. })
+        let mut rules = self.rules.clone();
+        let mut changed = false;
+        for r in &mut rules {
+            let v = &mut r.view;
+            if v.status != ScheduleRuleStatus::Enabled
+                || !matches!(v.pattern, SchedulePattern::Recurring { .. })
             {
-                if let Some(start) = r.view.pattern.next(now) {
-                    self.next.insert(r.view.id.clone(), start);
-                } else {
-                    self.next.remove(&r.view.id);
-                }
+                continue;
             }
+            let Some(start) = v.pattern.next(now) else {
+                self.next.remove(&v.id);
+                continue;
+            };
+            self.next.insert(v.id.clone(), start);
+            // Skip is a one-shot intent for the next local occurrence, not a UTC alarm.
+            if v.skip_next_start_ms.is_some_and(|old| old != start) {
+                v.skip_next_start_ms = Some(start);
+                v.updated_at_ms = now;
+                v.rule_revision = v.rule_revision.saturating_add(1);
+                if let Some(entry) = self.live_window_gen.get_mut(&v.id) {
+                    entry.1 = v.rule_revision;
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            // commit disables scheduling and revokes active grants on storage failure.
+            let _ = self.commit(rt, rules, false);
         }
     }
 
@@ -1387,7 +1412,7 @@ impl Engine {
         let elapsed = instant.saturating_duration_since(self.last.0).as_millis() as i64;
         let jumped = (now - self.last.1 - elapsed).abs() > SLEEP_JUMP_THRESHOLD_SECS * 1000;
         self.last = (instant, now);
-        self.sync_utc_offset(now, Local::now().offset().local_minus_utc());
+        self.sync_utc_offset(rt, now, Local::now().offset().local_minus_utc());
         rt.exec.prune_scheduled(instant, now);
         if !rt.exec.is_enabled() || rt.online_since.load(Ordering::Acquire) == i64::MAX {
             rt.exec.revoke_scheduled(None, false);
@@ -2785,6 +2810,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn phase5f_shifted_skip_survives_restart_and_prevents_full_activation() {
+        use chrono::Timelike;
+        for shift in [-3_600_000, 3_600_000] {
+            let f = Fixture::new();
+            let later = Local::now() + chrono::Duration::hours(6);
+            let pattern = recurring(
+                &[1, 2, 3, 4, 5, 6, 7],
+                (later.hour() * 60 + later.minute()) as u16,
+                600,
+            );
+            let view = f.add(Full, pattern).await;
+            let skipped = f.rt.skip_next(view.id.clone(), None).await.unwrap();
+            let mut store = f.store(0);
+            f.rt.request(move |e, rt| {
+                store.keys = e.store.keys.clone();
+                let now = now_ms();
+                let start = e.next[&view.id];
+                // Simulate the previous zone without changing process-wide TZ.
+                let old = start + shift;
+                e.next.insert(view.id.clone(), old);
+                let mut rules = e.rules.clone();
+                rules[0].view.skip_next_start_ms = Some(old);
+                e.commit(rt, rules, false)?;
+                e.utc_offset_sec += (shift / 1000) as i32;
+                e.tick(rt, now, Instant::now());
+                let v = &e.rules[0].view;
+                assert_eq!(v.skip_next_start_ms, Some(start));
+                assert_eq!(v.rule_revision, skipped.rule_revision + 1);
+                store.revision = e.store.revision;
+                let mut loaded = Engine::load(store, rt);
+                assert!(loaded.error.is_none());
+                assert_eq!(loaded.rules[0].view.skip_next_start_ms, Some(start));
+                assert_eq!(loaded.store.revision, e.store.revision);
+                let instant = Instant::now();
+                loaded.last = (instant, start);
+                loaded.tick(rt, start, instant);
+                let v = &loaded.rules[0].view;
+                assert_eq!(v.last_skipped_reason.as_deref(), Some("skip_next"));
+                assert_eq!(v.skip_next_start_ms, None);
+                assert_eq!(v.last_activated_at_ms, None);
+                assert!(loaded.next[&view.id] > start);
+                assert!(rt.exec.active_timed_grants().is_empty());
+                *e = loaded;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn phase5f_offline_shift_rebinds_skip_but_does_not_repeat_consumed_skip() {
+        use chrono::Timelike;
+        let f = Fixture::new();
+        let later = Local::now() + chrono::Duration::minutes(30);
+        let view = f
+            .add(
+                Full,
+                recurring(
+                    &[1, 2, 3, 4, 5, 6, 7],
+                    (later.hour() * 60 + later.minute()) as u16,
+                    600,
+                ),
+            )
+            .await;
+        let skipped = f.rt.skip_next(view.id.clone(), None).await.unwrap();
+        for expired in [false, true] {
+            let mut store = f.store(0);
+            let id = view.id.clone();
+            let next = skipped.skip_next_start_ms.unwrap();
+            f.rt.request(move |e, rt| {
+                let mut rules = e.rules.clone();
+                let v = &mut rules[0].view;
+                v.skip_next_start_ms = Some(next - 3_600_000);
+                v.updated_at_ms = next - if expired { DAY + 3_600_000 } else { 7_200_000 };
+                e.commit(rt, rules, false)?;
+                store.keys = e.store.keys.clone();
+                *e = Engine::load(store, rt);
+                assert!(e.error.is_none());
+                assert_eq!(e.next[&id], next);
+                assert_eq!(
+                    e.rules[0].view.skip_next_start_ms,
+                    (!expired).then_some(next)
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn phase5f_offset_change_rebinds_live_generation_and_fails_closed_on_store_error() {
+        let f = Fixture::new();
+        let view = f
+            .add(Full, recurring(&[1, 2, 3, 4, 5, 6, 7], 600, 600))
+            .await;
+        f.due(0, 0).await;
+        assert_eq!(f.rt.exec.active_timed_grants().len(), 1);
+        f.rt.skip_next(view.id.clone(), None).await.unwrap();
+        f.rt.request(move |e, rt| {
+            for corrupt in [false, true] {
+                let shifted = e.next[&view.id] + 3_600_000;
+                e.rules[0].view.skip_next_start_ms = Some(shifted);
+                e.next.insert(view.id.clone(), shifted);
+                if corrupt {
+                    fs::write(e.store.home.join(FILE), b"bad").unwrap();
+                }
+                e.utc_offset_sec += 3600;
+                e.tick(rt, now_ms(), Instant::now());
+                if !corrupt {
+                    assert_eq!(e.live_window_gen[&view.id].1, e.rules[0].view.rule_revision);
+                    assert_eq!(rt.exec.active_timed_grants().len(), 1);
+                }
+            }
+            assert!(e.error.is_some());
+            assert!(e.next.is_empty());
+            assert!(rt.exec.active_timed_grants().is_empty());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn runtime_utc_offset_change_recomputes_enabled_recurring_next() {
         let f = Fixture::new();
         let rec = f
@@ -2793,12 +2943,12 @@ mod tests {
         let one = f.add(Sandbox, once(now_ms() + 7_200_000, 1800)).await;
         let rec_id = rec.id.clone();
         let one_id = one.id.clone();
-        f.rt.request(move |e, _| {
+        f.rt.request(move |e, rt| {
             let now = now_ms();
             let one_before = *e.next.get(&one_id).unwrap();
             e.next.insert(rec_id.clone(), 0);
             let shifted = e.utc_offset_sec.wrapping_add(3600);
-            e.sync_utc_offset(now, shifted);
+            e.sync_utc_offset(rt, now, shifted);
             assert_eq!(e.utc_offset_sec, shifted);
             assert_eq!(e.next.get(&rec_id).copied(), rec.pattern.next(now));
             assert_eq!(e.next.get(&one_id).copied(), Some(one_before));

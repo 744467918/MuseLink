@@ -13,7 +13,7 @@ import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { extractTailscaleAuthUrl, needsTailscaleAclHelp, providerToolAvailable, publicAddress, readSetupVerification, saveSetupVerification, setupRootTarget, type SetupVerification } from "@/lib/setup-progress";
-import { accessPolicyKey, agentCredentialIssue, agentTrial, connectorBrief, hasFileGrant, tokenCapabilities } from "@/lib/agent-setup";
+import { accessPolicyKey, agentCredentialIssue, agentTrial, connectorBrief, defaultTokenScopes, hasFileGrant, tokenCapabilities, tokenTaskPermissions } from "@/lib/agent-setup";
 import { providerLabels, type BridgeModel, type IssuedAgentToken, type Snapshot } from "@/lib/use-bridge";
 import type { DeviceNameModel } from "@/lib/use-device-name";
 import { cn } from "@/lib/utils";
@@ -246,15 +246,7 @@ export default function SetupGuide({
   };
   const issueToken = () => {
     const issue = agentCredentialIssue(t);
-    const defaultScopes = {
-      search: !!policy && policy.search !== "off",
-      read: !!policy && policy.read !== "off",
-      write: !!policy && policy.write !== "off",
-      exec: snapshot.exec_enabled,
-    };
-    const scopes = defaultScopes.search || defaultScopes.read || defaultScopes.write || defaultScopes.exec
-      ? defaultScopes
-      : { search: true, read: true, write: false, exec: false };
+    const scopes = defaultTokenScopes(snapshot);
     confirm({
       title: issue.title,
       description: issue.description,
@@ -263,7 +255,15 @@ export default function SetupGuide({
         const result = await bridge.run<IssuedAgentToken>(
           issue.busy,
           "create_agent_token",
-          { draft: { note: firstTokenNote.trim(), scopes, roots: null } },
+          {
+            draft: {
+              note: firstTokenNote.trim(),
+              scopes,
+              agent_task_inbox_mode: "strict_approval",
+              ...tokenTaskPermissions(scopes),
+              roots: null,
+            },
+          },
           issue.done,
         );
         if (result.ok) {

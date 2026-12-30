@@ -57,6 +57,7 @@ pub struct ExecRequest {
     pub unsandboxed: bool,
     pub timeout_sec: Option<u64>,
     pub wait_ms: Option<u64>,
+    pub wait_for_approval: bool,
 }
 
 #[derive(Clone, Debug)]

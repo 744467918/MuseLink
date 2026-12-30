@@ -4,6 +4,7 @@ import { useState } from "react";
 import { flushSync } from "react-dom";
 import Tasks from "@/pages/tasks";
 import Connection from "@/pages/connection";
+import SetupGuide from "@/components/setup-guide";
 import ArchivedCollabDialog from "@/components/archived-collab-dialog";
 import Connect from "@/components/local-mcp-card";
 import Roots from "@/pages/roots";
@@ -248,6 +249,14 @@ window.renderQA = (patch) => {
         if (state.fail) return { ok: false, error: "save failed" };
         window.renderQA({ file_access: args.policy });
       }
+      if (command === "create_agent_token") {
+        return { ok: true, data: { token: { ...args.draft, id: "qa", token_hint: "qa" }, secret: "fixture" } };
+      }
+      if (command === "update_agent_token") {
+        const tokens = state.tokens.map(token => token.id === args.id ? { ...token, ...args.update } : token);
+        window.renderQA({ tokens });
+        return { ok: true, data: tokens.find(token => token.id === args.id) };
+      }
       if (command === "set_cli_models") {
         const models = { ...state.desktop.agent_task_cli_models };
         const efforts = { ...state.desktop.agent_task_cli_efforts };
@@ -391,6 +400,14 @@ window.renderQA = (patch) => {
           <div className="mx-auto max-w-3xl">
             <Connect bridge={bridge} snapshot={bridge.snapshot} confirm={() => {}} />
           </div>
+        ) : state.view === "setup-guide" ? (
+          <SetupGuide
+            snapshot={bridge.snapshot} bridge={bridge} deviceName={{ saved: "QA" }}
+            storageKey="qa" page="connection" expanded suspended={false} activation={1}
+            onExpand={() => {}} onCollapse={() => {}} onDismiss={() => {}} onNavigate={() => {}}
+            onHeightChange={() => {}} onProgressChange={() => {}} onTestPublicConnection={() => {}}
+            confirm={value => value.execute()}
+          />
         ) : state.view === "connection" ? (
           <Connection
             bridge={bridge}
@@ -406,7 +423,7 @@ window.renderQA = (patch) => {
             }}
             confirm={() => {}}
             guideVisible={false}
-            guiding
+            guiding={state.guiding ?? true}
             guideCanContinue={false}
             onDirtyChange={() => {}}
             onStartGuide={() => {}}

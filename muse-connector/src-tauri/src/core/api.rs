@@ -2262,23 +2262,31 @@ async fn agent_exec_submit(State(state): State<ApiState>, request: Request) -> R
     };
     let client = client_of(&parts);
     let wait_ms = exec_req.wait_ms;
-    let submitted_job: Arc<std::sync::Mutex<Option<(String, String)>>> =
+    let wait_for_approval = exec_req.wait_for_approval;
+    let submitted_job: Arc<std::sync::Mutex<Option<(String, String, ExecJobStatus)>>> =
         Arc::new(std::sync::Mutex::new(None));
     let submitted_job_sink = submitted_job.clone();
     let exec_for_wait = exec.clone();
+    let submit_parts = parts.clone();
+    let submit_state = state.clone();
     let mut response = blocking_response(state.inner.file_jobs.clone(), move || {
-        let _guard = state.access_guard();
-        let Some(principal) = state.agent_principal(auth_header(&parts)) else {
-            return unauthorized_response(&state, &parts);
+        let _guard = submit_state.access_guard();
+        let Some(principal) = submit_state.agent_principal(auth_header(&submit_parts)) else {
+            return unauthorized_response(&submit_state, &submit_parts);
         };
         let Some(guard) = _guard else {
             return json_resp(403, &json!({"error":"command execution unavailable"}));
         };
         match exec.submit(&principal, exec_req, guard, &client) {
             Ok((code, view)) => {
-                if view.status == ExecJobStatus::Running && wait_ms != Some(0) {
+                let should_wait = match view.status {
+                    ExecJobStatus::Running => wait_ms != Some(0),
+                    ExecJobStatus::AwaitingApproval => wait_for_approval && wait_ms != Some(0),
+                    _ => false,
+                };
+                if should_wait {
                     *submitted_job_sink.lock().unwrap() =
-                        Some((principal.token_id.clone(), view.job_id.clone()));
+                        Some((principal.token_id.clone(), view.job_id.clone(), view.status));
                 }
                 let mut response = json_resp(code, &view);
                 response.headers_mut().insert(
@@ -2288,8 +2296,8 @@ async fn agent_exec_submit(State(state): State<ApiState>, request: Request) -> R
                 response
             }
             Err(ExecSubmitError::Disabled) => respond(
-                &state,
-                &parts,
+                &submit_state,
+                &submit_parts,
                 403,
                 json!({"error": "exec_disabled", "message": "command execution is disabled"}),
                 true,
@@ -2298,8 +2306,8 @@ async fn agent_exec_submit(State(state): State<ApiState>, request: Request) -> R
                 None,
             ),
             Err(ExecSubmitError::Forbidden(message)) => respond(
-                &state,
-                &parts,
+                &submit_state,
+                &submit_parts,
                 403,
                 json!({"error": message}),
                 true,
@@ -2308,8 +2316,8 @@ async fn agent_exec_submit(State(state): State<ApiState>, request: Request) -> R
                 None,
             ),
             Err(ExecSubmitError::Invalid(message)) => respond(
-                &state,
-                &parts,
+                &submit_state,
+                &submit_parts,
                 400,
                 json!({"error": message}),
                 true,
@@ -2318,8 +2326,8 @@ async fn agent_exec_submit(State(state): State<ApiState>, request: Request) -> R
                 None,
             ),
             Err(ExecSubmitError::Busy) => respond(
-                &state,
-                &parts,
+                &submit_state,
+                &submit_parts,
                 429,
                 json!({"error": "too many commands running; retry shortly"}),
                 true,
@@ -2328,8 +2336,8 @@ async fn agent_exec_submit(State(state): State<ApiState>, request: Request) -> R
                 None,
             ),
             Err(ExecSubmitError::TooManyPendingApprovals) => respond(
-                &state,
-                &parts,
+                &submit_state,
+                &submit_parts,
                 429,
                 json!({"error": "too many pending approvals; wait for approval or expiry"}),
                 true,
@@ -2340,22 +2348,56 @@ async fn agent_exec_submit(State(state): State<ApiState>, request: Request) -> R
         }
     })
     .await;
-    // The submit short-wait runs here, after the file_jobs permit has been
-    // released, so a waiting submit no longer queues /read, /write, and
-    // /list behind it. The response contract is unchanged: the waited-for
-    // view replaces the immediate one under the same status-code rule.
+    // The submit wait runs here, after the file_jobs permit has been released,
+    // so a waiting submit never queues /read, /write, or /list behind it.
     let submitted = submitted_job.lock().unwrap().take();
-    if let Some((token_id, job_id)) = submitted {
-        let waited = tokio::task::spawn_blocking(move || {
-            exec_for_wait.wait_for_job(&token_id, &job_id, wait_ms);
-            exec_for_wait.get_job_for(&token_id, &job_id)
-        })
-        .await
-        .ok()
-        .flatten();
-        if let Some(view) = waited {
-            let code = if view.status.is_terminal() { 200 } else { 202 };
-            response = exec_no_store_response(code, &view);
+    if let Some((token_id, job_id, initial_status)) = submitted {
+        if initial_status == ExecJobStatus::Running && !wait_for_approval {
+            let waited = tokio::task::spawn_blocking(move || {
+                exec_for_wait.wait_for_job(&token_id, &job_id, wait_ms);
+                exec_for_wait.get_job_for(&token_id, &job_id)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(view) = waited {
+                let code = if view.status.is_terminal() { 200 } else { 202 };
+                response = exec_no_store_response(code, &view);
+            }
+        } else if wait_for_approval {
+            let capped_ms = wait_ms.unwrap_or(20_000).min(MAX_STATUS_WAIT_MS);
+            if capped_ms > 0
+                && let Some((view, rx, expires)) =
+                    exec_for_wait.subscribe_job_for(&token_id, &job_id)
+            {
+                match wait_exec_job_view(
+                    &state,
+                    &parts,
+                    &exec_for_wait,
+                    &token_id,
+                    &job_id,
+                    view,
+                    rx,
+                    expires,
+                    capped_ms,
+                )
+                .await
+                {
+                    Ok(waited_view) => {
+                        let code = if waited_view.status.is_terminal() {
+                            200
+                        } else {
+                            202
+                        };
+                        response = exec_no_store_response(code, &waited_view);
+                    }
+                    Err(err_resp) => {
+                        if err_resp.status() == StatusCode::UNAUTHORIZED {
+                            response = *err_resp;
+                        }
+                    }
+                }
+            }
         }
     }
     response
@@ -2368,6 +2410,86 @@ fn exec_no_store_response(code: u16, view: &impl Serialize) -> Response {
         header::HeaderValue::from_static("no-store"),
     );
     response
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_exec_job_view(
+    state: &ApiState,
+    parts: &axum::http::request::Parts,
+    exec: &Arc<ExecRuntime>,
+    token_id: &str,
+    job_id: &str,
+    mut current_view: crate::core::exec_runtime::ExecJobView,
+    mut rx: tokio::sync::watch::Receiver<u64>,
+    mut current_expires: Option<Instant>,
+    wait_ms: u64,
+) -> Result<crate::core::exec_runtime::ExecJobView, Box<Response>> {
+    if wait_ms == 0 || current_view.status.is_terminal() {
+        return Ok(current_view);
+    }
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+    loop {
+        let now_tokio = tokio::time::Instant::now();
+        if now_tokio >= deadline {
+            break;
+        }
+        let step_deadline = if current_view.status == ExecJobStatus::AwaitingApproval {
+            if let Some(exp) = current_expires {
+                let remaining = exp.saturating_duration_since(Instant::now());
+                deadline.min(now_tokio + remaining + std::time::Duration::from_millis(15))
+            } else {
+                deadline
+            }
+        } else {
+            deadline
+        };
+
+        let waited = tokio::time::timeout_at(step_deadline, rx.changed()).await;
+
+        if !state.check_auth_readonly(auth_header(parts)) {
+            let state = state.clone();
+            let parts = parts.clone();
+            return Err(Box::new(
+                blocking_response(state.inner.control_jobs.clone(), move || {
+                    unauthorized_response(&state, &parts)
+                })
+                .await,
+            ));
+        }
+
+        let Some((next_view, next_expires)) = exec.get_job_with_expiry_for(token_id, job_id) else {
+            let state = state.clone();
+            let parts = parts.clone();
+            return Err(Box::new(
+                blocking_response(state.inner.control_jobs.clone(), move || {
+                    respond(
+                        &state,
+                        &parts,
+                        404,
+                        json!({"error": "job not found"}),
+                        true,
+                        None,
+                        None,
+                        None,
+                    )
+                })
+                .await,
+            ));
+        };
+        current_view = next_view;
+        current_expires = next_expires;
+
+        if current_view.status.is_terminal() {
+            break;
+        }
+        match waited {
+            Ok(Ok(())) => continue,
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+
+    Ok(current_view)
 }
 
 async fn agent_exec_status(
@@ -2433,72 +2555,27 @@ async fn agent_exec_status(
         ))
     });
 
-    let (exec, token_id, mut current_view, mut rx, mut current_expires) = match initial {
+    let (exec, token_id, current_view, rx, current_expires) = match initial {
         Ok(sub) => sub,
         Err(response) => return response,
     };
 
-    if wait_ms == 0 || current_view.status.is_terminal() {
-        return exec_no_store_response(200, &current_view);
+    match wait_exec_job_view(
+        &state,
+        &parts,
+        &exec,
+        &token_id,
+        &job_id,
+        current_view,
+        rx,
+        current_expires,
+        wait_ms,
+    )
+    .await
+    {
+        Ok(view) => exec_no_store_response(200, &view),
+        Err(response) => *response,
     }
-
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
-    loop {
-        let now_tokio = tokio::time::Instant::now();
-        if now_tokio >= deadline {
-            break;
-        }
-        let step_deadline = if current_view.status == ExecJobStatus::AwaitingApproval {
-            if let Some(exp) = current_expires {
-                let remaining = exp.saturating_duration_since(Instant::now());
-                deadline.min(now_tokio + remaining + std::time::Duration::from_millis(15))
-            } else {
-                deadline
-            }
-        } else {
-            deadline
-        };
-
-        let waited = tokio::time::timeout_at(step_deadline, rx.changed()).await;
-
-        if !state.check_auth_readonly(auth_header(&parts)) {
-            let state = state.clone();
-            return blocking_response(state.inner.control_jobs.clone(), move || {
-                unauthorized_response(&state, &parts)
-            })
-            .await;
-        }
-
-        let Some((next_view, next_expires)) = exec.get_job_with_expiry_for(&token_id, &job_id)
-        else {
-            let state = state.clone();
-            return blocking_response(state.inner.control_jobs.clone(), move || {
-                respond(
-                    &state,
-                    &parts,
-                    404,
-                    json!({"error": "job not found"}),
-                    true,
-                    None,
-                    None,
-                    None,
-                )
-            })
-            .await;
-        };
-        current_view = next_view;
-        current_expires = next_expires;
-
-        if current_view.status.is_terminal() {
-            break;
-        }
-        match waited {
-            Ok(Ok(())) => continue,
-            Ok(Err(_)) | Err(_) => break,
-        }
-    }
-
-    exec_no_store_response(200, &current_view)
 }
 
 async fn agent_exec_cancel(
@@ -6260,6 +6337,71 @@ mod tests {
                 .unwrap();
                 (socket, server)
             }
+        }
+
+        #[tokio::test]
+        async fn phase5f_parallel_raw_uploads_at_chunk_and_session_limits() {
+            let c = Client::new(default_opts());
+            let chunk = raw::DEFAULT_RAW_WRITE_CHUNK_BYTES;
+            // Opt in to actual 2 GiB disk pressure without imposing it on every CI run.
+            let stress = std::env::var("MUSE_CONNECTOR_RAW_UPLOAD_STRESS").as_deref() == Ok("1");
+            let sizes = if stress {
+                let max = raw::DEFAULT_RAW_WRITE_MAX_FILE_BYTES;
+                [max, max / 2, max / 4, max / 4]
+            } else {
+                [chunk; 4]
+            };
+            c.init(
+                "oversize",
+                raw::DEFAULT_RAW_WRITE_MAX_FILE_BYTES + 1,
+                json!({}),
+                413,
+            )
+            .await;
+            let mut urls = Vec::new();
+            for (i, &size) in sizes.iter().enumerate() {
+                if stress && i == 3 {
+                    c.init("overquota", size + 1, json!({}), 507).await;
+                }
+                urls.push(c.init(&format!("out{i}"), size, json!({}), 201).await);
+            }
+            c.init("excess", chunk, json!({}), 429).await;
+            let upload = |i: usize| {
+                let url = &urls[i];
+                let c = &c;
+                async move {
+                    use sha2::{Digest, Sha256};
+                    let mut hash = Sha256::new();
+                    for offset in (0..sizes[i]).step_by(chunk as usize) {
+                        let bytes =
+                            vec![(i * 64 + (offset / chunk) as usize) as u8; chunk as usize];
+                        hash.update(&bytes);
+                        let uri = format!("{url}?offset={offset}");
+                        let result = c.request("PUT", &uri, bytes, 200).await;
+                        assert_eq!(result["received_bytes"], offset + chunk);
+                    }
+                    format!("{:x}", hash.finalize())
+                }
+            };
+            let (first, second, third, fourth) =
+                tokio::join!(upload(0), upload(1), upload(2), upload(3));
+            // All files remain staged until every upload reaches its full size.
+            assert_eq!(c.temps(), 4);
+            for (i, digest) in [first, second, third, fourth].iter().enumerate() {
+                let body = json!({"expected_sha256":digest}).to_string();
+                let result = c
+                    .request("POST", &format!("{}/commit", urls[i]), body, 200)
+                    .await;
+                assert_eq!(result["sha256"], *digest);
+                let mut saved = fs::File::open(c.root.join(format!("out{i}"))).unwrap();
+                let mut hash = sha2::Sha256::default();
+                assert_eq!(std::io::copy(&mut saved, &mut hash).unwrap(), sizes[i]);
+                assert_eq!(format!("{:x}", sha2::Digest::finalize(hash)), *digest);
+            }
+            assert_eq!(c.temps(), 0);
+            let next = c.start(1).await;
+            c.request("DELETE", &next, "", 200).await;
+            assert_eq!(c.temps(), 0);
         }
 
         #[tokio::test]

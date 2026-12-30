@@ -9611,7 +9611,205 @@ mod tests {
         let submit: Value = resp.json().await.unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert_eq!(submit["status"], "awaiting_approval");
+        assert_eq!(
+            submit["poll_url"].as_str(),
+            Some(
+                format!(
+                    "/agent/v1/exec/{}?wait_ms=20000",
+                    submit["job_id"].as_str().unwrap()
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(submit["next_action"], "poll_until_terminal");
         assert_eq!(controller.snapshot().pending_approvals.len(), 1);
+        drop(controller);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn agent_exec_submit_wait_for_approval_and_dedup_end_to_end() {
+        let (shell_mode, ok_cmd, deny_cmd, revoke_cmd) = if cfg!(windows) {
+            (
+                "cmd",
+                "echo approve-wait-ok",
+                "echo approve-wait-deny",
+                "echo approve-wait-revoke",
+            )
+        } else {
+            (
+                "sh",
+                "echo approve-wait-ok",
+                "echo approve-wait-deny",
+                "echo approve-wait-revoke",
+            )
+        };
+        let profile = profile();
+        let home = profile.home.clone();
+        profile.initialize_development().unwrap();
+        let project = home.join("files/demo-wait-approval");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let controller = Arc::new(ServiceController::open_inner(profile.clone(), Some(0)));
+        controller
+            .save_file_access(AccessPolicy {
+                mode: ScopeMode::Folders,
+                roots: [("work".into(), home.join("files"))].into(),
+                search: GrantScope::Folders,
+                read: GrantScope::Folders,
+                write: GrantScope::Folders,
+                ..AccessPolicy::default()
+            })
+            .await
+            .unwrap();
+        let issued = controller
+            .create_agent_token(AgentTokenDraft::default())
+            .await
+            .unwrap();
+        let agent_key = issued.secret.clone();
+        let token_id = issued.token.id.clone();
+        controller.set_exec_enabled(true).await.unwrap();
+        let port = controller.toggle(true).await.unwrap().api_port;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+
+        // 1. Short wait_for_approval timeout returns 202 with poll_url/next_action, and identical retry deduplicates.
+        let r1 = client
+            .post(format!("{origin}/agent/v1/exec"))
+            .bearer_auth(&agent_key)
+            .json(&json!({
+                "root": "work",
+                "cwd": "demo-wait-approval",
+                "mode": shell_mode,
+                "command": ok_cmd,
+                "wait_for_approval": true,
+                "wait_ms": 150
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status().as_u16(), 202);
+        let j1: Value = r1.json().await.unwrap();
+        assert_eq!(j1["status"], "awaiting_approval");
+        let job_id = j1["job_id"].as_str().unwrap().to_owned();
+        let approval_id = j1["approval"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            j1["poll_url"].as_str(),
+            Some(format!("/agent/v1/exec/{job_id}?wait_ms=20000").as_str())
+        );
+        assert_eq!(j1["next_action"], "poll_until_terminal");
+
+        // 2. Resubmitting the identical command with wait_for_approval reuses the same approval and completes inline once approved.
+        let ctrl_approve = controller.clone();
+        let approval_to_allow = approval_id.clone();
+        let approver = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            assert!(
+                ctrl_approve
+                    .exec
+                    .resolve_approval(&approval_to_allow, ApprovalDecision::AllowOnce)
+                    .unwrap()
+            );
+        });
+        let r2 = client
+            .post(format!("{origin}/agent/v1/exec"))
+            .bearer_auth(&agent_key)
+            .json(&json!({
+                "root": "work",
+                "cwd": "demo-wait-approval",
+                "mode": shell_mode,
+                "command": ok_cmd,
+                "wait_for_approval": true,
+                "wait_ms": 15000
+            }))
+            .send()
+            .await
+            .unwrap();
+        approver.await.unwrap();
+        assert_eq!(r2.status().as_u16(), 200);
+        let j2: Value = r2.json().await.unwrap();
+        assert_eq!(j2["job_id"], job_id);
+        assert_eq!(j2["status"], "completed");
+        assert!(
+            j2["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .contains("approve-wait-ok")
+        );
+        assert!(j2.get("poll_url").is_none());
+        assert!(j2.get("next_action").is_none());
+        assert!(controller.snapshot().pending_approvals.is_empty());
+
+        // 3. Denying during wait_for_approval returns 200 terminal denied promptly.
+        let ctrl_deny = controller.clone();
+        let denier = tokio::spawn(async move {
+            for _ in 0..40 {
+                if let Some(p) = ctrl_deny.snapshot().pending_approvals.into_iter().next() {
+                    let _ = ctrl_deny
+                        .exec
+                        .resolve_approval(&p.id, ApprovalDecision::Deny);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+        let r3 = client
+            .post(format!("{origin}/agent/v1/exec"))
+            .bearer_auth(&agent_key)
+            .json(&json!({
+                "root": "work",
+                "cwd": "demo-wait-approval",
+                "mode": shell_mode,
+                "command": deny_cmd,
+                "wait_for_approval": true,
+                "wait_ms": 10000
+            }))
+            .send()
+            .await
+            .unwrap();
+        denier.await.unwrap();
+        assert_eq!(r3.status().as_u16(), 200);
+        let j3: Value = r3.json().await.unwrap();
+        assert_eq!(j3["status"], "denied");
+        assert!(j3.get("poll_url").is_none());
+
+        // 4. Disabling the token while waiting for approval rejects with 401.
+        let ctrl_revoke = controller.clone();
+        let tid = token_id.clone();
+        let revoker = tokio::spawn(async move {
+            for _ in 0..40 {
+                if !ctrl_revoke.snapshot().pending_approvals.is_empty() {
+                    let _ = ctrl_revoke.disable_agent_token_emergency(&tid, "test");
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+        let r4 = client
+            .post(format!("{origin}/agent/v1/exec"))
+            .bearer_auth(&agent_key)
+            .json(&json!({
+                "root": "work",
+                "cwd": "demo-wait-approval",
+                "mode": shell_mode,
+                "command": revoke_cmd,
+                "wait_for_approval": true,
+                "wait_ms": 10000
+            }))
+            .send()
+            .await
+            .unwrap();
+        revoker.await.unwrap();
+        assert_eq!(r4.status().as_u16(), 401);
+
+        controller.shutdown().await;
         drop(controller);
         std::fs::remove_dir_all(home).unwrap();
     }
@@ -9648,7 +9846,7 @@ mod tests {
             .unwrap();
         let principal = controller.access.principal_by_id(&issued.token.id).unwrap();
         controller.set_exec_enabled(true).await.unwrap();
-        let submit = |alias: &str| {
+        let submit = |alias: &str, cmd: &str| {
             controller
                 .exec
                 .submit(
@@ -9656,7 +9854,7 @@ mod tests {
                     ExecRequest {
                         root: alias.into(),
                         mode: shell_mode,
-                        command: Some(sleep_cmd.into()),
+                        command: Some(cmd.into()),
                         ..Default::default()
                     },
                     controller.access.legacy_requests.read().unwrap(),
@@ -9665,9 +9863,14 @@ mod tests {
                 .unwrap()
                 .1
         };
-        let pending = submit("a");
-        let running = submit("a");
-        let other = submit("b");
+        let sleep_cmd_2 = if cfg!(windows) {
+            "ping -n 31 127.0.0.1"
+        } else {
+            "sleep 31"
+        };
+        let pending = submit("a", sleep_cmd);
+        let running = submit("a", sleep_cmd_2);
+        let other = submit("b", sleep_cmd);
         let approval = pending.approval.unwrap().id;
         controller
             .resolve_exec_approval(

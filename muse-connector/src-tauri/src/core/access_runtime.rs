@@ -4831,6 +4831,7 @@ mod tests {
             command: None,
             timeout_sec: None,
             wait_ms: Some(0),
+            wait_for_approval: false,
             unsandboxed: false,
             reason: None,
         };
@@ -4966,6 +4967,7 @@ mod tests {
                 command: None,
                 timeout_sec: None,
                 wait_ms: Some(0),
+                wait_for_approval: false,
                 unsandboxed: false,
                 reason: None,
             },
@@ -4991,6 +4993,7 @@ mod tests {
                 command: None,
                 timeout_sec: None,
                 wait_ms: Some(0),
+                wait_for_approval: false,
                 unsandboxed: false,
                 reason: None,
             },

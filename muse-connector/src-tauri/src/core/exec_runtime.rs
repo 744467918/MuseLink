@@ -241,6 +241,10 @@ pub struct ExecJobView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub poll_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub approval: Option<ExecApprovalHint>,
 }
 
@@ -419,6 +423,13 @@ impl JobRecord {
             ExecJobStatus::Running => Some(1_500),
             _ => None,
         };
+        let (poll_url, next_action) = match self.status {
+            ExecJobStatus::AwaitingApproval | ExecJobStatus::Running => (
+                Some(format!("/agent/v1/exec/{}?wait_ms=20000", self.id)),
+                Some("poll_until_terminal"),
+            ),
+            _ => (None, None),
+        };
         let sandbox_hint = detect_sandbox_subprocess_hint(
             self.sandboxed,
             self.status,
@@ -439,6 +450,8 @@ impl JobRecord {
             error: self.error.clone(),
             sandbox_hint,
             retry_after_ms,
+            poll_url,
+            next_action,
             approval,
         }
     }
@@ -2486,6 +2499,50 @@ impl ExecRuntime {
 
         let (approval_source, auto_actor) = match auto_decision {
             AutoDecision::NeedsApproval => {
+                if let Some(existing_view) = state.approvals.values().find_map(|pending| {
+                    if pending.token_id == principal.token_id
+                        && pending.workspace_key == workspace_key
+                        && pending.expires_at > now
+                        && pending.validated.root == validated.root
+                        && pending.validated.cwd_rel == validated.cwd_rel
+                        && pending.validated.mode == validated.mode
+                        && pending.validated.program == validated.program
+                        && pending.validated.args == validated.args
+                        && pending.validated.command == validated.command
+                        && pending.validated.unsandboxed == validated.unsandboxed
+                        && pending.validated.timeout_sec == validated.timeout_sec
+                    {
+                        state
+                            .jobs
+                            .get(&pending.view.job_id)
+                            .filter(|job| {
+                                job.status == ExecJobStatus::AwaitingApproval
+                                    && job.approval_deadline().is_some_and(|exp| exp > now)
+                            })
+                            .map(JobRecord::view)
+                    } else {
+                        None
+                    }
+                }) {
+                    let audit_root = validated.root.clone();
+                    let audit_cwd = validated.cwd_rel.clone();
+                    drop(state);
+                    self.audit_exec(
+                        client,
+                        "/agent/v1/exec",
+                        &audit_root,
+                        &audit_cwd,
+                        &format!(
+                            "awaiting_approval_dedup ({}): {}",
+                            existing_view.job_id, verdict.display_command
+                        ),
+                        202,
+                        Some(&principal.token_id),
+                        Some(&token_label),
+                        None,
+                    );
+                    return Ok((202, existing_view));
+                }
                 let approval_id = format!("apr_{}", &token::generate()[..20]);
                 let ttl = self.approval_ttl();
                 let expires_at = now + ttl;
@@ -2694,6 +2751,8 @@ impl ExecRuntime {
                         .then(|| "job finished and was evicted from retention buffer".into()),
                     sandbox_hint: None,
                     retry_after_ms: None,
+                    poll_url: None,
+                    next_action: None,
                     approval: None,
                 }
             });
@@ -3845,6 +3904,7 @@ mod tests {
                         args: Vec::new(),
                         timeout_sec: None,
                         wait_ms: None,
+                        wait_for_approval: false,
                         unsandboxed: false,
                         reason: None,
                     })
@@ -4145,6 +4205,7 @@ mod tests {
                     args: Vec::new(),
                     timeout_sec: None,
                     wait_ms: Some(0),
+                    wait_for_approval: false,
                     unsandboxed: false,
                     reason: None,
                 },
@@ -4262,6 +4323,7 @@ mod tests {
                     args: Vec::new(),
                     timeout_sec: None,
                     wait_ms: Some(0),
+                    wait_for_approval: false,
                     unsandboxed: false,
                     reason: None,
                 },
@@ -4423,5 +4485,148 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn awaiting_approval_dedup_reuses_identical_pending_per_token_only() {
+        let home = std::env::temp_dir().join(format!(
+            "muse-exec-dedup-{}",
+            crate::core::token::generate()
+        ));
+        let work = home.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let profile = RuntimeProfile {
+            kind: ProfileKind::Development,
+            home: home.clone(),
+            onboarding_qa: false,
+        };
+        let (access, err) = AccessRuntime::open(&profile);
+        assert!(err.is_none());
+        let mut policy = crate::core::access::AccessPolicy {
+            mode: crate::core::access::ScopeMode::Folders,
+            search: crate::core::access::GrantScope::Folders,
+            read: crate::core::access::GrantScope::Folders,
+            write: crate::core::access::GrantScope::Folders,
+            ..Default::default()
+        };
+        policy.roots.insert("work".into(), work);
+        access.save_and_reconcile(policy, true, || {}).unwrap();
+
+        let exec = ExecRuntime::new(&home, true, access.clone());
+        let create_principal = |note: &str| {
+            let created = access
+                .create_agent_token(
+                    crate::core::agent_tokens::AgentTokenDraft {
+                        note: note.into(),
+                        scopes: crate::core::agent_tokens::AgentTokenScopes {
+                            read: true,
+                            write: true,
+                            search: true,
+                            exec: true,
+                            agent_tasks: false,
+                        },
+                        roots: None,
+                        agent_task_inbox_mode: Default::default(),
+                        ..Default::default()
+                    },
+                    true,
+                    |_| {},
+                )
+                .unwrap();
+            access.principal_by_id(&created.token.id).unwrap()
+        };
+        let shell_mode = if cfg!(windows) {
+            ExecMode::Cmd
+        } else {
+            ExecMode::Sh
+        };
+        let tok_a = create_principal("tok_a");
+        let tok_b = create_principal("tok_b");
+        let req = |cmd: &str, timeout: Option<u64>| ExecRequest {
+            root: "work".into(),
+            cwd: None,
+            mode: shell_mode,
+            command: Some(cmd.into()),
+            timeout_sec: timeout,
+            ..Default::default()
+        };
+
+        let (code1, view1) = exec
+            .submit(
+                &tok_a,
+                req("echo dedup-test", None),
+                access.legacy_requests.read().unwrap(),
+                "test",
+            )
+            .unwrap();
+        assert_eq!(code1, 202);
+        assert_eq!(view1.status, ExecJobStatus::AwaitingApproval);
+        assert_eq!(
+            view1.poll_url.as_deref(),
+            Some(format!("/agent/v1/exec/{}?wait_ms=20000", view1.job_id).as_str())
+        );
+        assert_eq!(view1.next_action, Some("poll_until_terminal"));
+        let apr1 = view1.approval.as_ref().unwrap().id.clone();
+
+        // Identical resubmission by the same token reuses the pending job & approval without creating a second prompt.
+        let (code2, view2) = exec
+            .submit(
+                &tok_a,
+                req("echo dedup-test", None),
+                access.legacy_requests.read().unwrap(),
+                "test",
+            )
+            .unwrap();
+        assert_eq!(code2, 202);
+        assert_eq!(view2.job_id, view1.job_id);
+        assert_eq!(view2.approval.as_ref().unwrap().id, apr1);
+        assert_eq!(exec.pending_approvals().len(), 1);
+
+        // Different timeout or command does not deduplicate.
+        let (_, view_diff) = exec
+            .submit(
+                &tok_a,
+                req("echo dedup-test", Some(120)),
+                access.legacy_requests.read().unwrap(),
+                "test",
+            )
+            .unwrap();
+        assert_ne!(view_diff.job_id, view1.job_id);
+        assert_eq!(exec.pending_approvals().len(), 2);
+
+        // Another token submitting the exact same command gets its own isolated approval.
+        let (_, view_b) = exec
+            .submit(
+                &tok_b,
+                req("echo dedup-test", None),
+                access.legacy_requests.read().unwrap(),
+                "test",
+            )
+            .unwrap();
+        assert_ne!(view_b.job_id, view1.job_id);
+        assert_eq!(exec.pending_approvals().len(), 3);
+
+        // Once denied (terminal), poll_url/next_action are omitted and resubmitting creates a fresh job.
+        assert!(
+            exec.resolve_approval_by(&apr1, ApprovalDecision::Deny, ApprovalActor::LocalDesktop)
+                .unwrap()
+        );
+        let denied = exec.get_job_for(&tok_a.token_id, &view1.job_id).unwrap();
+        assert_eq!(denied.status, ExecJobStatus::Denied);
+        assert!(denied.poll_url.is_none());
+        assert!(denied.next_action.is_none());
+
+        let (_, view_after_deny) = exec
+            .submit(
+                &tok_a,
+                req("echo dedup-test", None),
+                access.legacy_requests.read().unwrap(),
+                "test",
+            )
+            .unwrap();
+        assert_ne!(view_after_deny.job_id, view1.job_id);
+
+        let _ = std::fs::remove_dir_all(home);
     }
 }

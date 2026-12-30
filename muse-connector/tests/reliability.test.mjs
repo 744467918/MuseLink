@@ -3533,3 +3533,75 @@ test("v0.8.0 Phase 5 QA: scheduled grant dialog preserves 0.5h precision and res
   assert.equal(upsert.args.input.expected_updated_at_ms, 1700000001234);
   assert.equal(upsert.args.input.label, "30m renamed");
 });
+
+const tokenPage = {
+  view: "connection", guiding: false, tokens: [], agent_tasks: { enabled: true },
+  desktop: { provider: { kind: "tailscale_serve", tunnel_id: "", hostname: "", https_port: 8443 } },
+};
+
+test("phase5f first-use guide and editor explicitly require human decisions on new tokens", async t => {
+  const { page, calls, update } = await setup(t, false, { ...tokenPage, view: "setup-guide" });
+  await page.getByRole("button", { name: "生成 Muse 专用令牌" }).click();
+  const first = (await calls()).find(c => c.command === "create_agent_token").args.draft;
+  assert.equal(first.scopes.agent_tasks, true);
+  assert.equal(first.agent_task_role, "dispatch_only");
+  assert.equal(first.require_task_approval, true);
+  assert.equal(first.agent_task_inbox_mode, "strict_approval");
+  await update({ view: "connection" });
+  await page.getByRole("button", { name: "新建 Muse 专用令牌" }).click();
+  const dialog = page.getByRole("dialog");
+  assert.equal(await dialog.getByRole("switch", { name: /审批与验收任务/ }).isChecked(), false);
+  await dialog.getByRole("button", { name: "生成专用令牌" }).click();
+  const drafts = (await calls()).filter(c => c.command === "create_agent_token");
+  assert.equal(drafts.length, 2);
+  assert.deepEqual(drafts[1].args.draft, first);
+});
+
+test("phase5f first-use guide does not grant latent collaboration when globally disabled", async t => {
+  const { page, calls } = await setup(t, false, {
+    ...tokenPage, view: "setup-guide", agent_tasks: { enabled: false },
+  });
+  await page.getByRole("button", { name: "生成 Muse 专用令牌" }).click();
+  const draft = (await calls()).find(c => c.command === "create_agent_token").args.draft;
+  assert.equal(draft.scopes.agent_tasks, false);
+});
+
+test("phase5f saved permission removal requires fresh opt-in for decisions after reopening", async t => {
+  const token = { ...tokens[0], roots: null, scopes: { read: true, write: true, search: true, exec: false, agent_tasks: true } };
+  const { page, calls } = await setup(t, false, { ...tokenPage, tokens: [token] });
+  const dialog = page.getByRole("dialog");
+  const edit = async () => {
+    await page.getByRole("button", { name: "编辑令牌" }).click();
+    await dialog.waitFor();
+  };
+  const save = async () => {
+    await dialog.getByRole("button", { name: "保存修改" }).click();
+    await dialog.waitFor({ state: "hidden" });
+    return (await calls()).filter(c => c.command === "update_agent_token").at(-1).args.update;
+  };
+  const decisions = dialog.getByRole("switch", { name: /审批与验收任务/ });
+  for (const name of ["写入与建目录", "Agent 任务协作", "读取与列目录"]) {
+    await edit();
+    assert.equal(await decisions.isChecked(), true);
+    await dialog.getByRole("switch", { name }).click();
+    assert.equal(await decisions.isChecked(), false);
+    assert.equal(await decisions.isDisabled(), true);
+    const limited = await save();
+    if (name === "写入与建目录") assert.equal(limited.agent_task_role, "assistant_only");
+    else assert.equal(limited.scopes.agent_tasks, false);
+    await edit();
+    await dialog.getByRole("switch", { name }).click();
+    if (name === "读取与列目录") await dialog.getByRole("switch", { name: "Agent 任务协作" }).click();
+    assert.equal(await decisions.isEnabled(), true);
+    assert.equal(await decisions.isChecked(), false);
+    const restricted = await save();
+    assert.equal(restricted.agent_task_role, "dispatch_only");
+    assert.equal(restricted.require_task_approval, true);
+    await edit();
+    assert.equal(await decisions.isChecked(), false);
+    await decisions.click();
+    const optedIn = await save();
+    assert.equal(optedIn.agent_task_role, "full_collab");
+    assert.equal(optedIn.require_task_approval, false);
+  }
+});

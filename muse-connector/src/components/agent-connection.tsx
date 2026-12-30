@@ -39,9 +39,8 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { Switch } from "@/components/ui/switch";
 import { AppTooltip, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { publicAddress } from "@/lib/setup-progress";
-import { agentTrial, connectorBrief, formatTokenLabel, hasFileGrant, markCollabBriefSynced, tokenCapabilities } from "@/lib/agent-setup";
+import { agentTrial, connectorBrief, defaultTokenScopes, formatTokenLabel, hasFileGrant, markCollabBriefSynced, tokenCapabilities, tokenTaskPermissions } from "@/lib/agent-setup";
 import type {
-  AgentTaskRole,
   AgentTokenScopes,
   AgentTokenView,
   AuthorizedFolderNode,
@@ -95,19 +94,6 @@ function formatDiskAlias(alias: string) {
   if (alias === "root") return "/";
   if (alias.startsWith("drive-")) return alias.slice("drive-".length).toUpperCase() + ":";
   return alias;
-}
-
-function defaultScopesFromPolicy(snapshot: Snapshot): AgentTokenScopes {
-  const policy = snapshot.file_access;
-  const canRead = !!policy && policy.read !== "off";
-  const canWrite = !!policy && policy.write !== "off";
-  return {
-    search: !!policy && policy.search !== "off",
-    read: canRead,
-    write: canWrite,
-    exec: snapshot.exec_enabled,
-    agent_tasks: Boolean(snapshot.agent_tasks?.enabled && canRead && canWrite),
-  };
 }
 
 function fallbackRootNodes(snapshot: Snapshot): AuthorizedFolderNode[] {
@@ -423,16 +409,12 @@ export default function AgentConnection({
 
   const openCreateDialog = () => {
     setEditorError(null);
-    const defaults = defaultScopesFromPolicy(snapshot);
-    const ensured = defaults.search || defaults.read || defaults.write || defaults.exec
-      ? defaults
-      : { search: true, read: true, write: false, exec: false, agent_tasks: false };
     setEditor({
       mode: "create",
       token: null,
       note: "",
       enabled: true,
-      scopes: ensured,
+      scopes: defaultTokenScopes(snapshot),
       desktopDecisionOnly: true,
       rootMode: "global",
       selectedRoots: [],
@@ -448,7 +430,8 @@ export default function AgentConnection({
       enabled: token.enabled,
       scopes: { ...token.scopes, agent_tasks: Boolean(token.scopes.agent_tasks) },
       desktopDecisionOnly:
-        token.agent_task_role === "dispatch_only" || Boolean(token.require_task_approval),
+        !token.scopes.agent_tasks || !token.scopes.read || !token.scopes.write ||
+        (token.agent_task_role ?? "full_collab") !== "full_collab" || Boolean(token.require_task_approval),
       rootMode: token.roots ? "selected" : "global",
       selectedRoots: token.roots ? [...token.roots] : [],
     });
@@ -520,16 +503,6 @@ export default function AgentConnection({
     if (!editor || busy) return;
     const requestedWrite = globalAllows.write ? editor.scopes.write : false;
     const requestedRead = globalAllows.read ? editor.scopes.read : false;
-    const resolvedRole: AgentTaskRole =
-      !requestedWrite || !globalAllows.agent_tasks_write
-        ? "assistant_only"
-        : editor.desktopDecisionOnly
-          ? "dispatch_only"
-          : "full_collab";
-    const agentTasksAllowed =
-      resolvedRole === "assistant_only"
-        ? globalAllows.agent_tasks_read && requestedRead
-        : globalAllows.agent_tasks_write && requestedRead && requestedWrite;
     const effectiveSubmittedScopes: AgentTokenScopes = {
       search: globalAllows.search ? editor.scopes.search : false,
       read: requestedRead,
@@ -537,14 +510,10 @@ export default function AgentConnection({
       exec: globalAllows.exec ? editor.scopes.exec
         : snapshot.sandbox_backend === "unsupported" && !!editor.token?.scopes.exec,
       agent_tasks: globalAllows.agent_tasks_read
-        ? Boolean(editor.scopes.agent_tasks && agentTasksAllowed)
+        ? Boolean(editor.scopes.agent_tasks && requestedRead)
         : Boolean(editor.token?.scopes.agent_tasks),
     };
-    const submittedRole: AgentTaskRole = effectiveSubmittedScopes.agent_tasks
-      ? resolvedRole
-      : "full_collab";
-    const submittedRequireApproval =
-      effectiveSubmittedScopes.agent_tasks && submittedRole === "dispatch_only";
+    const taskPermissions = tokenTaskPermissions(effectiveSubmittedScopes, !editor.desktopDecisionOnly);
     if (
       !effectiveSubmittedScopes.search &&
       !effectiveSubmittedScopes.read &&
@@ -569,8 +538,7 @@ export default function AgentConnection({
             note: editor.note.trim(),
             scopes: effectiveSubmittedScopes,
             agent_task_inbox_mode: "strict_approval",
-            agent_task_role: submittedRole,
-            require_task_approval: submittedRequireApproval,
+            ...taskPermissions,
             roots,
           },
         },
@@ -597,8 +565,7 @@ export default function AgentConnection({
           enabled: editor.enabled,
           scopes: effectiveSubmittedScopes,
           agent_task_inbox_mode: editor.token.agent_task_inbox_mode ?? "strict_approval",
-          agent_task_role: submittedRole,
-          require_task_approval: submittedRequireApproval,
+          ...taskPermissions,
           roots,
         },
       },
@@ -1136,7 +1103,7 @@ export default function AgentConnection({
                     const decisionsAvailable =
                       globalAllows.agent_tasks_write &&
                       Boolean(editor.scopes.agent_tasks) &&
-                      Boolean(editor.scopes.write);
+                      editor.scopes.read && editor.scopes.write;
                     const allowTaskDecisions = decisionsAvailable && !editor.desktopDecisionOnly;
                     const decisionRow = (
                       <label
