@@ -38,6 +38,7 @@
   - 在 `core/exec_policy.rs`、`core/exec_runtime.rs`、`core/api.rs` 与 `service.rs` 中新增 `ExecRequest.wait_for_approval`、`ExecJobView.{poll_url,next_action}`、按令牌与完整命令负载匹配的 `AwaitingApproval` 去重（审计事件 `awaiting_approval_dedup`，不延长审批有效期），以及 `wait_exec_job_view` 共享锁外等待链路；同步更新四语 `agent-setup.ts` 轮询与封装脚本指引。
 
 ### 修复
+- **防止预约放行跳错日期**：切换时区后，如果旧版完全放行预约无法确认要跳过哪一天，MuseLink 会暂停该规则，待你核对后手动恢复。
 - **区分协作权限禁用与缺少可写目录的 HTTP 403 错误提示**（[#75](https://github.com/Aenvo/MuseLink/issues/75)）：令牌开启了协作权限但缺少同时具备读写权限的本地根目录时，不再误报 `agent_tasks_disabled`，改为返回独立的 `token_missing_writable_root` 错误码与清晰提示。
 - **区分 Windows 沙箱初始化失败与 Worktree Git 元数据拒写指引**（[#78](https://github.com/Aenvo/MuseLink/issues/78)）：完善受限环境下执行 `git commit` 被拒时的指引与诊断分类，避免 Worker 误释放任务或把两类 Windows 故障混为一谈。
 

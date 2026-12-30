@@ -38,6 +38,7 @@
   - `core/exec_policy.rs`・`core/exec_runtime.rs`・`core/api.rs`・`service.rs` に `ExecRequest.wait_for_approval`、`ExecJobView.{poll_url,next_action}`、トークン単位の `AwaitingApproval` 重複抑止（`awaiting_approval_dedup` 監査・TTL 非延長）、共通のロック外待機 `wait_exec_job_view` を実装し、4 言語の `agent-setup.ts` ポーリング・ラッパー案内を更新しました。
 
 ### 修正
+- **予約許可で別の日がスキップされる問題を修正**：タイムゾーンの変更後、旧版の完全許可スケジュールでスキップする日付を特定できない場合は、確認して手動で再開するまでルールを一時停止します。
 - **協業トークンに書き込み可能ディレクトリがない場合の HTTP 403 エラーコードを分離**（[#75](https://github.com/Aenvo/MuseLink/issues/75)）：協業権限は有効でも読み書き両方を備えたローカルルートがない場合に `agent_tasks_disabled` と誤報告せず、`token_missing_writable_root` を返すよう修正しました。
 - **Windows サンドボックス初期化失敗と Worktree Git メタデータ書込拒否の診断案内を区別**（[#78](https://github.com/Aenvo/MuseLink/issues/78)）：リンクされた Worktree 内で `git commit` が拒否された際に、誤ってタスクを解放せず未コミット成果を提出できるよう案内を改善しました。
 

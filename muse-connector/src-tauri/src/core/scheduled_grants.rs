@@ -376,6 +376,22 @@ impl SchedulePattern {
             }
         }
     }
+    // Across the date line a 24-hour move preserves both UTC and local HH:MM.
+    // Within UTC-12..UTC+14 the other possible date is one weekday away.
+    fn legacy_skip_date_is_unique(&self, start: chrono::DateTime<chrono::FixedOffset>) -> bool {
+        let Self::Recurring { weekdays, .. } = self else {
+            return true;
+        };
+        let offset = start.offset().local_minus_utc();
+        let other = if offset <= -10 * 3600 {
+            start.weekday().succ()
+        } else if offset >= 12 * 3600 {
+            start.weekday().pred()
+        } else {
+            return true;
+        };
+        !weekdays.contains(&(other.number_from_monday() as u8))
+    }
     fn start_on_local_date<Tz: chrono::TimeZone>(&self, date_str: &str, tz: &Tz) -> Option<i64> {
         let Self::Recurring {
             weekdays,
@@ -453,6 +469,52 @@ struct Rule {
     expected_scope_fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     skip_next_local_date: Option<String>,
+}
+
+impl Rule {
+    // An anchor identifies the chosen calendar date even when another occurrence
+    // comes first. Never transfer a legacy Full skip to a different occurrence.
+    fn reconcile_recurring_skip(
+        &mut self,
+        now: i64,
+        next: Option<i64>,
+        tz: &impl TimeZone,
+    ) -> bool {
+        let v = &mut self.view;
+        let Some(skipped) = v.skip_next_start_ms else {
+            return false;
+        };
+        let rebound = if let Some(date) = self.skip_next_local_date.as_deref() {
+            v.pattern.start_on_local_date(date, tz).filter(|&s| s > now)
+        } else if v.tier == TimedGrantTier::Full {
+            if skipped > now
+                && next == Some(skipped)
+                && tz
+                    .timestamp_millis_opt(skipped)
+                    .single()
+                    .is_some_and(|start| v.pattern.legacy_skip_date_is_unique(start.fixed_offset()))
+            {
+                return false;
+            }
+            // A future mismatch can consume tomorrow's skip today after a
+            // westward move. A recently elapsed UTC start may still be ahead
+            // locally (up to 26 hours between UTC-12 and UTC+14).
+            if skipped > now || now.saturating_sub(skipped) <= 26 * 3_600_000 {
+                v.status = ScheduleRuleStatus::PausedUser;
+                v.last_skipped_reason = Some("tz_skip_uncertain".into());
+            }
+            None
+        } else {
+            next
+        };
+        if rebound == Some(skipped) {
+            return false;
+        }
+        v.skip_next_start_ms = rebound;
+        self.skip_next_local_date = rebound.and_then(|start| local_date_of(start, tz));
+        v.rule_revision = v.rule_revision.saturating_add(1);
+        true
+    }
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -1091,65 +1153,28 @@ impl Engine {
                 }
                 let mut changed = false;
                 for rule in &mut rules {
-                    let v = &mut rule.view;
-                    if v.status != ScheduleRuleStatus::Enabled {
+                    if rule.view.status != ScheduleRuleStatus::Enabled {
                         continue;
                     }
-                    if let Some(skipped) = v.skip_next_start_ms {
-                        match &v.pattern {
+                    if let Some(skipped) = rule.view.skip_next_start_ms {
+                        match &rule.view.pattern {
                             SchedulePattern::Recurring { .. } => {
-                                if let Some(date_str) = rule.skip_next_local_date.as_deref() {
-                                    // Recompute the exact skipped local date in the current
-                                    // timezone rather than inferring from updated_at_ms.
-                                    let rebound = v
-                                        .pattern
-                                        .start_on_local_date(date_str, &Local)
-                                        .filter(|&s| s > now);
-                                    if rebound != Some(skipped) {
-                                        v.skip_next_start_ms = rebound;
-                                        if rebound.is_none() {
-                                            rule.skip_next_local_date = None;
-                                        }
-                                        v.rule_revision = v.rule_revision.saturating_add(1);
-                                        changed = true;
-                                    }
-                                } else if skipped > now {
-                                    if let Some(next_start) = v.pattern.next(now)
-                                        && next_start != skipped
-                                    {
-                                        v.skip_next_start_ms = Some(next_start);
-                                        rule.skip_next_local_date =
-                                            local_date_of(next_start, &Local);
-                                        v.rule_revision = v.rule_revision.saturating_add(1);
-                                        changed = true;
-                                    }
-                                } else if v.tier == TimedGrantTier::Full
-                                    && now - skipped <= 26 * 3_600_000
-                                {
-                                    // Legacy signed Full rule without a local-date anchor whose
-                                    // UTC skip fell behind now within a possible TZ shift:
-                                    // pause conservatively instead of activating a skipped Full window.
-                                    v.status = ScheduleRuleStatus::PausedUser;
-                                    v.skip_next_start_ms = None;
-                                    v.last_skipped_reason = Some("tz_skip_uncertain".into());
-                                    v.rule_revision = v.rule_revision.saturating_add(1);
-                                    changed = true;
-                                } else {
-                                    v.skip_next_start_ms = None;
-                                    v.rule_revision = v.rule_revision.saturating_add(1);
-                                    changed = true;
-                                }
+                                let next = (skipped > now)
+                                    .then(|| rule.view.pattern.next(now))
+                                    .flatten();
+                                changed |= rule.reconcile_recurring_skip(now, next, &Local);
                             }
-                            SchedulePattern::Once { .. } => {
-                                if skipped <= now {
-                                    v.skip_next_start_ms = None;
-                                    rule.skip_next_local_date = None;
-                                    v.rule_revision = v.rule_revision.saturating_add(1);
-                                    changed = true;
-                                }
+                            SchedulePattern::Once { .. } if skipped <= now => {
+                                let v = &mut rule.view;
+                                v.skip_next_start_ms = None;
+                                rule.skip_next_local_date = None;
+                                v.rule_revision = v.rule_revision.saturating_add(1);
+                                changed = true;
                             }
+                            SchedulePattern::Once { .. } => {}
                         }
                     }
+                    let v = &mut rule.view;
                     if matches!(v.pattern,SchedulePattern::Once{start_at_ms,..} if start_at_ms<=now)
                     {
                         v.status = ScheduleRuleStatus::CompletedOnce;
@@ -1463,37 +1488,29 @@ impl Engine {
         let mut rules = self.rules.clone();
         let mut changed = false;
         for r in &mut rules {
-            let v = &mut r.view;
-            if v.status != ScheduleRuleStatus::Enabled
-                || !matches!(v.pattern, SchedulePattern::Recurring { .. })
+            if r.view.status != ScheduleRuleStatus::Enabled
+                || !matches!(r.view.pattern, SchedulePattern::Recurring { .. })
             {
                 continue;
             }
-            let Some(start) = v.pattern.next(now) else {
-                self.next.remove(&v.id);
-                continue;
-            };
-            self.next.insert(v.id.clone(), start);
-            // Skip is anchored to the chosen local calendar date, not a fixed UTC alarm.
-            if let Some(old_skip) = v.skip_next_start_ms {
-                let rebound = if let Some(date_str) = r.skip_next_local_date.as_deref() {
-                    v.pattern
-                        .start_on_local_date(date_str, &Local)
-                        .filter(|&s| s > now)
-                } else {
-                    Some(start)
-                };
-                let next_date = rebound.and_then(|s| local_date_of(s, &Local));
-                if rebound != Some(old_skip) || next_date != r.skip_next_local_date {
-                    v.skip_next_start_ms = rebound;
-                    r.skip_next_local_date = next_date;
-                    v.updated_at_ms = now;
-                    v.rule_revision = v.rule_revision.saturating_add(1);
-                    if let Some(entry) = self.live_window_gen.get_mut(&v.id) {
-                        entry.1 = v.rule_revision;
-                    }
-                    changed = true;
+            let next = r.view.pattern.next(now);
+            if r.reconcile_recurring_skip(now, next, &Local) {
+                changed = true;
+                r.view.updated_at_ms = now;
+                if r.view.status == ScheduleRuleStatus::PausedUser {
+                    self.next.remove(&r.view.id);
+                    self.live_window_gen.remove(&r.view.id);
+                    rt.exec.revoke_scheduled(Some(&r.view.id), false);
+                    continue;
                 }
+                if let Some(entry) = self.live_window_gen.get_mut(&r.view.id) {
+                    entry.1 = r.view.rule_revision;
+                }
+            }
+            if let Some(start) = next {
+                self.next.insert(r.view.id.clone(), start);
+            } else {
+                self.next.remove(&r.view.id);
             }
         }
         if changed {
@@ -3084,6 +3101,201 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn phase5g_legacy_full_skip_boundaries_and_controls() {
+        let f = Fixture::new();
+        f.add(Full, recurring(&[1, 2, 3, 4, 5, 6, 7], 600, 600))
+            .await;
+        f.rt.request(|e, _| {
+            let base = &e.rules[0];
+            let now = now_ms();
+            let next = base.view.pattern.next_with_tz(now, &chrono::Utc).unwrap();
+            let limit = 26 * 3_600_000;
+            for (skip, paused) in [
+                (next, false),
+                (next - 1, true),
+                (next + 1, true),
+                (now, true),
+                (now - limit, true),
+                (now - limit - 1, false),
+            ] {
+                let mut r = base.clone();
+                r.view.skip_next_start_ms = Some(skip);
+                let changed = r.reconcile_recurring_skip(now, Some(next), &chrono::Utc);
+                assert_eq!(changed, skip != next);
+                assert_eq!(r.view.status == PausedUser, paused);
+                assert_eq!(r.view.skip_next_start_ms, (skip == next).then_some(next));
+                assert_eq!(
+                    r.view.rule_revision,
+                    base.view.rule_revision + u64::from(changed)
+                );
+                assert!(!r.reconcile_recurring_skip(now, Some(next), &chrono::Utc));
+            }
+            let next = base.view.pattern.next(now).unwrap();
+            let mut sandbox = base.clone();
+            sandbox.view.tier = Sandbox;
+            sandbox.view.skip_next_start_ms = Some(next + 1);
+            assert!(sandbox.reconcile_recurring_skip(now, Some(next), &Local));
+            assert_eq!(sandbox.view.status, Enabled);
+            assert_eq!(sandbox.view.skip_next_start_ms, Some(next));
+            let mut anchored = base.clone();
+            let tomorrow = anchored.view.pattern.next(next).unwrap();
+            anchored.skip_next_local_date = local_date_of(tomorrow, &Local);
+            anchored.view.skip_next_start_ms = Some(tomorrow - 3_600_000);
+            assert!(anchored.reconcile_recurring_skip(now, Some(next), &Local));
+            assert_eq!(anchored.view.status, Enabled);
+            assert_eq!(anchored.view.skip_next_start_ms, Some(tomorrow));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn phase5g_legacy_full_equal_instant_across_date_line_is_ambiguous() {
+        let f = Fixture::new();
+        f.add(Full, recurring(&[1, 2, 3, 4, 5, 6, 7], 600, 600))
+            .await;
+        f.rt.request(|e, _| {
+            for east_hours in [12, 13, 14] {
+                let east = chrono::FixedOffset::east_opt(east_hours * 3600).unwrap();
+                let west = chrono::FixedOffset::west_opt((24 - east_hours) * 3600).unwrap();
+                let skip = east
+                    .with_ymd_and_hms(2026, 12, 30, 10, 0, 0)
+                    .unwrap()
+                    .timestamp_millis();
+                let now = skip - 600_000;
+                let mut legacy = e.rules[0].clone();
+                legacy.view.skip_next_start_ms = Some(skip);
+                for tz in [east, west] {
+                    let mut r = legacy.clone();
+                    let next = r.view.pattern.next_with_tz(now, &tz);
+                    assert_eq!(next, Some(skip));
+                    assert!(r.reconcile_recurring_skip(now, next, &tz));
+                    assert_eq!(r.view.status, PausedUser);
+                    assert_eq!(r.view.skip_next_start_ms, None);
+                }
+                // The same instant is Tuesday in the west and Wednesday in the east.
+                // A Tuesday-only rule cannot refer to Wednesday.
+                let mut weekly = legacy.clone();
+                weekly.view.pattern = recurring(&[2], 600, 600);
+                let next = weekly.view.pattern.next_with_tz(now, &west);
+                assert_eq!(next, Some(skip));
+                assert!(!weekly.reconcile_recurring_skip(now, next, &west));
+                assert_eq!(weekly.view.status, Enabled);
+                let mut anchored = legacy;
+                anchored.skip_next_local_date = local_date_of(skip, &east);
+                assert!(anchored.reconcile_recurring_skip(now, Some(skip), &west));
+                assert_eq!(anchored.view.status, Enabled);
+                assert_eq!(anchored.view.skip_next_start_ms, Some(skip + DAY));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn phase5g_legacy_full_early_westward_restart_never_consumes_tomorrows_skip() {
+        use chrono::Timelike;
+        let f = Fixture::new();
+        let later = Local::now() + chrono::Duration::minutes(30);
+        let rule = f
+            .add(
+                Full,
+                recurring(
+                    &[1, 2, 3, 4, 5, 6, 7],
+                    (later.hour() * 60 + later.minute()) as u16,
+                    600,
+                ),
+            )
+            .await;
+        let mut first = f.store(0);
+        let mut second = f.store(0);
+        f.rt.request(move |e, rt| {
+            let today = e.next[&rule.id];
+            let tomorrow = rule.pattern.next(today).unwrap();
+            // In the previous zone today's HH:MM has passed. After moving west
+            // it is still ahead, but the user selected tomorrow's occurrence.
+            let old_zone = chrono::FixedOffset::east_opt(
+                Local
+                    .timestamp_millis_opt(today)
+                    .single()
+                    .unwrap()
+                    .offset()
+                    .local_minus_utc()
+                    + 3600,
+            )
+            .unwrap();
+            let mut rules = e.rules.clone();
+            let v = &mut rules[0].view;
+            v.updated_at_ms = today - 3_000_000;
+            v.created_at_ms = v.updated_at_ms - 1;
+            v.skip_next_start_ms = v.pattern.next_with_tz(v.updated_at_ms, &old_zone);
+            let old = v.skip_next_start_ms.unwrap();
+            assert!(old > today);
+            assert_eq!(
+                local_date_of(old, &old_zone),
+                local_date_of(tomorrow, &Local)
+            );
+            e.commit(rt, rules, false)?;
+            first.keys = e.store.keys.clone();
+            second.keys = e.store.keys.clone();
+            *e = Engine::load(first, rt);
+            assert!(e.error.is_none());
+            assert_eq!(e.rules[0].view.status, PausedUser);
+            assert_eq!(
+                e.rules[0].view.last_skipped_reason.as_deref(),
+                Some("tz_skip_uncertain")
+            );
+            assert!(!e.next.contains_key(&rule.id));
+            let instant = Instant::now();
+            e.last = (instant, today);
+            e.tick(rt, today, instant);
+            *e = Engine::load(second, rt);
+            assert!(e.error.is_none());
+            assert_eq!(e.rules[0].view.status, PausedUser);
+            assert!(!e.next.contains_key(&rule.id));
+            e.last = (instant, tomorrow);
+            e.tick(rt, tomorrow, instant);
+            assert!(rt.exec.active_timed_grants().is_empty());
+            assert_eq!(e.rules[0].view.last_activated_at_ms, None);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn phase5g_legacy_full_live_shift_pauses_and_drains_active_window() {
+        let f = Fixture::new();
+        let view = f
+            .add(Full, recurring(&[1, 2, 3, 4, 5, 6, 7], 600, 600))
+            .await;
+        f.due(0, 0).await;
+        assert_eq!(f.rt.exec.active_timed_grants().len(), 1);
+        let id = view.id.clone();
+        f.rt.request(move |e, rt| {
+            let mut rules = e.rules.clone();
+            rules[0].view.skip_next_start_ms = Some(e.next[&id] + 3_600_000);
+            e.commit(rt, rules, false)?;
+            e.utc_offset_sec += 3600;
+            e.tick(rt, now_ms(), Instant::now());
+            assert_eq!(e.rules[0].view.status, PausedUser);
+            assert!(!e.next.contains_key(&id));
+            assert!(!e.live_window_gen.contains_key(&id));
+            assert!(rt.exec.active_timed_grants().is_empty());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        f.flush().await;
+        assert_eq!(f.rt.snapshot().rules[0].status, PausedUser);
+        let resumed = f.rt.status(view.id, true).await.unwrap();
+        assert_eq!(resumed.status, Enabled);
+        assert_eq!(resumed.skip_next_start_ms, None);
     }
 
     #[tokio::test]

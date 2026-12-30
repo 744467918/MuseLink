@@ -38,6 +38,7 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
   - Added `ExecRequest.wait_for_approval`, `ExecJobView.{poll_url,next_action}`, per-token `AwaitingApproval` deduplication (`awaiting_approval_dedup` audit event without extending TTL), and shared off-lock waiting (`wait_exec_job_view`) across `core/exec_policy.rs`, `core/exec_runtime.rs`, `core/api.rs`, and `service.rs`; updated four-locale `agent-setup.ts` guidance for polling and wrapper scripts.
 
 ### Fixed
+- **Prevented scheduled grants from skipping the wrong date**: When a time zone change makes the date to skip unclear for a legacy full-access schedule, MuseLink pauses the rule until you review and resume it.
 - **Distinct HTTP 403 error code when a collaboration token lacks a writable root** ([#75](https://github.com/Aenvo/MuseLink/issues/75)): Tokens with collaboration enabled but no local directory granting both read and write now return `token_missing_writable_root` instead of misleadingly returning `agent_tasks_disabled`.
 - **Clearer diagnostics separating Windows sandbox provisioning failures from worktree Git metadata denials** ([#78](https://github.com/Aenvo/MuseLink/issues/78)): Improved worker guidance when `git commit` is blocked inside linked worktrees so agents submit uncommitted results instead of releasing tasks prematurely.
 

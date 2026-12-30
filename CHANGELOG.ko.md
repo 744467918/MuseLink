@@ -38,6 +38,7 @@
   - `core/exec_policy.rs`·`core/exec_runtime.rs`·`core/api.rs`·`service.rs`에 `ExecRequest.wait_for_approval`, `ExecJobView.{poll_url,next_action}`, 토큰 단위 `AwaitingApproval` 중복 제거(`awaiting_approval_dedup` 감사 기록·TTL 미연장) 및 공통 락 외부 대기(`wait_exec_job_view`)를 구현하고 4개 언어 `agent-setup.ts` 폴링·래퍼 가이드를 갱신했습니다.
 
 ### 수정
+- **예약 허용에서 잘못된 날짜를 건너뛰는 문제 수정**: 시간대 변경 후 이전 버전의 전체 허용 예약에서 건너뛸 날짜를 확인할 수 없으면 사용자가 확인하고 직접 재개할 때까지 해당 규칙을 일시 중지합니다.
 - **협업 토큰에 쓰기 가능 디렉터리가 없을 때의 HTTP 403 오류 코드 분리**([#75](https://github.com/Aenvo/MuseLink/issues/75)): 협업 권한은 켜져 있으나 읽기·쓰기가 모두 가능한 로컬 루트가 없는 경우 `agent_tasks_disabled` 대신 `token_missing_writable_root`를 반환하도록 수정했습니다.
 - **Windows 샌드박스 초기화 실패와 Worktree Git 메타데이터 쓰기 거부 진단 안내 구분**([#78](https://github.com/Aenvo/MuseLink/issues/78)): 연결된 Worktree에서 `git commit`이 거부될 때 작업을 조기 해제하지 않고 미커밋 결과를 제출하도록 안내를 보완했습니다.
 
