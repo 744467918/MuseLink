@@ -1021,6 +1021,7 @@ struct Engine {
     next: HashMap<String, i64>,
     alerted: HashSet<(String, i64)>,
     last: (Instant, i64),
+    utc_offset_sec: i32,
 }
 
 impl Engine {
@@ -1037,6 +1038,7 @@ impl Engine {
             next: HashMap::new(),
             alerted: HashSet::new(),
             last: (Instant::now(), now),
+            utc_offset_sec: Local::now().offset().local_minus_utc(),
         };
         match loaded {
             Err(reason) => engine.disable(rt, reason),
@@ -1363,10 +1365,29 @@ impl Engine {
         }
     }
 
+    fn sync_utc_offset(&mut self, now: i64, current_offset_sec: i32) {
+        if self.utc_offset_sec == current_offset_sec {
+            return;
+        }
+        self.utc_offset_sec = current_offset_sec;
+        for r in &self.rules {
+            if r.view.status == ScheduleRuleStatus::Enabled
+                && matches!(r.view.pattern, SchedulePattern::Recurring { .. })
+            {
+                if let Some(start) = r.view.pattern.next(now) {
+                    self.next.insert(r.view.id.clone(), start);
+                } else {
+                    self.next.remove(&r.view.id);
+                }
+            }
+        }
+    }
+
     fn tick(&mut self, rt: &ScheduledGrantRuntime, now: i64, instant: Instant) {
         let elapsed = instant.saturating_duration_since(self.last.0).as_millis() as i64;
         let jumped = (now - self.last.1 - elapsed).abs() > SLEEP_JUMP_THRESHOLD_SECS * 1000;
         self.last = (instant, now);
+        self.sync_utc_offset(now, Local::now().offset().local_minus_utc());
         rt.exec.prune_scheduled(instant, now);
         if !rt.exec.is_enabled() || rt.online_since.load(Ordering::Acquire) == i64::MAX {
             rt.exec.revoke_scheduled(None, false);
@@ -2761,5 +2782,29 @@ mod tests {
         assert_eq!(reloaded.rules.len(), 1);
         assert_eq!(reloaded.rules[0].view.id, v.id);
         assert_eq!(reloaded.rules[0].view.rule_revision, 0);
+    }
+
+    #[tokio::test]
+    async fn runtime_utc_offset_change_recomputes_enabled_recurring_next() {
+        let f = Fixture::new();
+        let rec = f
+            .add(Sandbox, recurring(&[1, 2, 3, 4, 5, 6, 7], 600, 1800))
+            .await;
+        let one = f.add(Sandbox, once(now_ms() + 7_200_000, 1800)).await;
+        let rec_id = rec.id.clone();
+        let one_id = one.id.clone();
+        f.rt.request(move |e, _| {
+            let now = now_ms();
+            let one_before = *e.next.get(&one_id).unwrap();
+            e.next.insert(rec_id.clone(), 0);
+            let shifted = e.utc_offset_sec.wrapping_add(3600);
+            e.sync_utc_offset(now, shifted);
+            assert_eq!(e.utc_offset_sec, shifted);
+            assert_eq!(e.next.get(&rec_id).copied(), rec.pattern.next(now));
+            assert_eq!(e.next.get(&one_id).copied(), Some(one_before));
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 }

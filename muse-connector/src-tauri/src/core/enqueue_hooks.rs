@@ -1,7 +1,7 @@
 //! Desktop-only, opt-in notifications for unclaimed, committed queue entries.
 use super::access::{is_network_path, reject_reparse_ancestors};
 use super::audit::{AuditEntry, now_iso};
-use crate::profile::msg;
+use crate::profile::{msg, msgf};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
@@ -666,10 +666,10 @@ impl HookRun {
     ) -> EnqueueHookRunView {
         let started = Instant::now();
         let triggered_at = now_iso();
-        let status = if self.busy() {
-            "skipped_busy"
+        let (status, detail) = if self.busy() {
+            ("skipped_busy", None)
         } else if *self.cancel.borrow() {
-            "cancelled"
+            ("cancelled", None)
         } else {
             match &self.rule.action {
                 EnqueueHookAction::LoopbackWebhook { url } => {
@@ -678,14 +678,16 @@ impl HookRun {
                     let payload = self.payload.clone();
                     let work = async {
                         if !still_queued() || *stop.borrow() {
-                            return "cancelled";
+                            return ("cancelled", None);
                         }
                         webhook(&url, &payload).await
                     };
                     tokio::select! {
                         biased;
-                        _ = self.cancel.changed() => "cancelled",
-                        _ = tokio::time::sleep(Duration::from_secs(ENQUEUE_HOOK_WEBHOOK_TIMEOUT_SECS)) => "timed_out",
+                        _ = self.cancel.changed() => ("cancelled", None),
+                        _ = tokio::time::sleep(Duration::from_secs(ENQUEUE_HOOK_WEBHOOK_TIMEOUT_SECS)) => {
+                            ("timed_out", Some(webhook_timeout_detail()))
+                        }
                         result = work => result,
                     }
                 }
@@ -723,14 +725,38 @@ impl HookRun {
                         }
                     };
                     match valid {
-                        ValidationOutcome::Cancelled => "cancelled",
-                        ValidationOutcome::TimedOut => "timed_out",
-                        ValidationOutcome::Invalid => "failed",
+                        ValidationOutcome::Cancelled => ("cancelled", None),
+                        ValidationOutcome::TimedOut => (
+                            "timed_out",
+                            Some(msg(
+                                "校验程序路径超时",
+                                "Program validation timed out",
+                                "プログラム検証がタイムアウトしました",
+                                "프로그램 검증 시간이 초과되었습니다",
+                            )),
+                        ),
+                        ValidationOutcome::Invalid => (
+                            "failed",
+                            Some(msg(
+                                "程序路径不存在或不符合安全要求",
+                                "Program path missing or blocked by safety policy",
+                                "プログラムが存在しないか安全要件を満たしていません",
+                                "프로그램 경로가 없거나 보안 정책에 의해 차단되었습니다",
+                            )),
+                        ),
                         ValidationOutcome::Valid => {
                             if !still_queued() || *self.cancel.borrow() {
-                                "cancelled"
+                                ("cancelled", None)
                             } else if test_deadline.is_some_and(|d| Instant::now() >= d) {
-                                "timed_out"
+                                (
+                                    "timed_out",
+                                    Some(msg(
+                                        "校验程序路径超时",
+                                        "Program validation timed out",
+                                        "プログラム検証がタイムアウトしました",
+                                        "프로그램 검증 시간이 초과되었습니다",
+                                    )),
+                                )
                             } else {
                                 command(
                                     program,
@@ -759,7 +785,7 @@ impl HookRun {
             event: self.payload.event.into(),
             status: status.into(),
             duration_ms: started.elapsed().as_millis() as u64,
-            detail: None,
+            detail,
             triggered_at,
         }
     }
@@ -778,9 +804,26 @@ struct CommandBudget {
     finish_grace: Duration,
 }
 
-async fn webhook(raw: &str, payload: &EnqueueHookPayload) -> &'static str {
+fn webhook_timeout_detail() -> String {
+    msg(
+        "等待回环响应超时",
+        "Loopback request timed out",
+        "ループバック応答がタイムアウトしました",
+        "루프백 응답 시간이 초과되었습니다",
+    )
+}
+
+async fn webhook(raw: &str, payload: &EnqueueHookPayload) -> (&'static str, Option<String>) {
     let Some(url) = loopback(raw) else {
-        return "failed";
+        return (
+            "failed",
+            Some(msg(
+                "回环地址无效",
+                "Invalid loopback URL",
+                "無効なループバック URL",
+                "유효하지 않은 루프백 URL",
+            )),
+        );
     };
     let _ = rustls::crypto::ring::default_provider().install_default();
     let Ok(client) = reqwest::Client::builder()
@@ -789,12 +832,50 @@ async fn webhook(raw: &str, payload: &EnqueueHookPayload) -> &'static str {
         .timeout(Duration::from_secs(ENQUEUE_HOOK_WEBHOOK_TIMEOUT_SECS))
         .build()
     else {
-        return "failed";
+        return (
+            "failed",
+            Some(msg(
+                "回环客户端初始化失败",
+                "Failed to initialize loopback HTTP client",
+                "ループバック HTTP クライアントの初期化に失敗しました",
+                "루프백 HTTP 클라이언트 초기화에 실패했습니다",
+            )),
+        );
     };
     match client.post(url).json(payload).send().await {
-        Ok(response) if response.status().is_success() => "ok",
-        Err(err) if err.is_timeout() => "timed_out",
-        _ => "failed",
+        Ok(response) if response.status().is_success() => ("ok", None),
+        Ok(response) => {
+            let code = response.status().as_u16().to_string();
+            (
+                "failed",
+                Some(msgf(
+                    "HTTP 状态码 {}",
+                    "HTTP status {}",
+                    "HTTP ステータス {}",
+                    "HTTP 상태 코드 {}",
+                    &[&code],
+                )),
+            )
+        }
+        Err(err) if err.is_timeout() => ("timed_out", Some(webhook_timeout_detail())),
+        Err(err) if err.is_connect() => (
+            "failed",
+            Some(msg(
+                "回环端口未监听或拒绝连接",
+                "Loopback port not listening or connection refused",
+                "ループバックポートが未待受または接続拒否",
+                "루프백 포트가 열려 있지 않거나 연결이 거부되었습니다",
+            )),
+        ),
+        Err(_) => (
+            "failed",
+            Some(msg(
+                "回环请求发送失败",
+                "Loopback request failed",
+                "ループバック送信に失敗しました",
+                "루프백 요청 전송에 실패했습니다",
+            )),
+        ),
     }
 }
 
@@ -1034,6 +1115,31 @@ impl CommandDeadlines {
             Ok(next)
         }
     }
+
+    fn timeout_detail(&self) -> String {
+        if !self.claimed {
+            msg(
+                "超过认领宽限期仍未认领任务",
+                "Task was not claimed within grace window",
+                "猶予時間内にタスクが取得されませんでした",
+                "유예 시간 내에 작업을 수령하지 않았습니다",
+            )
+        } else if self.finish.is_some() {
+            msg(
+                "任务结束后未在宽限期内退出",
+                "Process did not exit within finish grace window",
+                "完了猶予時間内にプロセスが終了しませんでした",
+                "완료 유예 시간 내에 프로세스가 종료되지 않았습니다",
+            )
+        } else {
+            msg(
+                "已达最大保活运行时长",
+                "Reached maximum runtime limit",
+                "最大稼働時間に達しました",
+                "최대 실행 시간에 도달했습니다",
+            )
+        }
+    }
 }
 
 async fn command(
@@ -1043,9 +1149,17 @@ async fn command(
     cancel: &mut watch::Receiver<bool>,
     task_monitor: Option<HookTaskMonitor>,
     budget: CommandBudget,
-) -> &'static str {
+) -> (&'static str, Option<String>) {
     let Ok(bytes) = serde_json::to_vec(payload) else {
-        return "failed";
+        return (
+            "failed",
+            Some(msg(
+                "序列化通知负载失败",
+                "Failed to serialize hook payload",
+                "通知ペイロードのシリアライズに失敗しました",
+                "알림 페이로드 직렬화에 실패했습니다",
+            )),
+        );
     };
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args)
@@ -1062,35 +1176,107 @@ async fn command(
     #[cfg(unix)]
     cmd.process_group(0);
     if *cancel.borrow() {
-        return "cancelled";
+        return ("cancelled", None);
     }
     if budget.test_deadline.is_some_and(|d| Instant::now() >= d) {
-        return "timed_out";
+        return (
+            "timed_out",
+            Some(msg(
+                "手动测试在 10 秒内未退出",
+                "Manual test did not exit within 10s",
+                "手動テストが 10 秒以内に終了しませんでした",
+                "수동 테스트가 10초 이내에 종료되지 않았습니다",
+            )),
+        );
     }
     let Ok(mut child) = cmd.spawn() else {
-        return "failed";
+        return (
+            "failed",
+            Some(msg(
+                "无法启动本机程序",
+                "Failed to start local program",
+                "ローカルプログラムを起動できませんでした",
+                "로컬 프로그램을 시작할 수 없습니다",
+            )),
+        );
     };
     #[cfg(windows)]
     let Ok(_tree) = contain_and_resume(&child) else {
-        return "failed";
+        return (
+            "failed",
+            Some(msg(
+                "无法创建受控进程组",
+                "Failed to attach process containment",
+                "プロセス制御の初期化に失敗しました",
+                "프로세스 격리 초기화에 실패했습니다",
+            )),
+        );
     };
     #[cfg(unix)]
     let _tree = ProcessGroup(child.id().unwrap_or_default() as libc::pid_t);
 
     let wait_child = async {
         let Some(mut input) = child.stdin.take() else {
-            return "failed";
+            return (
+                "failed",
+                Some(msg(
+                    "无法打开进程标准输入",
+                    "Failed to open process stdin",
+                    "プロセスの標準入力を開けませんでした",
+                    "프로세스 표준 입력을 열 수 없습니다",
+                )),
+            );
         };
         if let Err(err) = input.write_all(&bytes).await
             && !is_pipe_closed(&err)
         {
-            return "failed";
+            return (
+                "failed",
+                Some(msg(
+                    "写入标准输入失败",
+                    "Failed to write JSON to stdin",
+                    "標準入力への書き込みに失敗しました",
+                    "표준 입력 쓰기에 실패했습니다",
+                )),
+            );
         }
         drop(input);
-        if child.wait().await.is_ok_and(|s| s.success()) {
-            "ok"
-        } else {
-            "failed"
+        match child.wait().await {
+            Ok(s) if s.success() => ("ok", None),
+            Ok(s) => {
+                if let Some(code) = s.code() {
+                    let c = code.to_string();
+                    (
+                        "failed",
+                        Some(msgf(
+                            "进程退出码 {}",
+                            "Process exited with code {}",
+                            "終了コード {}",
+                            "종료 코드 {}",
+                            &[&c],
+                        )),
+                    )
+                } else {
+                    (
+                        "failed",
+                        Some(msg(
+                            "进程被信号终止",
+                            "Process terminated by signal",
+                            "シグナルにより終了しました",
+                            "시그널로 인해 종료되었습니다",
+                        )),
+                    )
+                }
+            }
+            Err(_) => (
+                "failed",
+                Some(msg(
+                    "等待进程退出失败",
+                    "Failed while waiting for process",
+                    "プロセス終了待機に失敗しました",
+                    "프로세스 종료 대기에 실패했습니다",
+                )),
+            ),
         }
     };
     tokio::pin!(wait_child);
@@ -1102,8 +1288,16 @@ async fn command(
         let sleep_until = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
         return tokio::select! {
             biased;
-            _ = cancel.changed() => "cancelled",
-            _ = sleep_until => "timed_out",
+            _ = cancel.changed() => ("cancelled", None),
+            _ = sleep_until => (
+                "timed_out",
+                Some(msg(
+                    "手动测试在 10 秒内未退出",
+                    "Manual test did not exit within 10s",
+                    "手動テストが 10 秒以内に終了しませんでした",
+                    "수동 테스트가 10초 이내에 종료되지 않았습니다",
+                )),
+            ),
             status = &mut wait_child => status,
         };
     };
@@ -1112,15 +1306,18 @@ async fn command(
     let mut events_open = true;
     loop {
         if *cancel.borrow() {
-            return "cancelled";
+            return ("cancelled", None);
         }
         let next = match deadlines.update(query(), Instant::now()) {
             Ok(next) => next,
-            Err(status) => return status,
+            Err(status) => {
+                let detail = (status == "timed_out").then(|| deadlines.timeout_detail());
+                return (status, detail);
+            }
         };
         tokio::select! {
             biased;
-            _ = cancel.changed() => return "cancelled",
+            _ = cancel.changed() => return ("cancelled", None),
             _ = tokio::time::sleep_until(tokio::time::Instant::from_std(next)) => {}
             status = &mut wait_child => return status,
             changed = events.changed(), if events_open => {
@@ -1227,5 +1424,29 @@ mod phase4b_deadlines {
                 cfg!(windows)
             );
         }
+        let unclaim = deadlines(Instant::now());
+        assert!(!unclaim.timeout_detail().is_empty());
+    }
+
+    #[tokio::test]
+    async fn webhook_invalid_url_and_closed_port_populate_sanitized_detail() {
+        let (status, detail) = webhook(
+            "http://example.com:8080/hook",
+            &EnqueueHookPayload::sample(),
+        )
+        .await;
+        assert_eq!(status, "failed");
+        assert!(detail.is_some());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let (status2, detail2) = webhook(
+            &format!("http://127.0.0.1:{port}/hook"),
+            &EnqueueHookPayload::sample(),
+        )
+        .await;
+        assert_eq!(status2, "failed");
+        assert!(detail2.is_some());
     }
 }

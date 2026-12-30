@@ -435,6 +435,7 @@ fn build_state_payload(state: &ApiState, auth: Option<&AuthenticatedRemoteDevice
         "run_id": state.exec().map(|exec| &exec.run_id),
         "revision": revision,
         "server_now_ms": views.server_now_ms,
+        "host_utc_offset_min": chrono::Local::now().offset().local_minus_utc() / 60,
         "pending_approvals": views.pending_approvals,
         "pending_task_approvals": pending_task_approvals,
         "pending_task_reviews": pending_task_reviews,

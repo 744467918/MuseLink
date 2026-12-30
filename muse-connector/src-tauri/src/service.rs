@@ -6373,6 +6373,12 @@ mod tests {
             ctrl.shutdown().await;
             let home = ctrl.profile.home.clone();
             drop(ctrl);
+            for _ in 0..20 {
+                if std::fs::remove_dir_all(&home).is_ok() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
             std::fs::remove_dir_all(home).unwrap();
         }
 

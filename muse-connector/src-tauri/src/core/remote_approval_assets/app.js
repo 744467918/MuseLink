@@ -222,6 +222,7 @@
       errScheduleWindowStarted: "该预约窗口已开始生效，无法再跳过本次，请直接暂停或紧急停止。",
       schedTitle: "定时预约放行",
       schedSub: "仅查看状态并可随时跳过或急停（新建或启用请在电脑端操作）。",
+      schedHostTzHint: "（电脑时区 {0}）",
       schedEmpty: "当前未配置定时预约规则。",
       schedEmergencyBtn: "紧急停止全部",
       schedBtnSkip: "跳过下次",
@@ -513,6 +514,7 @@
       errScheduleWindowStarted: "This scheduled window already started. Pause or emergency-stop instead.",
       schedTitle: "Scheduled Auto-Approve",
       schedSub: "Read-only status with instant skip or emergency stop (create or re-enable on desktop).",
+      schedHostTzHint: " (Host {0})",
       schedEmpty: "No scheduled rules configured.",
       schedEmergencyBtn: "Emergency Stop All",
       schedBtnSkip: "Skip Next",
@@ -804,6 +806,7 @@
       errScheduleWindowStarted: "この予約ウィンドウはすでに開始しています。一時停止または緊急停止してください。",
       schedTitle: "予約自動許可",
       schedSub: "状態の閲覧とスキップ・緊急停止のみ対応（作成や再開はデスクトップで行ってください）。",
+      schedHostTzHint: "（PC タイムゾーン {0}）",
       schedEmpty: "予約ルールは設定されていません。",
       schedEmergencyBtn: "すべて緊急停止",
       schedBtnSkip: "次回スキップ",
@@ -1095,6 +1098,7 @@
       errScheduleWindowStarted: "해당 예약 창이 이미 시작되었습니다. 일시 중지하거나 긴급 중지해 주세요.",
       schedTitle: "예약 자동 허용",
       schedSub: "상태 조회 및 건너뛰기/긴급 중지만 지원합니다(생성·재개는 PC에서 진행).",
+      schedHostTzHint: " (대상 PC 시간대 {0})",
       schedEmpty: "설정된 예약 규칙이 없습니다.",
       schedEmergencyBtn: "전체 긴급 중지",
       schedBtnSkip: "다음 건너뛰기",
@@ -1828,12 +1832,27 @@
 
   let emergencyStopping = false;
 
+  function formatUtcOffset(offsetMin) {
+    const sign = offsetMin >= 0 ? "+" : "-";
+    const abs = Math.abs(Math.trunc(offsetMin));
+    const pad = (n) => String(n).padStart(2, "0");
+    return `UTC${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+  }
+
   function renderScheduledGrants() {
     const d = t();
     const rules = (appState && appState.scheduled_grants) || [];
     const tampered = (appState && appState.scheduled_grants_tampered) || null;
     const activeScheduled = ((appState && appState.timed_grants) || []).some((g) => Boolean(g.schedule_rule_id));
     const hasEnabled = rules.some((r) => r.status === "enabled");
+    const hostOffset = appState && typeof appState.host_utc_offset_min === "number"
+      ? appState.host_utc_offset_min
+      : null;
+    const browserOffset = -new Date().getTimezoneOffset();
+    const tzHint = hostOffset !== null && hostOffset !== browserOffset && rules.length > 0 && d.schedHostTzHint
+      ? d.schedHostTzHint.replace("{0}", formatUtcOffset(hostOffset))
+      : "";
+    $("scheduled-sub").textContent = `${d.schedSub}${tzHint}`;
 
     const emergencyBtn = $("scheduled-emergency-btn");
     emergencyBtn.classList.toggle("hidden", !hasEnabled && !activeScheduled);
