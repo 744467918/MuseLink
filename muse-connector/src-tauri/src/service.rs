@@ -5160,6 +5160,9 @@ impl ServiceController {
     }
 
     pub(crate) fn exposure_info(&self) -> (&'static str, &'static str) {
+        if self.profile.is_development() {
+            return ("local", "local");
+        }
         let provider = self.desktop.read().unwrap().provider.kind.clone();
         match provider {
             ProviderKind::TailscaleServe => ("tailnet", "tailscale_serve"),

@@ -67,6 +67,7 @@ export default function Roots({
   );
   const execTokens = snapshot.agent_tokens.filter((tok) => tok.enabled && tok.effective_exec);
   const hasExecTokens = execTokens.length > 0;
+  const allTokensDisabled = snapshot.agent_tokens.length > 0 && snapshot.agent_tokens.every((tok) => !tok.enabled);
   const hasActiveTimedGrants = timedGrants.length > 0;
   const activeGrantTokenIds = new Set(timedGrants.map((g) => g.token_id));
   const hasRemainingUngrantedTokens = hasActiveTimedGrants && execTokens.some((tok) => !activeGrantTokenIds.has(tok.id));
@@ -113,6 +114,15 @@ export default function Roots({
                       <div className="flex flex-wrap items-center gap-2 pt-0.5">
                         <span className="text-caption text-status-warning">
                           {t("尚未创建 Muse 专用令牌，请先前往「连接」页创建令牌。")}
+                        </span>
+                        <Button type="button" size="sm" variant="outline" onClick={onManageTokens}>
+                          {t("前往连接页")}
+                        </Button>
+                      </div>
+                    ) : allTokensDisabled ? (
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        <span className="text-caption text-status-warning">
+                          {t("当前所有 Muse 令牌均已停用，请先前往「连接」页启用令牌。")}
                         </span>
                         <Button type="button" size="sm" variant="outline" onClick={onManageTokens}>
                           {t("前往连接页")}
@@ -280,7 +290,19 @@ export default function Roots({
                       />
                     </div>
 
-                    {!hasActiveTimedGrants && !execAvailable ? (
+                    {!hasActiveTimedGrants && allTokensDisabled ? (
+                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-status-warning/40 bg-transparent px-3 py-2.5">
+                        <div className="flex min-w-0 flex-1 flex-col gap-0.5 text-caption">
+                          <span className="font-medium text-status-warning">{t("当前没有已启用的 Muse 令牌")}</span>
+                          <span className="text-muted-foreground">
+                            {t("请先前往「连接」页启用或创建具备命令权限的 Muse 令牌。")}
+                          </span>
+                        </div>
+                        <Button type="button" size="sm" variant="outline" onClick={onManageTokens}>
+                          {t("前往连接页")}
+                        </Button>
+                      </div>
+                    ) : !hasActiveTimedGrants && !execAvailable ? (
                       <div className="rounded-md border border-status-warning/40 bg-transparent px-3 py-2 text-caption text-status-warning">
                         {t("当前还没有同时允许「读取」和「写入」的文件夹，命令执行暂不可用。请先在上方启用搜索、读取和写入权限。")}
                       </div>

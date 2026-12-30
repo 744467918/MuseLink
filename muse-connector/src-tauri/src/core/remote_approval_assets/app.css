@@ -907,7 +907,8 @@ select,
   color: var(--foreground);
   overflow-x: auto;
   white-space: pre-wrap;
-  word-break: break-all;
+  word-break: normal;
+  overflow-wrap: anywhere;
   flex: 1;
   min-width: 0;
 }
@@ -964,6 +965,16 @@ select,
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
+}
+
+.approval-tags .pill {
+  max-width: 100%;
+  white-space: normal;
+  word-break: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+  border-radius: 11px;
 }
 
 .approval-pin-row {

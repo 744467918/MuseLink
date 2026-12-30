@@ -40,6 +40,8 @@ This changelog tracks feature updates, security hardening, and bug fixes for Mus
 ### Fixed
 - **Distinct HTTP 403 error code when a collaboration token lacks a writable root** ([#75](https://github.com/Aenvo/MuseLink/issues/75)): Tokens with collaboration enabled but no local directory granting both read and write now return `token_missing_writable_root` instead of misleadingly returning `agent_tasks_disabled`.
 - **Clearer diagnostics separating Windows sandbox provisioning failures from worktree Git metadata denials** ([#78](https://github.com/Aenvo/MuseLink/issues/78)): Improved worker guidance when `git commit` is blocked inside linked worktrees so agents submit uncommitted results instead of releasing tasks prematurely.
+- **Fixed Remote Approval Console long-text wrapping, pairing-code copy, and Permissions guidance when all tokens are disabled**: Wrapped long risk tags and preserved natural word boundaries in Safari `/approval` plan cards, removed misleading 6-digit pairing copy, separated disabled-token guidance from missing-writable-folder hints on **Permissions**, and aligned the `/approval` local exposure badge in development isolation mode.
+  - Updated `core/remote_approval_assets/app.css`, `service.rs::exposure_info`, `remote-approval-panel.tsx`, `pages/roots.tsx`, and four-locale `messages.ts`.
 
 ## [v0.7.5] - 2026-12-27
 

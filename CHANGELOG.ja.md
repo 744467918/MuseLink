@@ -40,6 +40,8 @@
 ### 修正
 - **協業トークンに書き込み可能ディレクトリがない場合の HTTP 403 エラーコードを分離**（[#75](https://github.com/Aenvo/MuseLink/issues/75)）：協業権限は有効でも読み書き両方を備えたローカルルートがない場合に `agent_tasks_disabled` と誤報告せず、`token_missing_writable_root` を返すよう修正しました。
 - **Windows サンドボックス初期化失敗と Worktree Git メタデータ書込拒否の診断案内を区別**（[#78](https://github.com/Aenvo/MuseLink/issues/78)）：リンクされた Worktree 内で `git commit` が拒否された際に、誤ってタスクを解放せず未コミット成果を提出できるよう案内を改善しました。
+- **リモート承認コンソールの長文折り返し、ペアリングコード案内、および全トークン無効時の権限ページ案内を修正**：モバイル・Safari `/approval` の方針レビューカードにおける長いリスクタグのはみ出しと英単語途中の改行を修正し、ペアリングコード桁数の誤表記、全 Muse トークン無効時の「権限」ページ案内、および開発隔離モードでの `/approval` ローカル公開バッジ表示を整合させました。
+  - `core/remote_approval_assets/app.css`・`service.rs::exposure_info`・`remote-approval-panel.tsx`・`pages/roots.tsx` および 4 言語 `messages.ts` を更新しました。
 
 ## [v0.7.5] - 2026-12-27
 

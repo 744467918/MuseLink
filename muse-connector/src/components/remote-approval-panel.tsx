@@ -359,7 +359,7 @@ export default function RemoteApprovalPanel({
             <CardHeader>
               <CardTitle>{t("接入与安全")}</CardTitle>
               <CardDescription>
-                {t("在手机或其他电脑浏览器打开下方地址，输入 6 位配对码完成绑定。")}
+                {t("在手机或其他电脑浏览器打开下方地址，输入配对码完成绑定。")}
               </CardDescription>
             </CardHeader>
             <CardContent className="flex flex-col gap-5">

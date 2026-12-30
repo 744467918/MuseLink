@@ -40,6 +40,8 @@
 ### 修复
 - **区分协作权限禁用与缺少可写目录的 HTTP 403 错误提示**（[#75](https://github.com/Aenvo/MuseLink/issues/75)）：令牌开启了协作权限但缺少同时具备读写权限的本地根目录时，不再误报 `agent_tasks_disabled`，改为返回独立的 `token_missing_writable_root` 错误码与清晰提示。
 - **区分 Windows 沙箱初始化失败与 Worktree Git 元数据拒写指引**（[#78](https://github.com/Aenvo/MuseLink/issues/78)）：完善受限环境下执行 `git commit` 被拒时的指引与诊断分类，避免 Worker 误释放任务或把两类 Windows 故障混为一谈。
+- **修复远程审批台长文本排版溢出、配对码提示与全部令牌停用时的权限页引导**：优化移动端与 Safari `/approval` 协作方案页长风险标签换行及英文单词自然折行，修正跨设备配对码位数文案、全部 Muse 令牌停用时权限页的引导提示，以及开发隔离模式下远程审批台的本地暴露面标识。
+  - 对应 `core/remote_approval_assets/app.css`、`service.rs::exposure_info`、`remote-approval-panel.tsx`、`pages/roots.tsx` 与四语 `messages.ts`。
 
 ## [v0.7.5] - 2026-12-27
 
