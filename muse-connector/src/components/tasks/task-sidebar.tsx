@@ -161,9 +161,6 @@ function TaskTreeItem({
                 <>
                   <ArrowRight className="size-3 shrink-0 opacity-55" />
                   <AgentBrandLogo brand={targetMeta.brand} className="size-3.5 text-foreground/85" />
-                  <span className="truncate text-[10px] text-foreground/85">
-                    {targetMeta.label}
-                  </span>
                 </>
               ) : showWaitingPickup ? (
                 <>

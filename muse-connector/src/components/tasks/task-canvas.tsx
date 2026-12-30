@@ -13,7 +13,6 @@ import {
 import {
   AlertTriangle,
   ArrowRight,
-  FileText,
   GitBranch,
   Inbox,
   LayoutGrid,
@@ -1133,9 +1132,6 @@ export function TaskCanvas({
                     (task.status === "blocked_by_dependency" || task.cli_interrupted || task.host_restarted_stale);
 
                   const hasTags =
-                    Boolean(targetMeta && !task.worker) ||
-                    Boolean(task.worktree_branch && !task.worktree_cleaned) ||
-                    task.handoff_files.length > 0 ||
                     Boolean(task.host_restarted_stale) ||
                     pendingMerge ||
                     hasDrift;
@@ -1225,6 +1221,14 @@ export function TaskCanvas({
                                   />
                                   <ModelLabel task={task} />
                                 </>
+                              ) : targetMeta ? (
+                                <>
+                                  <ArrowRight className="size-3 shrink-0 opacity-60" />
+                                  <AgentBrandLogo
+                                    brand={targetMeta.brand}
+                                    className="size-3.5 text-foreground/85"
+                                  />
+                                </>
                               ) : showWaitingPickup ? (
                                 <>
                                   <ArrowRight className="size-3 shrink-0 opacity-60" />
@@ -1257,27 +1261,10 @@ export function TaskCanvas({
 
                       {hasTags ? (
                         <div className="flex flex-wrap items-center gap-1">
-                          {targetMeta && !task.worker ? (
-                            <Badge variant="outline" className="gap-1 px-[7px] py-[2px] text-[10px] leading-none">
-                              <AgentBrandLogo brand={targetMeta.brand} className="size-[11px]" />
-                              {targetMeta.label}
-                            </Badge>
-                          ) : null}
                           {pendingMerge ? (
                             <Badge variant="outline" className="gap-1 border-link-accent/60 px-[7px] py-[2px] text-[10px] leading-none text-link-accent">
                               <GitBranch className="size-[11px]" />
                               {t("待合并")}
-                            </Badge>
-                          ) : task.worktree_branch && !task.worktree_cleaned ? (
-                            <Badge variant="outline" className="gap-1 px-[7px] py-[2px] text-[10px] leading-none">
-                              <GitBranch className="size-[11px]" />
-                              {t("独立副本")}
-                            </Badge>
-                          ) : null}
-                          {task.handoff_files.length > 0 ? (
-                            <Badge variant="secondary" className="gap-1 px-[7px] py-[2px] text-[10px] leading-none">
-                              <FileText className="size-[11px]" />
-                              {t("{0} 个交接件", task.handoff_files.length)}
                             </Badge>
                           ) : null}
                           {task.host_restarted_stale ? (

@@ -52,6 +52,7 @@ import { HandoffSection } from "@/components/tasks/handoff-section";
 import { MarkdownView } from "@/components/tasks/markdown-view";
 import {
   buildAgentPickupPrompt,
+  buildMuseAlignmentPrompt,
   buildMuseHandoffNotice,
   buildRejectionFeedbackPrompt,
   buildTroubleshootPrompt,
@@ -62,13 +63,14 @@ import {
   formatEventKind,
   formatTaskShortCode,
   formatTerminalReason,
+  getActiveAdviceEvalContext,
   getExternalAgentLabel,
   hasPendingWorktreeMerge,
   isArchivable,
   isReverseHandoff,
   isTerminal,
   orderClarificationOptions,
-  statusMeta,
+  partitionTaskAdvices,
   taskStatusMeta,
   trashCopy,
 } from "@/components/tasks/task-meta";
@@ -256,9 +258,15 @@ export function TaskDetail({
   const [troubleshootOpen, setTroubleshootOpen] = useState(false);
   const [troubleshootCopied, setTroubleshootCopied] = useState(false);
   const [rejectionCopied, setRejectionCopied] = useState(false);
+  const [alignmentCopied, setAlignmentCopied] = useState(false);
   const [summaryExpanded, setSummaryExpanded] = useState(false);
-  const [dismissedAdviceId, setDismissedAdviceId] = useState<string | null>(null);
+  const [dismissedAdviceKey, setDismissedAdviceKey] = useState<string | null>(null);
+  const [expandedAdviceGuardrails, setExpandedAdviceGuardrails] = useState<Record<string, boolean>>({});
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [prevAttemptOpen, setPrevAttemptOpen] = useState(false);
+  const [moreDetailsTab, setMoreDetailsTab] = useState<"process" | "events">("process");
+  const [copiedMetaField, setCopiedMetaField] = useState<"cwd" | "id" | null>(null);
+  const replyInputRef = useRef<HTMLInputElement | null>(null);
   const [selectedClarification, setSelectedClarification] = useState<{
     questionId: string;
     optionIndex: number;
@@ -282,9 +290,13 @@ export function TaskDetail({
 
   useEffect(() => {
     setSummaryExpanded(false);
-    setDismissedAdviceId(null);
+    setDismissedAdviceKey(null);
+    setExpandedAdviceGuardrails({});
+    setAlignmentCopied(false);
     setOverrideOpen(false);
-  }, [taskIdForReset, task?.latest_result?.revision]);
+    setMoreDetailsTab("process");
+    setCopiedMetaField(null);
+  }, [taskIdForReset, task?.latest_result?.revision, task?.plan?.revision]);
 
   useEffect(() => {
     setNoticeCopied(false);
@@ -303,6 +315,12 @@ export function TaskDetail({
   useEffect(() => {
     setSelectedClarification(null);
   }, [taskIdForReset, currentTaskStatus, unansweredClarificationKey]);
+
+  useEffect(() => {
+    setPrevAttemptOpen(
+      currentTaskStatus === "queued" || currentTaskStatus === "escalated_to_user",
+    );
+  }, [taskIdForReset, currentTaskStatus]);
 
   useEffect(() => {
     const prev = prevTaskStateRef.current;
@@ -671,6 +689,66 @@ export function TaskDetail({
     }
   };
 
+  const copyMuseAlignment = async () => {
+    try {
+      const prompt = buildMuseAlignmentPrompt(
+        language,
+        task,
+        spaceLabel || t("默认空间"),
+      );
+      await navigator.clipboard.writeText(prompt);
+      setAlignmentCopied(true);
+      toast.success(t("对齐摘要已复制，可粘贴到 {0} 的对话中", museLabel));
+      window.setTimeout(() => setAlignmentCopied(false), 2200);
+    } catch {
+      toast.error(t("复制失败，请手动选中复制。"));
+    }
+  };
+
+  const adoptAdviceIntoReplyInput = (adviceSummary: string) => {
+    onReplyTextChange(adviceSummary.trim());
+    window.requestAnimationFrame(() => {
+      replyInputRef.current?.focus();
+    });
+  };
+
+  const copyMetaValue = async (field: "cwd" | "id", value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedMetaField(field);
+      toast.success(field === "cwd" ? t("路径已复制") : t("任务 ID 已复制"));
+      window.setTimeout(() => {
+        setCopiedMetaField((prev) => (prev === field ? null : prev));
+      }, 2000);
+    } catch {
+      toast.error(t("复制失败，请手动选中复制。"));
+    }
+  };
+
+  const formatEventTimeShort = (iso: string) => {
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return "";
+    try {
+      return new Intl.DateTimeFormat(language, {
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      }).format(date);
+    } catch {
+      return "";
+    }
+  };
+
+  const formatEventTimeFull = (iso: string) => {
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return iso;
+    try {
+      return date.toLocaleString(language, { hour12: false });
+    } catch {
+      return iso;
+    }
+  };
+
   const copyTroubleshootPrompt = async (target: "muse" | "agent", reasonText: string) => {
     setTroubleshootOpen(false);
     try {
@@ -844,18 +922,72 @@ export function TaskDetail({
           </>
         ) : null}
       </div>
-      {shortProject ? (
-        <AppTooltip content={pathTip} side="bottom" align="start" className="max-w-sm break-all">
-          <p
+      {(() => {
+        const showInplaceNotice =
+          task.status === "awaiting_approval" && !reverse && task.workspace_mode === "inplace";
+        const showSkipPlanNotice =
+          task.status === "awaiting_approval" && !reverse && !task.spec.require_plan_review;
+        if (!shortProject && !showInplaceNotice && !showSkipPlanNotice) return null;
+        return (
+          <div
             className={cn(
-              "w-fit max-w-full truncate font-mono leading-snug text-muted-foreground/85",
+              "flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 leading-snug",
               isCanvas ? "text-[11px]" : "text-xs",
             )}
           >
-            {shortProject}
-          </p>
-        </AppTooltip>
-      ) : null}
+            {shortProject ? (
+              <AppTooltip
+                content={pathTip}
+                side="bottom"
+                align="start"
+                className="max-w-sm break-all"
+              >
+                <span className="max-w-full truncate font-mono text-muted-foreground/85">
+                  {shortProject}
+                </span>
+              </AppTooltip>
+            ) : null}
+            {showInplaceNotice ? (
+              <>
+                {shortProject ? (
+                  <span aria-hidden="true" className="text-muted-foreground/55">
+                    ·
+                  </span>
+                ) : null}
+                <AppTooltip
+                  content={t("不创建独立副本，Agent 将直接修改此目录中的文件")}
+                  side="bottom"
+                  align="start"
+                  className="max-w-xs"
+                >
+                  <span className="cursor-help text-status-warning">
+                    {t("原地修改")}
+                  </span>
+                </AppTooltip>
+              </>
+            ) : null}
+            {showSkipPlanNotice ? (
+              <>
+                {shortProject || showInplaceNotice ? (
+                  <span aria-hidden="true" className="text-muted-foreground/55">
+                    ·
+                  </span>
+                ) : null}
+                <AppTooltip
+                  content={t("此任务将直接进入执行，不经过方案审阅步骤")}
+                  side="bottom"
+                  align="start"
+                  className="max-w-xs"
+                >
+                  <span className="cursor-help text-status-warning">
+                    {t("跳过方案审阅")}
+                  </span>
+                </AppTooltip>
+              </>
+            ) : null}
+          </div>
+        );
+      })()}
     </div>
   );
 
@@ -870,7 +1002,9 @@ export function TaskDetail({
     Boolean(task.latest_result) &&
     (task.status === "awaiting_review" ||
       task.status === "completed" ||
-      task.status === "escalated_to_user");
+      task.status === "escalated_to_user" ||
+      task.status === "timed_out" ||
+      task.status === "failed");
   const isPlanFocus = Boolean(task.plan) && task.status === "awaiting_plan_review";
   const isClarificationFocus = task.clarifications.length > 0 && task.status === "needs_input";
   const isDependencyBlockedFocus = task.status === "blocked_by_dependency";
@@ -943,27 +1077,18 @@ export function TaskDetail({
     resultSummary.trim().length > 260 || resultSummary.split("\n").length > 6;
   const resultRevision = task.latest_result?.revision ?? 1;
   const resultRevLabel = resultRevision > 1 ? t("第 {0} 轮", resultRevision) : "";
-  const resultGitHeader = task.latest_result?.git_evidence.git_available
-    ? [
-        task.latest_result.git_evidence.branch ?? "HEAD",
-        `${task.latest_result.git_evidence.base_commit ?? "?"} → ${task.latest_result.git_evidence.head_commit ?? "?"}`,
-        resultRevLabel,
-      ]
-        .filter(Boolean)
-        .join(" · ")
-    : resultRevLabel;
 
   const systemFailedChecklist = (task.latest_result?.checklist ?? []).filter(
     (item) => item.source === "system_verified" && item.status !== "passed",
   );
-  const reportedChecklist = (task.latest_result?.checklist ?? []).filter(
-    (item) => item.source !== "system_verified",
+  const reportedFailedChecklist = (task.latest_result?.checklist ?? []).filter(
+    (item) => item.source !== "system_verified" && item.status !== "passed",
   );
   const systemFailedRuns = (task.latest_result?.verification_runs ?? []).filter(
     (run) => run.source === "system_verified" && run.exit_code !== 0,
   );
-  const reportedRuns = (task.latest_result?.verification_runs ?? []).filter(
-    (run) => run.source !== "system_verified",
+  const reportedFailedRuns = (task.latest_result?.verification_runs ?? []).filter(
+    (run) => run.source !== "system_verified" && run.exit_code !== 0,
   );
   const claimDriftNotices = task.last_claim_drift_notices ?? [];
   const claimStaleRefs = task.last_claim_stale_context_refs ?? [];
@@ -973,19 +1098,16 @@ export function TaskDetail({
     (task.side_effects ?? []).filter((item) => item.reversible === false).length +
     (task.irreversible_side_effects_dropped ?? 0);
   const reportedUnverified = task.latest_result?.unverified ?? [];
-  const hasAgentReportedBlock = Boolean(
-    task.latest_result &&
-      (reportedChecklist.length > 0 ||
-        reportedRuns.length > 0 ||
-        reportedUnverified.length > 0),
-  );
+  const allFailedChecklist = [...systemFailedChecklist, ...reportedFailedChecklist];
+  const allFailedRuns = [...systemFailedRuns, ...reportedFailedRuns];
   const hasResultAlerts = Boolean(
     task.latest_result &&
       (task.latest_result.git_evidence.drift_warnings.length > 0 ||
         hasClaimIntegrityWarnings ||
         irreversibleSideEffectCount > 0 ||
-        systemFailedChecklist.length > 0 ||
-        systemFailedRuns.length > 0),
+        allFailedChecklist.length > 0 ||
+        allFailedRuns.length > 0 ||
+        reportedUnverified.length > 0),
   );
 
   const resultSection = task.latest_result ? (
@@ -996,14 +1118,23 @@ export function TaskDetail({
             {t("交付结果")}
           </span>
           {task.status === "completed" && task.result_ack_required ? (
-            <Badge
-              variant={task.result_acked_at ? "secondary" : "outline"}
-              className="px-1.5 py-0 text-[10px]"
+            <AppTooltip
+              content={
+                task.result_acked_at
+                  ? t("该任务完成验收后，结果已同步给 {0}", museLabel)
+                  : t("该任务完成验收后，等待 {0} 下次拉取结果", museLabel)
+              }
+              side="bottom"
             >
-              {task.result_acked_at
-                ? t("{0} 已签收结果", museLabel)
-                : t("等待 {0} 签收结果", museLabel)}
-            </Badge>
+              <Badge
+                variant={task.result_acked_at ? "secondary" : "outline"}
+                className="px-1.5 py-0 text-[10px]"
+              >
+                {task.result_acked_at
+                  ? t("已同步给 {0}", museLabel)
+                  : t("待同步给 {0}", museLabel)}
+              </Badge>
+            </AppTooltip>
           ) : null}
           {task.latest_result.git_evidence.server_finalized_commit ? (
             <AppTooltip
@@ -1026,10 +1157,34 @@ export function TaskDetail({
             </AppTooltip>
           ) : null}
         </div>
-        {resultGitHeader ? (
-          <span className="truncate font-mono text-[11px] text-muted-foreground">
-            {resultGitHeader}
-          </span>
+        {resultRevLabel || (task.status === "awaiting_review" && !reverse) ? (
+          <div className="flex shrink-0 items-center gap-2">
+            {resultRevLabel ? (
+              <span className="truncate font-mono text-[11px] text-muted-foreground">
+                {resultRevLabel}
+              </span>
+            ) : null}
+            {task.status === "awaiting_review" && !reverse ? (
+              <AppTooltip
+                content={t("复制精简结论与改动文件清单，方便粘贴给 {0} 对齐意见（不含大段 Diff）", museLabel)}
+                side="bottom"
+                align="end"
+              >
+                <button
+                  type="button"
+                  onClick={() => void copyMuseAlignment()}
+                  className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-border bg-background/60 px-2 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:border-ring"
+                >
+                  {alignmentCopied ? (
+                    <Check className="size-3 shrink-0 text-status-success" />
+                  ) : (
+                    <Copy className="size-3 shrink-0" />
+                  )}
+                  <span>{alignmentCopied ? t("已复制") : t("复制给 {0}", museLabel)}</span>
+                </button>
+              </AppTooltip>
+            ) : null}
+          </div>
         ) : null}
       </div>
 
@@ -1073,192 +1228,135 @@ export function TaskDetail({
         </div>
       ) : null}
 
-      {/* 2. 仅异常时展示的风险告警（只报异常，不报平安） */}
-      {hasResultAlerts ? (
-        <div className="flex flex-col gap-1.5 border-t border-border/60 pt-2.5">
-          {task.latest_result.git_evidence.drift_warnings.length > 0 ? (
-            <div className="flex flex-col gap-1 rounded-md border border-status-error/45 bg-status-error/10 p-2.5 text-xs text-status-error">
-              <span className="font-medium">{t("检测到超出约定范围或敏感路径改动")}</span>
-              {task.latest_result.git_evidence.drift_warnings.map((w, i) => (
-                <span key={i}>{w}</span>
-              ))}
-            </div>
-          ) : null}
+      {/* 2. 仅异常时展示的统一核查提醒条（一行极简折叠，无大框堆叠与啰嗦拼词；含自报未通过/待验证项） */}
+      {hasResultAlerts ? (() => {
+        const driftWarnings = task.latest_result.git_evidence.drift_warnings;
+        const hasErrorSeverity =
+          driftWarnings.length > 0 ||
+          allFailedChecklist.some((item) => item.status === "failed") ||
+          allFailedRuns.length > 0;
+        const alertCount =
+          (driftWarnings.length > 0 ? 1 : 0) +
+          (hasClaimIntegrityWarnings ? 1 : 0) +
+          (irreversibleSideEffectCount > 0 ? 1 : 0) +
+          allFailedChecklist.length +
+          allFailedRuns.length +
+          reportedUnverified.length;
 
-          {hasClaimIntegrityWarnings ? (
-            <div className="flex min-w-0 flex-col gap-1 rounded-md border border-status-warning/40 bg-status-warning/10 p-2.5 text-xs text-status-warning">
-              <span className="font-medium">{t("接手后仓库或引用文件有变更")}</span>
-              {claimDriftNotices.map((notice, i) => (
-                <span key={`drift-${i}`} className="min-w-0 [overflow-wrap:anywhere] text-foreground/90">
-                  {notice}
+        return (
+          <details className="group rounded-[10px] border border-border/80 bg-background/40 px-3 py-2">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs select-none">
+              <span className="inline-flex min-w-0 items-center gap-1.5">
+                <ChevronRight className="size-3.5 shrink-0 text-muted-foreground transition-transform group-open:rotate-90" />
+                <AlertTriangle
+                  className={cn(
+                    "size-3.5 shrink-0",
+                    hasErrorSeverity ? "text-status-error" : "text-status-warning",
+                  )}
+                />
+                <span className="font-medium text-foreground">
+                  {t("核查提醒")}
                 </span>
-              ))}
-              {claimStaleRefs.length > 0 ? (
-                <span className="min-w-0 [overflow-wrap:anywhere] text-foreground/90">
-                  {t("引用文件已变化或不可读：{0}", claimStaleRefs.join(", "))}
-                </span>
-              ) : null}
-            </div>
-          ) : null}
-
-          {irreversibleSideEffectCount > 0 ? (
-            <div className="flex items-center gap-1.5 rounded-md border border-status-warning/40 bg-status-warning/10 px-2.5 py-1.5 text-xs text-status-warning">
-              <AlertTriangle className="size-3.5 shrink-0" />
-              <span>
-                {t("包含 {0} 项不可逆外部操作，可在下方「交接备忘」核对详情。", irreversibleSideEffectCount)}
               </span>
-            </div>
-          ) : null}
+              <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
+                {alertCount}
+              </span>
+            </summary>
 
-          {systemFailedChecklist.map((item, idx) => (
-            <div key={`sysc-${idx}`} className="flex items-start gap-1.5 text-xs leading-[18px]">
-              {item.status === "failed" ? (
-                <XCircle className="mt-0.5 size-3.5 shrink-0 text-status-error" />
-              ) : (
-                <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-status-warning" />
-              )}
-              <div className="min-w-0 flex-1">
-                <span className="text-foreground/90">{item.criterion}</span>
-                {item.evidence ? (
-                  <span className="ml-1.5 text-muted-foreground">— {item.evidence}</span>
-                ) : null}
-              </div>
-            </div>
-          ))}
+            <div className="mt-2 flex flex-col gap-1.5 border-t border-border/50 pt-2 pl-5 text-xs leading-[18px]">
+              {driftWarnings.map((w, i) => (
+                <div key={`dw-${i}`} className="flex items-start gap-1.5 text-status-error">
+                  <span aria-hidden="true" className="mt-[7px] size-1.5 shrink-0 rounded-full bg-status-error" />
+                  <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{w}</span>
+                </div>
+              ))}
 
-          {systemFailedRuns.map((run, idx) => (
-            <div
-              key={`sysr-${idx}`}
-              className="flex items-center justify-between gap-2 rounded-md border border-status-error/35 bg-status-error/5 px-2.5 py-1.5 text-xs"
-            >
-              <code className="truncate font-mono text-[11px] text-foreground/90">
-                {run.command}
-              </code>
-              <Badge variant="danger" className="shrink-0 px-1.5 py-0 font-mono text-[10px] leading-4">
-                exit {run.exit_code}
-              </Badge>
+              {claimDriftNotices.map((notice, i) => (
+                <div key={`drift-${i}`} className="flex items-start gap-1.5 text-foreground/90">
+                  <span aria-hidden="true" className="mt-[7px] size-1.5 shrink-0 rounded-full bg-status-warning" />
+                  <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{notice}</span>
+                </div>
+              ))}
+
+              {claimStaleRefs.length > 0 ? (
+                <div className="flex items-start gap-1.5 text-foreground/90">
+                  <span aria-hidden="true" className="mt-[7px] size-1.5 shrink-0 rounded-full bg-status-warning" />
+                  <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                    {t("引用文件已变化或不可读：{0}", claimStaleRefs.join(", "))}
+                  </span>
+                </div>
+              ) : null}
+
+              {irreversibleSideEffectCount > 0 ? (
+                <div className="flex items-start gap-1.5 text-status-warning">
+                  <span aria-hidden="true" className="mt-[7px] size-1.5 shrink-0 rounded-full bg-status-warning" />
+                  <span className="min-w-0 flex-1">
+                    {t("包含 {0} 项不可逆外部操作，可在下方「交接备忘」核对详情。", irreversibleSideEffectCount)}
+                  </span>
+                </div>
+              ) : null}
+
+              {allFailedChecklist.map((item, idx) => (
+                <div key={`sysc-${idx}`} className="flex items-start gap-1.5">
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "mt-[7px] size-1.5 shrink-0 rounded-full",
+                      item.status === "failed" ? "bg-status-error" : "bg-status-warning",
+                    )}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <span className="text-foreground/90">{item.criterion}</span>
+                    {item.evidence ? (
+                      <span className="ml-1.5 text-muted-foreground">— {item.evidence}</span>
+                    ) : null}
+                  </div>
+                </div>
+              ))}
+
+              {allFailedRuns.map((run, idx) => (
+                <div
+                  key={`sysr-${idx}`}
+                  className="flex items-center justify-between gap-2 rounded bg-muted/40 px-2 py-1"
+                >
+                  <code className="truncate font-mono text-[11px] text-foreground/90">
+                    {run.command}
+                  </code>
+                  <Badge variant="danger" className="shrink-0 px-1.5 py-0 font-mono text-[10px] leading-4">
+                    exit {run.exit_code}
+                  </Badge>
+                </div>
+              ))}
+
+              {reportedUnverified.map((item, idx) => (
+                <div key={`unv-${idx}`} className="flex items-start gap-1.5 text-status-warning">
+                  <span aria-hidden="true" className="mt-[7px] size-1.5 shrink-0 rounded-full bg-status-warning" />
+                  <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{item}</span>
+                </div>
+              ))}
             </div>
-          ))}
-        </div>
-      ) : null}
+          </details>
+        );
+      })() : null}
 
       {/* 3. 实际代码改动（Git Diff，默认直出） */}
       {task.latest_result.git_evidence.git_available ? (
-        <div className="border-t border-border/60 pt-2.5">
-          <DiffViewer
-            taskId={task.task_id}
-            revision={task.latest_result.revision}
-            changedFiles={task.latest_result.git_evidence.task_changed_files}
-            sensitivePaths={task.latest_result.git_evidence.sensitive_paths_touched}
-            outOfScopePaths={task.latest_result.git_evidence.out_of_scope_paths_touched}
-            diffStat={task.latest_result.git_evidence.diff_stat}
-            worktreeCleaned={task.worktree_cleaned}
-            branch={task.latest_result.git_evidence.branch}
-            baseCommit={task.latest_result.git_evidence.base_commit}
-            headCommit={task.latest_result.git_evidence.head_commit}
-          />
-        </div>
+        <DiffViewer
+          taskId={task.task_id}
+          revision={task.latest_result.revision}
+          changedFiles={task.latest_result.git_evidence.task_changed_files}
+          sensitivePaths={task.latest_result.git_evidence.sensitive_paths_touched}
+          outOfScopePaths={task.latest_result.git_evidence.out_of_scope_paths_touched}
+          diffStat={task.latest_result.git_evidence.diff_stat}
+          worktreeCleaned={task.worktree_cleaned}
+          branch={task.latest_result.git_evidence.branch}
+          baseCommit={task.latest_result.git_evidence.base_commit}
+          headCommit={task.latest_result.git_evidence.head_commit}
+        />
       ) : !reverse ? (
         <span className="border-t border-border/60 pt-2 text-caption text-muted-foreground">
           {t("目标目录非 Git 仓库，跳过 Git 变更比对。")}
         </span>
-      ) : null}
-
-      {/* 4. Agent 自报明细（默认折叠为 1 行摘要，避免挤占 Diff 主视野） */}
-      {hasAgentReportedBlock ? (
-        <details className="group border-t border-border/60 pt-2">
-          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs text-muted-foreground select-none hover:text-foreground">
-            <span className="inline-flex items-center gap-1.5 font-medium">
-              <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
-              <span>{t("Agent 自报")}</span>
-              <span className="font-normal opacity-80">
-                {[
-                  reportedChecklist.length > 0 ? t("{0} 项自检", reportedChecklist.length) : null,
-                  reportedRuns.length > 0 ? t("{0} 条命令", reportedRuns.length) : null,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
-              </span>
-            </span>
-            {reportedUnverified.length > 0 ? (
-              <Badge variant="warning" className="shrink-0 px-1.5 py-0 text-[10px]">
-                {t("{0} 项待验证", reportedUnverified.length)}
-              </Badge>
-            ) : null}
-          </summary>
-          <div className="mt-2.5 flex flex-col gap-2.5">
-            {reportedChecklist.length > 0 ? (
-              <div className="flex flex-col gap-1">
-                {reportedChecklist.map((item, idx) => (
-                  <div
-                    key={idx}
-                    className="flex items-start gap-1.5 text-xs leading-[18px]"
-                  >
-                    {item.status === "passed" ? (
-                      <CheckCircle2 className="mt-0.5 size-3.5 shrink-0 text-status-success" />
-                    ) : item.status === "failed" ? (
-                      <XCircle className="mt-0.5 size-3.5 shrink-0 text-status-error" />
-                    ) : (
-                      <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-status-warning" />
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <span className="text-foreground/90">{item.criterion}</span>
-                      {item.source === "peer_reviewed" ? (
-                        <Badge variant="outline" className="ml-1.5 px-1.5 py-0 text-[10px]">
-                          {t("他方复核")}
-                        </Badge>
-                      ) : null}
-                      {item.evidence ? (
-                        <span className="ml-1.5 text-muted-foreground">— {item.evidence}</span>
-                      ) : null}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ) : null}
-
-            {reportedRuns.length > 0 ? (
-              <div className="flex flex-col gap-1">
-                {reportedRuns.map((run, idx) => (
-                  <div
-                    key={idx}
-                    className="flex items-center justify-between gap-2 rounded-md border border-border/60 bg-background/50 px-2.5 py-1.5 text-xs"
-                  >
-                    <code className="truncate font-mono text-[11px] text-foreground/90">
-                      {run.command}
-                    </code>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      {run.source === "peer_reviewed" ? (
-                        <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
-                          {t("他方复核")}
-                        </Badge>
-                      ) : null}
-                      <Badge
-                        variant={run.exit_code === 0 ? "secondary" : "danger"}
-                        className="shrink-0 px-1.5 py-0 font-mono text-[10px] leading-4"
-                      >
-                        exit {run.exit_code}
-                      </Badge>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ) : null}
-
-            {reportedUnverified.length > 0 ? (
-              <div className="flex flex-col gap-1">
-                <span className="text-[11px] font-medium text-muted-foreground">
-                  {t("待验证项")}
-                </span>
-                <ul className="list-disc space-y-0.5 pl-4 text-xs leading-[18px] text-status-warning">
-                  {reportedUnverified.map((item, idx) => (
-                    <li key={idx}>{item}</li>
-                  ))}
-                </ul>
-              </div>
-            ) : null}
-          </div>
-        </details>
       ) : null}
     </div>
   ) : null;
@@ -1282,10 +1380,29 @@ export function TaskDetail({
 
   const planSection = task.plan ? (
     isPlanFocus ? (
-      <div className="flex flex-col gap-2.5 rounded-lg border border-status-warning/40 bg-card/60 p-3">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-medium text-foreground">{t("修改方案确认")}</span>
-          <Badge variant="warning">{t("待确认")}</Badge>
+      <div className="flex flex-col gap-2.5 rounded-[10px] border border-border bg-card/45 p-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-medium text-foreground">{t("修改方案")}</span>
+          {!reverse ? (
+            <AppTooltip
+              content={t("复制精简结论与改动文件清单，方便粘贴给 {0} 对齐意见（不含大段 Diff）", museLabel)}
+              side="bottom"
+              align="end"
+            >
+              <button
+                type="button"
+                onClick={() => void copyMuseAlignment()}
+                className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-border bg-background/60 px-2 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:border-ring"
+              >
+                {alignmentCopied ? (
+                  <Check className="size-3 shrink-0 text-status-success" />
+                ) : (
+                  <Copy className="size-3 shrink-0" />
+                )}
+                <span>{alignmentCopied ? t("已复制") : t("复制给 {0}", museLabel)}</span>
+              </button>
+            </AppTooltip>
+          ) : null}
         </div>
         <MarkdownView content={task.plan.summary} />
         {task.plan.files_to_touch.length > 0 ? (
@@ -1360,16 +1477,16 @@ export function TaskDetail({
   ) : null;
 
   const clarificationFocusSection = isClarificationFocus ? (
-    <div className="flex flex-col gap-2 rounded-lg border border-status-warning/40 bg-card/60 p-3">
+    <div className="flex flex-col gap-2.5 rounded-[10px] border border-status-warning/40 bg-card/60 p-3.5">
       <span className="text-xs font-medium text-foreground">
         {t("{0} 需要你确认", questionSenderLabel)}
       </span>
-      {task.clarifications.map((q) => (
-        <div key={q.id} className="flex flex-col gap-1.5 rounded bg-muted/40 p-2.5 text-xs">
-          <span className="font-medium text-foreground">
-            {t("{0} 提问：", questionSenderLabel)}
-            {q.question}
-          </span>
+      <div className="divide-y divide-border/50">
+        {task.clarifications.map((q) => (
+          <div key={q.id} className="flex flex-col gap-2 py-2 first:pt-0 last:pb-0 text-xs">
+            <span className="text-[13px] leading-[19px] font-medium text-foreground">
+              {q.question}
+            </span>
           {!q.answer && q.options && q.options.length > 0 ? (() => {
             const orderedOptions = orderClarificationOptions(q.options, q.recommended_index);
             const activeSelection =
@@ -1487,6 +1604,7 @@ export function TaskDetail({
           ) : null}
         </div>
       ))}
+      </div>
     </div>
   ) : null;
 
@@ -1830,6 +1948,9 @@ export function TaskDetail({
         ? t("复制给 {0}", effectiveTargetMeta.label)
         : t("复制任务指令");
 
+      const queuedStickyBanner =
+        assignedUnavailableBanner ?? queuedUnclaimedBanner ?? mcpSetupHintBanner;
+
       if (
         (primaryCliTool || (availableCliTools.length > 0 && (!effectiveTarget || effectiveTargetManaged))) &&
         onRunWithCli
@@ -1847,9 +1968,7 @@ export function TaskDetail({
           allowBottomToolSwitch && (nextRun || !effectiveTarget) ? choice.tool : undefined;
         return (
           <div className="flex min-w-0 flex-col gap-2">
-            {assignedUnavailableBanner}
-            {queuedUnclaimedBanner}
-            {mcpSetupHintBanner}
+            {queuedStickyBanner}
             <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
               <AppTooltip content={copyPickupTip} side="top" align="start">
                 <Button
@@ -1893,9 +2012,7 @@ export function TaskDetail({
 
       return (
         <div className="flex flex-col gap-2">
-          {assignedUnavailableBanner}
-          {queuedUnclaimedBanner}
-          {mcpSetupHintBanner}
+          {queuedStickyBanner}
           <div className={stickyRowClass}>
             <span className="inline-flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
               {effectiveTargetMeta && !effectiveTargetManaged ? (
@@ -1937,6 +2054,7 @@ export function TaskDetail({
       return (
         <div className={isCanvas ? "flex flex-col gap-2" : "flex flex-col gap-2 sm:flex-row sm:items-center"}>
           <Input
+            ref={replyInputRef}
             value={replyText}
             onChange={(e) => onReplyTextChange(e.target.value)}
             placeholder={t("选填：方案意见（打回时必填）")}
@@ -1999,41 +2117,34 @@ export function TaskDetail({
       );
     }
     if (task.status === "awaiting_review") {
-      const userOnlyAcceptance = task.effective_acceptance_mode === "user";
       return (
-        <div className="flex flex-col gap-1.5">
-          {userOnlyAcceptance ? (
-            <span className="text-[11px] text-muted-foreground">
-              {t("此空间要求桌面人工验收")}
-            </span>
-          ) : null}
-          <div className={isCanvas ? "flex flex-col gap-2" : "flex flex-col gap-2 sm:flex-row sm:items-center"}>
-            <Input
-              value={replyText}
-              onChange={(e) => onReplyTextChange(e.target.value)}
-              placeholder={t("验收意见（打回返工时必填）")}
-              className={cn("flex-1 text-xs", isCanvas ? "h-7" : "h-8")}
-            />
-            <div className="flex shrink-0 items-center gap-2">
-              <Button
-                size="sm"
-                variant="warning"
-                className={stickyBtnClass}
-                disabled={busy || !replyText.trim()}
-                onClick={() => onReply(task.task_id, "request_revision", replyText)}
-              >
-                {t("打回返工")}
-              </Button>
-              <Button
-                size="sm"
-                className={stickyBtnClass}
-                disabled={busy}
-                onClick={() => onReply(task.task_id, "accept", replyText)}
-              >
-                <CheckCircle2 data-icon="inline-start" className="size-3.5" />
-                {t("验收通过")}
-              </Button>
-            </div>
+        <div className={isCanvas ? "flex flex-col gap-2" : "flex flex-col gap-2 sm:flex-row sm:items-center"}>
+          <Input
+            ref={replyInputRef}
+            value={replyText}
+            onChange={(e) => onReplyTextChange(e.target.value)}
+            placeholder={t("验收意见（打回返工时必填）")}
+            className={cn("flex-1 text-xs", isCanvas ? "h-7" : "h-8")}
+          />
+          <div className="flex shrink-0 items-center gap-2">
+            <Button
+              size="sm"
+              variant="warning"
+              className={stickyBtnClass}
+              disabled={busy || !replyText.trim()}
+              onClick={() => onReply(task.task_id, "request_revision", replyText)}
+            >
+              {t("打回返工")}
+            </Button>
+            <Button
+              size="sm"
+              className={stickyBtnClass}
+              disabled={busy}
+              onClick={() => onReply(task.task_id, "accept", replyText)}
+            >
+              <CheckCircle2 data-icon="inline-start" className="size-3.5" />
+              {t("验收通过")}
+            </Button>
           </div>
         </div>
       );
@@ -2101,7 +2212,7 @@ export function TaskDetail({
       return (
         <div className={stickyRowClass}>
           <span className="text-xs text-muted-foreground">
-            {t("{0} 执行中，如遇限额或中断可随时换人接手", workerLabel)}
+            {t("{0} 执行中，如遇限额或中断可随时更换 Agent 接手", workerLabel)}
           </span>
           <Button
             size="sm"
@@ -2172,21 +2283,389 @@ export function TaskDetail({
         ? t("该任务已在确认阶段被拒绝。")
         : t("任务执行异常终止，请检查下方事件记录或副本状态。");
 
+  const partitionedAdvices = partitionTaskAdvices(task);
+  const currentAdvices = partitionedAdvices.current;
+  const historicalAdvices = partitionedAdvices.historical;
+  const highestAdviceStance = partitionedAdvices.highestStance;
+  const canForwardAdvice =
+    task.status === "awaiting_plan_review" || task.status === "awaiting_review";
+  const adviceEvalCount = task.advice_eval_count ?? 0;
+  const adviceEvalLimitReached = adviceEvalCount >= 6;
+  const isActionableAdviceStage =
+    canForwardAdvice ||
+    task.status === "needs_input" ||
+    task.status === "escalated_to_user";
+  const hasActiveAdvice = currentAdvices.length > 0 && isActionableAdviceStage;
+  const currentAdviceDismissKey = currentAdvices.map((a) => a.id).join(",");
+  const isAdviceDismissed =
+    Boolean(currentAdviceDismissKey) && dismissedAdviceKey === currentAdviceDismissKey;
+  const hasCurrentAdviceRisk =
+    highestAdviceStance === "concern" || highestAdviceStance === "caution";
+  const shouldExpandAdvice =
+    hasActiveAdvice && !isAdviceDismissed && hasCurrentAdviceRisk;
+  const promoteAdviceBeforeFocus =
+    shouldExpandAdvice && (isPlanFocus || isResultFocus);
+
+  const adviceStanceMeta = (stance: "concern" | "caution" | "support") =>
+    stance === "concern"
+      ? { variant: "danger" as const, label: t("存在偏差") }
+      : stance === "caution"
+        ? { variant: "warning" as const, label: t("需留意") }
+        : { variant: "secondary" as const, label: t("建议通过") };
+
+  const renderFlatHistoryList = (
+    entries: Array<{ advice: NonNullable<TaskDetailView["assistant_advices"]>[number]; supersededByResubmit: boolean }>,
+  ) => (
+    <div className="divide-y divide-border/50">
+      {entries.map(({ advice: item, supersededByResubmit }) => {
+        const hStance = adviceStanceMeta(item.stance);
+        const shortTime = formatEventTimeShort(item.created_at);
+        return (
+          <div
+            key={item.id}
+            className="flex min-w-0 flex-col gap-1 py-2 first:pt-1 last:pb-0.5 text-xs"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
+                <span className="truncate font-medium text-foreground/90">
+                  {formatEventActor(t, item.actor)}
+                </span>
+                {shortTime ? (
+                  <AppTooltip content={formatEventTimeFull(item.created_at)} side="top">
+                    <span className="shrink-0 font-mono text-[10px] opacity-75 tabular-nums">
+                      · {shortTime}
+                    </span>
+                  </AppTooltip>
+                ) : null}
+                {supersededByResubmit ? (
+                  <span className="shrink-0 opacity-75">· {t("已重提")}</span>
+                ) : null}
+              </span>
+              <Badge variant={hStance.variant} className="shrink-0 px-1.5 py-0 text-[10px]">
+                {hStance.label}
+              </Badge>
+            </div>
+            <MarkdownView
+              content={item.summary}
+              className="text-xs leading-[18px] text-muted-foreground"
+            />
+          </div>
+        );
+      })}
+    </div>
+  );
+
+  const activeAdviceSection = !hasActiveAdvice
+    ? null
+    : (() => {
+        const riskAdvices = currentAdvices.filter((a) => a.stance !== "support");
+        const supportAdvices = currentAdvices.filter((a) => a.stance === "support");
+        const primaryAdvices = riskAdvices.length > 0 ? riskAdvices : supportAdvices;
+        const secondarySupportAdvices = riskAdvices.length > 0 ? supportAdvices : [];
+
+        const uniquePrimarySources = Array.from(
+          new Set(primaryAdvices.map((a) => formatEventActor(t, a.actor))),
+        );
+        const headerTitle =
+          uniquePrimarySources.length > 1
+            ? t("{0} 等 · 预审意见", uniquePrimarySources[0])
+            : t("{0} · 预审意见", uniquePrimarySources[0]);
+        const topBadge = adviceStanceMeta(highestAdviceStance ?? "support");
+        const forwardTargetLabel =
+          task.worker?.worker_name ??
+          task.worker?.worker_kind ??
+          effectiveTargetMeta?.label ??
+          t("执行 Agent");
+
+        const renderForwardPayload = (summaryText: string) => {
+          const userNote = replyText.trim();
+          if (!userNote || userNote === summaryText.trim()) {
+            return summaryText;
+          }
+          return `${summaryText}\n\n${t("补充说明：")}${userNote}`;
+        };
+
+        const toggleAdviceGuardrails = (adviceId: string) => {
+          setExpandedAdviceGuardrails((prev) => ({
+            ...prev,
+            [adviceId]: !prev[adviceId],
+          }));
+        };
+
+        const itemsContent = (
+          <div className="flex min-w-0 flex-col gap-3">
+            {primaryAdvices.map((item, idx) => {
+              const itemBadge = adviceStanceMeta(item.stance);
+              const itemSource = formatEventActor(t, item.actor);
+              const showDifferentStance =
+                primaryAdvices.length > 1 && item.stance !== highestAdviceStance;
+              const showActorName = uniquePrimarySources.length > 1;
+              const showItemActions =
+                canForwardAdvice && item.stance !== "support";
+              const guardrails = item.referenced_guardrails ?? [];
+              const guardrailsOpen = Boolean(expandedAdviceGuardrails[item.id]);
+
+              return (
+                <div
+                  key={item.id}
+                  className={cn(
+                    "flex min-w-0 flex-col gap-2",
+                    idx > 0 && "border-t border-border/60 pt-2.5",
+                  )}
+                >
+                  {showDifferentStance || showActorName ? (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                      {showDifferentStance ? (
+                        <span
+                          className={cn(
+                            "font-medium",
+                            item.stance === "concern"
+                              ? "text-status-error"
+                              : "text-status-warning",
+                          )}
+                        >
+                          {itemBadge.label}
+                        </span>
+                      ) : null}
+                      {showDifferentStance && showActorName ? (
+                        <span className="text-muted-foreground/60">·</span>
+                      ) : null}
+                      {showActorName ? (
+                        <span className="font-medium text-muted-foreground">
+                          {itemSource}
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  <MarkdownView
+                    content={item.summary}
+                    className="text-[13px] leading-[19px] text-foreground/95"
+                  />
+
+                  {showItemActions || guardrails.length > 0 ? (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      {showItemActions ? (
+                        <>
+                          <AppTooltip
+                            content={
+                              adviceEvalLimitReached
+                                ? t("本任务转交核实已达上限（6/6），可直接决定或打回修改")
+                                : t(
+                                    "唤起 {0} 结合代码核实此疑点（不计入返工上限，已用 {1}/6 次；若底部已输入意见将一并附带）",
+                                    forwardTargetLabel,
+                                    adviceEvalCount,
+                                  )
+                            }
+                            side="bottom"
+                            align="start"
+                          >
+                            <span className="inline-flex">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                disabled={busy || adviceEvalLimitReached}
+                                className="h-7 gap-1.5 px-2.5 text-xs"
+                                onClick={() =>
+                                  onReply(
+                                    task.task_id,
+                                    "evaluate_advice",
+                                    renderForwardPayload(item.summary),
+                                  )
+                                }
+                              >
+                                <Send data-icon="inline-start" className="size-3" />
+                                <span>{t("转交 {0} 核实", forwardTargetLabel)}</span>
+                              </Button>
+                            </span>
+                          </AppTooltip>
+
+                          <AppTooltip
+                            content={t("填入底部意见框，可微调后直接点打回")}
+                            side="bottom"
+                          >
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              disabled={busy}
+                              className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+                              onClick={() => adoptAdviceIntoReplyInput(item.summary)}
+                            >
+                              {t("填入打回意见")}
+                            </Button>
+                          </AppTooltip>
+                        </>
+                      ) : null}
+
+                      {guardrails.length > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => toggleAdviceGuardrails(item.id)}
+                          className={cn(
+                            "inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground",
+                            showItemActions && "ml-auto",
+                          )}
+                        >
+                          <span>{t("引用条款（{0}）", guardrails.length)}</span>
+                          <ChevronDown
+                            className={cn(
+                              "size-3 shrink-0 transition-transform",
+                              guardrailsOpen && "rotate-180",
+                            )}
+                          />
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {guardrails.length > 0 && guardrailsOpen ? (
+                    <ul className="list-disc space-y-1 rounded-md bg-muted/35 py-2 pr-2.5 pl-6 text-[11px] leading-[17px] text-muted-foreground">
+                      {guardrails.map((rule, rIdx) => (
+                        <li key={rIdx} className="[overflow-wrap:anywhere]">
+                          {rule}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </div>
+              );
+            })}
+
+            {secondarySupportAdvices.length > 0 ? (
+              <details className="group border-t border-border/60 pt-2">
+                <summary className="flex cursor-pointer list-none items-center gap-1.5 text-[11px] text-muted-foreground select-none hover:text-foreground">
+                  <ChevronRight className="size-3 shrink-0 transition-transform group-open:rotate-90" />
+                  <span>{t("另有 {0} 条补充说明", secondarySupportAdvices.length)}</span>
+                </summary>
+                <div className="mt-2 divide-y divide-border/50 pl-4">
+                  {secondarySupportAdvices.map((item) => {
+                    const source = formatEventActor(t, item.actor);
+                    const guardrails = item.referenced_guardrails ?? [];
+                    return (
+                      <div
+                        key={item.id}
+                        className="flex min-w-0 flex-col gap-1 py-1.5 first:pt-0 last:pb-0 text-xs"
+                      >
+                        {uniquePrimarySources.length > 1 ||
+                        source !== uniquePrimarySources[0] ? (
+                          <span className="text-[11px] font-medium text-muted-foreground">
+                            {source}
+                          </span>
+                        ) : null}
+                        <MarkdownView
+                          content={item.summary}
+                          className="text-xs leading-[18px] text-muted-foreground"
+                        />
+                        {guardrails.length > 0 ? (
+                          <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-muted-foreground/80">
+                            {guardrails.map((rule, rIdx) => (
+                              <li key={rIdx} className="[overflow-wrap:anywhere]">
+                                {rule}
+                              </li>
+                            ))}
+                          </ul>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              </details>
+            ) : null}
+
+            {historicalAdvices.length > 0 ? (
+              <details className="group border-t border-border/60 pt-2">
+                <summary className="flex cursor-pointer list-none items-center gap-1.5 text-[11px] text-muted-foreground select-none hover:text-foreground">
+                  <ChevronRight className="size-3 shrink-0 transition-transform group-open:rotate-90" />
+                  <span>{t("更早的预审记录（{0}）", historicalAdvices.length)}</span>
+                </summary>
+                <div className="mt-1.5">{renderFlatHistoryList(historicalAdvices)}</div>
+              </details>
+            ) : null}
+          </div>
+        );
+
+        return shouldExpandAdvice ? (
+          <div
+            className={cn(
+              "flex min-w-0 flex-col gap-2.5 rounded-[10px] border p-3.5",
+              highestAdviceStance === "concern"
+                ? "border-status-error/40 bg-card/70"
+                : "border-status-warning/40 bg-card/70",
+            )}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <MuseLogo className="size-3.5 shrink-0" />
+                <span className="font-medium text-foreground">{headerTitle}</span>
+                <Badge
+                  variant={topBadge.variant}
+                  className="px-1.5 py-0 text-[10px]"
+                >
+                  {topBadge.label}
+                </Badge>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDismissedAdviceKey(currentAdviceDismissKey)}
+                className="shrink-0 cursor-pointer rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              >
+                {t("收起")}
+              </button>
+            </div>
+            {itemsContent}
+          </div>
+        ) : (
+          <details className="group rounded-[10px] border border-border/80 bg-card/40 px-3 py-2">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground">
+              <span className="inline-flex min-w-0 items-center gap-1.5">
+                <ChevronRight className="size-3.5 shrink-0 transition-transform group-open:rotate-90" />
+                <MuseLogo className="size-3.5 shrink-0" />
+                <span className="truncate">{headerTitle}</span>
+              </span>
+              <Badge
+                variant={topBadge.variant}
+                className="shrink-0 px-1.5 py-0 text-[10px]"
+              >
+                {topBadge.label}
+              </Badge>
+            </summary>
+            <div className="mt-2.5 border-t border-border/60 pt-2.5">
+              {itemsContent}
+            </div>
+          </details>
+        );
+      })();
+
+  const archivedAdviceEntries = !hasActiveAdvice
+    ? [
+        ...currentAdvices.map((advice) => ({ advice, supersededByResubmit: false })),
+        ...historicalAdvices,
+      ]
+    : [];
+
   const bodyContent = (
     <div className="flex min-w-0 flex-col gap-2 text-sm">
       {/* 1. 仅在异常 / 交棒 / 签收态展示状态提示横幅 */}
       {task.spec.parent_task_id ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs">
-          <span className="text-muted-foreground">
-            {t(
-              "子任务 · 受父任务 {0} 权限与边界约束",
-              parentTask
-                ? [formatTaskShortCode(parentTask.short_code), parentTask.spec.title]
-                    .filter(Boolean)
-                    .join(" ")
-                : task.spec.parent_task_id,
-            )}
-          </span>
+          <AppTooltip
+            content={t("子任务继承并受限于父任务的权限与工作区边界")}
+            side="bottom"
+            align="start"
+          >
+            <span className="min-w-0 truncate text-muted-foreground">
+              {t(
+                "父任务：{0}",
+                parentTask
+                  ? [formatTaskShortCode(parentTask.short_code), parentTask.spec.title]
+                      .filter(Boolean)
+                      .join(" ")
+                  : task.spec.parent_task_id,
+              )}
+            </span>
+          </AppTooltip>
           {parentTask &&
           onSelectDependencyTask &&
           !parentTask.archived &&
@@ -2196,7 +2675,7 @@ export function TaskDetail({
               onClick={() => onSelectDependencyTask(parentTask.task_id, parentTask.space_id)}
               className="inline-flex shrink-0 cursor-pointer items-center gap-1 font-medium text-link-accent hover:underline"
             >
-              <span>{t("查看父任务")}</span>
+              <span>{t("查看")}</span>
               <ArrowRight className="size-3" />
             </button>
           ) : parentTask && (parentTask.archived || archivedSpaceIds?.has(parentTask.space_id)) ? (
@@ -2219,7 +2698,7 @@ export function TaskDetail({
           <span className="text-foreground/85">{escalatedReasonText}</span>
           {isHandoffLimitEscalated ? (
             <span className="text-[11px] text-muted-foreground">
-              {t("确认换人放行后，仅将交接上限 +1 并重新入队，其他约束与独立副本改动均保持不变。")}
+              {t("确认更换 Agent 放行后，仅将交接上限 +1 并重新入队，其他约束与独立副本改动均保持不变。")}
             </span>
           ) : null}
         </div>
@@ -2339,8 +2818,9 @@ export function TaskDetail({
           ) : null}
           {cliRun.output_tail ? (
             <details className="group">
-              <summary className="cursor-pointer text-[11px] text-muted-foreground hover:text-foreground">
-                {t("查看工具输出日志")}
+              <summary className="inline-flex cursor-pointer list-none items-center gap-1 text-[11px] text-muted-foreground select-none hover:text-foreground">
+                <ChevronRight className="size-3 shrink-0 transition-transform group-open:rotate-90" />
+                <span>{t("查看工具输出日志")}</span>
               </summary>
               <pre className="mt-1.5 max-h-36 overflow-auto rounded bg-background/70 p-2 font-mono text-[11px] whitespace-pre-wrap break-words text-foreground/85">
                 {cliRun.output_tail}
@@ -2373,108 +2853,114 @@ export function TaskDetail({
           const showExternalStopHint =
             task.status === "queued" && !releasedByWorker && !managedCliHandled && !previousCliExited;
           const externalAgentLabel = getExternalAgentLabel(task);
+          const prevSummaryText = showDistinctSummary ? prevSummary : prevReason;
+          const prevMetaParts = [
+            changedCount > 0 ? t("{0} 个改动文件", changedCount) : null,
+            task.previous_attempt.worktree_preserved ? t("已保留副本") : null,
+          ].filter(Boolean);
           return (
-            <div className="flex flex-col gap-2.5 rounded-[10px] border border-border bg-card/60 p-3 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <span className="font-medium text-foreground">{t("上次执行进度")}</span>
-                  {changedCount > 0 ? (
-                    <span className="text-[11px] text-muted-foreground tabular-nums">
-                      · {t("{0} 个改动文件", changedCount)}
+            <div className="min-w-0 rounded-[10px] border border-border/80 bg-card/45 px-3 py-2 text-xs">
+              <button
+                type="button"
+                aria-expanded={prevAttemptOpen}
+                onClick={() => setPrevAttemptOpen((v) => !v)}
+                className="flex w-full cursor-pointer items-center justify-between gap-2 text-left select-none"
+              >
+                <span className="inline-flex min-w-0 items-center gap-1.5">
+                  <ChevronRight
+                    className={cn(
+                      "size-3.5 shrink-0 text-muted-foreground transition-transform",
+                      prevAttemptOpen && "rotate-90",
+                    )}
+                  />
+                  <span className="shrink-0 font-medium text-foreground">
+                    {t("上次执行进度")}
+                  </span>
+                  {prevMetaParts.length > 0 ? (
+                    <span className="truncate text-[11px] text-muted-foreground tabular-nums">
+                      · {prevMetaParts.join(" · ")}
                     </span>
                   ) : null}
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
+                </span>
+              </button>
+
+              {prevAttemptOpen ? (
+                <div className="mt-2 flex flex-col gap-2 border-t border-border/60 pt-2">
                   {task.previous_attempt.auto_drafted ? (
-                    <Badge
-                      variant="warning"
-                      title={t("系统自动草拟，未经前序 Agent 确认")}
-                      className="px-1.5 py-0 text-[10px]"
-                    >
-                      {t("系统自动草拟")}
-                    </Badge>
+                    <p className="text-[11px] leading-[16px] text-status-warning/90">
+                      {t("未经前序 Agent 确认，请先核实当前工作区改动。")}
+                    </p>
                   ) : null}
-                  {task.previous_attempt.worktree_preserved ? (
-                    <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
-                      {t("已保留原独立副本")}
-                    </Badge>
-                  ) : null}
-                </div>
-              </div>
 
-              {task.previous_attempt.auto_drafted ? (
-                <p className="rounded-md border border-status-warning/35 bg-status-warning/10 px-2.5 py-1.5 text-[11px] leading-[16px] text-status-warning">
-                  {t("系统自动草拟，未经前序 Agent 确认，请先核实当前工作区改动。")}
-                </p>
-              ) : null}
-
-              {(prevReason || showDistinctSummary) ? (
-                <div className="flex flex-col gap-1.5">
-                  {prevReason ? (
-                    <p className="leading-[18px] text-muted-foreground">{prevReason}</p>
-                  ) : null}
-                  {showDistinctSummary ? (
+                  {prevSummaryText ? (
                     <MarkdownView
-                      content={prevSummary}
+                      content={prevSummaryText}
                       className="text-xs leading-[18px] text-foreground/95"
                     />
                   ) : null}
-                </div>
-              ) : null}
 
-              {prevUserNote ? (
-                <div className="flex flex-col gap-1 border-t border-border/60 pt-2">
-                  <span className="text-[11px] font-medium text-muted-foreground">
-                    {t("人工交接备注")}
-                  </span>
-                  <MarkdownView
-                    content={prevUserNote}
-                    className="text-xs leading-[18px] text-foreground/95"
-                  />
-                </div>
-              ) : null}
+                  {showDistinctSummary && prevReason ? (
+                    <p className="text-[11px] leading-[17px] text-muted-foreground">
+                      <span>{t("交接原因：")}</span>
+                      <span>{prevReason}</span>
+                    </p>
+                  ) : null}
 
-              {prevNextStep ? (
-                <div className="flex flex-col gap-1 border-t border-border/60 pt-2">
-                  <span className="text-[11px] font-medium text-muted-foreground">
-                    {t("下一步")}
-                  </span>
-                  <MarkdownView
-                    content={prevNextStep}
-                    className="text-xs leading-[18px] text-foreground/95"
-                  />
-                </div>
-              ) : null}
+                  {prevUserNote ? (
+                    <div className="flex flex-col gap-1 border-t border-border/50 pt-2">
+                      <span className="text-[11px] font-medium text-muted-foreground">
+                        {t("人工交接备注")}
+                      </span>
+                      <MarkdownView
+                        content={prevUserNote}
+                        className="text-xs leading-[18px] text-foreground/95"
+                      />
+                    </div>
+                  ) : null}
 
-              {prevUnverified.length > 0 ? (
-                <div className="flex flex-col gap-1 border-t border-border/60 pt-2">
-                  <span className="text-[11px] font-medium text-muted-foreground">
-                    {t("待验证项")}
-                  </span>
-                  <ul className="space-y-1">
-                    {prevUnverified.map((item, idx) => (
-                      <li
-                        key={idx}
-                        className="flex items-start gap-1.5 leading-[18px] text-foreground/85"
-                      >
-                        <span className="mt-[7px] size-1.5 shrink-0 rounded-full bg-status-warning" />
-                        <span className="min-w-0 flex-1">{item}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              ) : null}
+                  {prevNextStep ? (
+                    <div className="flex flex-col gap-1 border-t border-border/50 pt-2">
+                      <span className="text-[11px] font-medium text-muted-foreground">
+                        {t("下一步")}
+                      </span>
+                      <MarkdownView
+                        content={prevNextStep}
+                        className="text-xs leading-[18px] text-foreground/95"
+                      />
+                    </div>
+                  ) : null}
 
-              {showExternalStopHint ? (
-                <div className="border-t border-border/60 pt-2 text-[11px] leading-[17px] text-muted-foreground">
-                  {externalAgentLabel
-                    ? t(
-                        "如果 {0} 是在外部终端或独立应用中运行的，MuseLink 无法远程终止它。切换前请先到对应窗口停止当前任务，避免多个 Agent 同时修改同一目录引发冲突。",
-                        externalAgentLabel,
-                      )
-                    : t(
-                        "如果当前 Agent 是在外部终端或独立应用中运行的，MuseLink 无法远程终止它。切换前请先到对应窗口停止当前任务，避免多个 Agent 同时修改同一目录引发冲突。",
-                      )}
+                  {prevUnverified.length > 0 ? (
+                    <div className="flex flex-col gap-1 border-t border-border/50 pt-2">
+                      <span className="text-[11px] font-medium text-muted-foreground">
+                        {t("待验证项")}
+                      </span>
+                      <ul className="space-y-1">
+                        {prevUnverified.map((item, idx) => (
+                          <li
+                            key={idx}
+                            className="flex items-start gap-1.5 leading-[18px] text-foreground/85"
+                          >
+                            <span className="mt-[7px] size-1.5 shrink-0 rounded-full bg-status-warning" />
+                            <span className="min-w-0 flex-1">{item}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
+
+                  {showExternalStopHint ? (
+                    <div className="border-t border-border/50 pt-2 text-[11px] leading-[17px] text-muted-foreground">
+                      {externalAgentLabel
+                        ? t(
+                            "如果 {0} 是在外部终端或独立应用中运行的，MuseLink 无法远程终止它。切换前请先到对应窗口停止当前任务，避免多个 Agent 同时修改同一目录引发冲突。",
+                            externalAgentLabel,
+                          )
+                        : t(
+                            "如果当前 Agent 是在外部终端或独立应用中运行的，MuseLink 无法远程终止它。切换前请先到对应窗口停止当前任务，避免多个 Agent 同时修改同一目录引发冲突。",
+                          )}
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
             </div>
@@ -2482,191 +2968,73 @@ export function TaskDetail({
         })()
       ) : null}
 
-      {/* 2. 核心焦点对象置顶：先看事实与改动，再看助理意见 */}
-      {dependencyBlockedFocusSection}
-      {isPlanFocus ? planSection : null}
-      {clarificationFocusSection}
-      {isResultFocus ? resultSection : null}
-
-      {/* 2.5 Muse 助理意见（方向 A：完整建议 + 一键转交执行 Agent 核实，不阻断主人直接决定） */}
+      {/* 1.8 转交执行 Agent 核实进行中提示（打破核实黑盒；外部非托管 Agent 附复制兜底） */}
       {(() => {
-        const advices = task.assistant_advices ?? [];
-        if (advices.length === 0) return null;
-        const latestAdvice = advices[advices.length - 1];
-        const earlierAdvices = advices.slice(0, -1).reverse();
-        const adviceMatchesCurrentStage =
-          !latestAdvice.task_status || latestAdvice.task_status === task.status;
-        const adviceStageLabel = latestAdvice.task_status
-          ? statusMeta(t, latestAdvice.task_status).label
-          : null;
-        const canForwardAdvice =
-          task.status === "awaiting_plan_review" || task.status === "awaiting_review";
-        const adviceEvalLimitReached = (task.advice_eval_count ?? 0) >= 6;
-        const hasReplyInput =
-          canForwardAdvice || task.status === "needs_input";
-        const isDismissed = dismissedAdviceId === latestAdvice.id;
-        const shouldExpandAdvice =
-          !isDismissed &&
-          adviceMatchesCurrentStage &&
-          latestAdvice.stance !== "support" &&
-          (hasReplyInput || task.status === "escalated_to_user");
-        const stanceBadge =
-          latestAdvice.stance === "concern"
-            ? { variant: "danger" as const, label: t("存在偏差") }
-            : latestAdvice.stance === "caution"
-              ? { variant: "warning" as const, label: t("需留意") }
-              : { variant: "secondary" as const, label: t("建议通过") };
-        const adviceSourceLabel = formatEventActor(t, latestAdvice.actor);
-        const forwardTargetLabel =
+        const evalCtx = getActiveAdviceEvalContext(task);
+        if (!evalCtx) return null;
+        const evalWorkerLabel =
           task.worker?.worker_name ??
           task.worker?.worker_kind ??
           effectiveTargetMeta?.label ??
           t("执行 Agent");
-
-        const adviceBody = (
-          <div className="flex min-w-0 flex-col gap-2 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                <MuseLogo className="size-3.5 shrink-0" />
-                <span className="font-medium text-foreground">
-                  {t("{0} 助理参考意见（不阻断你的决定）", adviceSourceLabel)}
+        const needsExternalPickupHint = !effectiveTargetManaged && !cliActiveNow;
+        return (
+          <details className="group rounded-[10px] border border-border bg-card/60 px-3 py-2 text-xs">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 font-medium text-foreground select-none">
+              <span className="inline-flex min-w-0 items-center gap-1.5">
+                <ChevronRight className="size-3.5 shrink-0 text-muted-foreground transition-transform group-open:rotate-90" />
+                <span className="truncate">
+                  {t(
+                    "正在由 {0} 核实预审疑点（第 {1}/{2} 次）",
+                    evalWorkerLabel,
+                    evalCtx.evalCount,
+                    evalCtx.maxEvals,
+                  )}
                 </span>
-                <Badge variant={stanceBadge.variant} className="px-1.5 py-0 text-[10px]">
-                  {stanceBadge.label}
-                </Badge>
-                {!adviceMatchesCurrentStage && adviceStageLabel ? (
-                  <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
-                    {adviceStageLabel}
-                  </Badge>
-                ) : null}
-              </div>
-              {shouldExpandAdvice ? (
-                <button
-                  type="button"
-                  onClick={() => setDismissedAdviceId(latestAdvice.id)}
-                  className="shrink-0 cursor-pointer rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                >
-                  {t("收起/忽略")}
-                </button>
+              </span>
+              <Badge variant="info" className="shrink-0 px-1.5 py-0 text-[10px]">
+                {t("核实中")}
+              </Badge>
+            </summary>
+            <div className="mt-2 flex flex-col gap-2 border-t border-border/60 pt-2 text-muted-foreground">
+              {evalCtx.forwardedSummary ? (
+                <MarkdownView
+                  content={evalCtx.forwardedSummary}
+                  className="text-xs leading-[18px] text-foreground/90"
+                />
+              ) : null}
+              {needsExternalPickupHint ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded bg-muted/40 px-2.5 py-1.5 text-[11px]">
+                  <span>{t("若外部 Agent 未保持监听，可复制最新任务指令粘贴到对应会话继续核实。")}</span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-6 shrink-0 px-2 text-[11px]"
+                    onClick={() => void copyPickupPrompt()}
+                  >
+                    {pickupCopied ? <Check className="size-3" /> : <Copy className="size-3" />}
+                    <span>{pickupCopied ? t("已复制") : t("复制任务指令")}</span>
+                  </Button>
+                </div>
               ) : null}
             </div>
-
-            <MarkdownView
-              content={latestAdvice.summary}
-              className="text-xs leading-[18px] text-foreground/95"
-            />
-
-            {canForwardAdvice ? (
-              <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  disabled={busy || adviceEvalLimitReached}
-                  className="h-7 gap-1.5 px-2.5 text-xs"
-                  onClick={() =>
-                    onReply(task.task_id, "evaluate_advice", latestAdvice.summary)
-                  }
-                >
-                  <Send data-icon="inline-start" className="size-3" />
-                  <span>{t("转交 {0} 核实", forwardTargetLabel)}</span>
-                </Button>
-                {adviceEvalLimitReached ? (
-                  <span className="text-[11px] text-muted-foreground">
-                    {t("本任务转交核实已达上限，可直接决定或要求修订")}
-                  </span>
-                ) : null}
-              </div>
-            ) : null}
-
-            {latestAdvice.referenced_guardrails && latestAdvice.referenced_guardrails.length > 0 ? (
-              <details className="pt-0.5">
-                <summary className="cursor-pointer text-[11px] text-muted-foreground hover:text-foreground">
-                  {t("引用了 {0} 条空间条款", latestAdvice.referenced_guardrails.length)}
-                </summary>
-                <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-muted-foreground">
-                  {latestAdvice.referenced_guardrails.map((rule, idx) => (
-                    <li key={idx} className="[overflow-wrap:anywhere]">
-                      {rule}
-                    </li>
-                  ))}
-                </ul>
-              </details>
-            ) : null}
-
-            {earlierAdvices.length > 0 ? (
-              <details className="border-t border-border/60 pt-1.5">
-                <summary className="cursor-pointer text-[11px] text-muted-foreground hover:text-foreground">
-                  {t("查看更早的 {0} 条助理意见", earlierAdvices.length)}
-                </summary>
-                <div className="mt-1.5 flex flex-col gap-1.5">
-                  {earlierAdvices.map((item) => (
-                    <div key={item.id} className="rounded bg-muted/35 p-2 text-[11px]">
-                      <div className="mb-1 flex items-center justify-between gap-2 text-muted-foreground">
-                        <span>{formatEventActor(t, item.actor)}</span>
-                        <span>
-                          {item.stance === "concern"
-                            ? t("存在偏差")
-                            : item.stance === "caution"
-                              ? t("需留意")
-                              : t("建议通过")}
-                        </span>
-                      </div>
-                      <MarkdownView content={item.summary} className="text-[11px]" />
-                    </div>
-                  ))}
-                </div>
-              </details>
-            ) : null}
-          </div>
-        );
-
-        return shouldExpandAdvice ? (
-          <div className="rounded-[10px] border border-border bg-card/65 p-3">{adviceBody}</div>
-        ) : (
-          <details className="group rounded-[10px] border border-border/80 bg-card/40 px-3 py-2">
-            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground">
-              <span className="inline-flex items-center gap-1.5">
-                <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
-                <MuseLogo className="size-3.5 shrink-0" />
-                <span>{t("{0} 助理参考意见（不阻断你的决定）", adviceSourceLabel)}</span>
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <Badge variant={stanceBadge.variant} className="px-1.5 py-0 text-[10px]">
-                  {stanceBadge.label}
-                </Badge>
-                {advices.length > 1 ? (
-                  <span className="text-[11px] tabular-nums opacity-75">{advices.length}</span>
-                ) : null}
-              </span>
-            </summary>
-            <div className="mt-2 border-t border-border/60 pt-2">{adviceBody}</div>
           </details>
         );
       })()}
 
-      {/* 3. 任务目标与范围：审方案/验收/澄清焦点态下默认折叠，避免抢占首屏；入箱确认态直接展开且仅在非默认风险时提示 */}
+      {/* 2. 核心焦点对象与活跃预审（本轮风险前置导读；非活跃/历史预审下沉至底部档案区） */}
+      {dependencyBlockedFocusSection}
+      {promoteAdviceBeforeFocus ? activeAdviceSection : null}
+      {isPlanFocus ? planSection : null}
+      {clarificationFocusSection}
+      {isResultFocus ? resultSection : null}
+      {!promoteAdviceBeforeFocus ? activeAdviceSection : null}
+
+      {/* 3. 任务目标与范围：审方案/验收/澄清焦点态下默认折叠，避免抢占首屏；入箱确认态直接展开（原地修改/跳过方案审阅已并入目录元信息行） */}
       {(() => {
         const foldGoalByDefault =
           isResultFocus || isPlanFocus || isClarificationFocus;
-        const showIntakeRiskPills =
-          isSpecFocus &&
-          !reverse &&
-          (task.workspace_mode === "inplace" || !task.spec.require_plan_review);
-        const intakeRiskRow = showIntakeRiskPills ? (
-          <div className="flex flex-wrap items-center gap-1.5">
-            {task.workspace_mode === "inplace" ? (
-              <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
-                {t("原地修改")}
-              </Badge>
-            ) : null}
-            {!task.spec.require_plan_review ? (
-              <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
-                {t("跳过方案审阅")}
-              </Badge>
-            ) : null}
-          </div>
-        ) : null;
 
         if (foldGoalByDefault) {
           return (
@@ -2690,7 +3058,6 @@ export function TaskDetail({
 
         return !isCanvas ? (
           <div className="flex flex-col gap-2">
-            {intakeRiskRow}
             <div className="flex flex-col gap-1">
               <span className="text-[11px] font-medium text-muted-foreground">
                 {t("任务目标")}
@@ -2704,7 +3071,6 @@ export function TaskDetail({
           </div>
         ) : (
           <div className="flex flex-col gap-2.5">
-            {intakeRiskRow}
             <div className="flex flex-col gap-1">
               <span className="text-[11px] font-medium text-muted-foreground">
                 {t("任务目标")}
@@ -2737,225 +3103,176 @@ export function TaskDetail({
         );
       })()}
 
-      {/* 3.5 交接备忘（放在任务目标之后，默认折叠不挤占首屏；不可逆操作在标题行徽标警示） */}
-      {(() => {
-        const failedList = task.failed_attempts ?? [];
-        const effectsList = task.side_effects ?? [];
-        const totalNotes = failedList.length + effectsList.length;
-        if (totalNotes === 0) return null;
-        const hasIrreversible = effectsList.some((item) => item.reversible === false);
-        return (
-          <details
-            key={`notes-${task.task_id}`}
-            className="group min-w-0 rounded-[10px] border border-border/80 bg-card/40 px-3 py-2 text-xs"
-          >
-            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 font-medium text-muted-foreground select-none hover:text-foreground">
-              <span className="inline-flex items-center gap-1.5">
-                <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
-                <span>{t("交接备忘")}</span>
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                {hasIrreversible ? (
-                  <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
-                    {t("含不可逆操作")}
-                  </Badge>
-                ) : null}
-                <span className="text-[11px] tabular-nums opacity-75">{totalNotes}</span>
-              </span>
-            </summary>
-            <div className="mt-2 flex min-w-0 flex-col gap-2.5 border-t border-border/60 pt-2">
-              {failedList.length > 0 ? (
-                <div className="flex min-w-0 flex-col gap-1">
-                  <span className="text-[11px] font-medium text-muted-foreground">
-                    {t("已验证的无效方案")}
-                  </span>
-                  <div className="flex min-w-0 flex-col gap-1">
-                    {failedList.map((item, idx) => (
-                      <div
-                        key={idx}
-                        className="flex min-w-0 flex-col gap-0.5 rounded-md bg-muted/40 px-2.5 py-1.5"
-                      >
-                        <span className="min-w-0 break-words [overflow-wrap:anywhere] font-medium text-foreground/90">
-                          {item.approach}
-                        </span>
-                        {item.outcome || item.reason_ruled_out ? (
-                          <span className="min-w-0 break-words [overflow-wrap:anywhere] text-muted-foreground">
-                            {[item.outcome, item.reason_ruled_out].filter(Boolean).join(" · ")}
-                          </span>
-                        ) : null}
-                      </div>
-                    ))}
-                  </div>
-                  {(task.failed_attempts_dropped ?? 0) > 0 ? (
-                    <span className="text-[11px] leading-[16px] text-muted-foreground">
-                      {t(
-                        "另有 {0} 条更早的无效方案因超过上限未展示。",
-                        task.failed_attempts_dropped ?? 0,
-                      )}
-                    </span>
-                  ) : null}
-                </div>
-              ) : null}
-              {effectsList.length > 0 ? (
-                <div className="flex min-w-0 flex-col gap-1">
-                  <span className="text-[11px] font-medium text-muted-foreground">
-                    {t("代码库外的操作记录")}
-                    <span className="ml-1 font-normal opacity-75">· {t("由 Agent 自报")}</span>
-                  </span>
-                  <div className="flex min-w-0 flex-col gap-1">
-                    {effectsList.map((item, idx) => (
-                      <div
-                        key={idx}
-                        className="flex min-w-0 flex-col gap-1 rounded-md bg-muted/40 px-2.5 py-1.5"
-                      >
-                        <div className="flex min-w-0 items-start justify-between gap-2">
-                          <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] font-medium leading-[17px] text-foreground/90">
-                            {item.action}
-                          </span>
-                          {item.reversible === false ? (
-                            <AppTooltip content={t("由 Agent 自报，MuseLink 无法自动回滚或验证仓库外操作")}>
-                              <Badge
-                                variant="warning"
-                                className="shrink-0 px-1.5 py-0 text-[10px]"
-                              >
-                                {t("不可逆")}
-                              </Badge>
-                            </AppTooltip>
-                          ) : null}
-                        </div>
-                        {item.target ? (
-                          <code className="w-fit max-w-full break-all font-mono text-[11px] leading-[15px] text-muted-foreground">
-                            {item.target}
-                          </code>
-                        ) : null}
-                      </div>
-                    ))}
-                  </div>
-                  {(task.side_effects_dropped ?? 0) > 0 ? (
-                    <span className="text-[11px] leading-[16px] text-status-warning">
-                      {(task.irreversible_side_effects_dropped ?? 0) > 0
-                        ? t(
-                            "另有 {0} 条外部操作记录因超过上限未展示（其中 {1} 条标为不可逆），请结合上下文与执行方核对。",
-                            task.side_effects_dropped ?? 0,
-                            task.irreversible_side_effects_dropped ?? 0,
-                          )
-                        : t(
-                            "另有 {0} 条外部操作记录因超过上限未展示，请结合上下文与执行方核对。",
-                            task.side_effects_dropped ?? 0,
-                          )}
-                    </span>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
-          </details>
-        );
-      })()}
-
-      {/* 4. 非焦点态下的代码结果与历史方案（自动折叠收纳） */}
+      {/* 4. 非焦点态下的代码结果（罕见态）与有文件时才显示的交接文件 */}
       {!isResultFocus ? resultSection : null}
-      {!isPlanFocus ? planSection : null}
-
-      {/* 5. 交接文件（折叠收纳） */}
       <HandoffSection
         taskId={task.task_id}
         files={task.handoff_files}
         onOpenFolder={onOpenHandoffFolder}
       />
 
-      {/* 6. 交接对话：合并历史确认提问与往来消息 / 追加指示（默认折叠，回复追问后自动展开） */}
-      {handoffDialogItems.length > 0 || canPostMessage ? (
-        <div className="min-w-0 rounded-[10px] border border-border/80 bg-card/40 px-3 py-2">
-          <button
-            type="button"
-            aria-expanded={dialogOpen}
-            onClick={() => setDialogOpen((v) => !v)}
-            className="flex w-full cursor-pointer items-center justify-between gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground"
-          >
-            <span className="inline-flex items-center gap-1.5">
-              <ChevronRight
-                className={cn("size-3.5 transition-transform", dialogOpen && "rotate-90")}
-              />
-              {t("交接对话")}
-            </span>
+      {/* 5. 任务对话：执行/整理/排队阶段直接露出便于随时插话；审方案/澄清/验收无历史消息时自动隐藏，避免空抽屉与双输入框打架 */}
+      {(() => {
+        const isLiveSteerStage =
+          !reverse &&
+          (task.status === "running" ||
+            task.status === "planning" ||
+            task.status === "claimed" ||
+            task.status === "queued");
+        const hasBottomReplyInput =
+          isPlanFocus || isClarificationFocus || task.status === "awaiting_review";
+        const showInlineComposer = canPostMessage && !hasBottomReplyInput;
+        if (handoffDialogItems.length === 0 && !isLiveSteerStage) {
+          return null;
+        }
+        const stripAdviceForwardBoilerplate = (raw: string) => {
+          const rest = raw.slice("[Assistant Advice Review Request]\n".length);
+          const firstNewline = rest.indexOf("\n");
+          if (firstNewline < 0) return rest.trim();
+          const firstLine = rest.slice(0, firstNewline);
+          if (
+            /独立核实以下远端助理参考意见|Independently check the assistant's advice|次のアシスタントの提案を独自に検証|다음 어시스턴트 의견을 독립적으로 검토/i.test(
+              firstLine,
+            )
+          ) {
+            return rest.slice(firstNewline + 1).trim();
+          }
+          return rest.trim();
+        };
+
+        const dialogBody = (
+          <div className="flex min-w-0 flex-col gap-2">
             {handoffDialogItems.length > 0 ? (
-              <span className="text-[11px] tabular-nums opacity-75">
-                {handoffDialogItems.length}
-              </span>
-            ) : null}
-          </button>
-          {dialogOpen ? (
-            <div className="mt-2 flex min-w-0 flex-col gap-2 border-t border-border/60 pt-2">
-              {handoffDialogItems.length > 0 ? (
-                <div
-                  ref={dialogListRef}
-                  className="flex max-h-56 flex-col gap-1.5 overflow-y-auto"
-                >
-                  {handoffDialogItems.map((item) =>
-                    item.kind === "clarification" ? (
-                      <div
-                        key={`clar-${item.q.id}`}
-                        className="flex flex-col gap-1 rounded bg-muted/40 p-2 text-xs"
-                      >
-                        <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                          <span className="font-medium text-foreground">{questionSenderLabel}</span>
-                          <span>{t("确认提问")}</span>
-                        </div>
-                        <span className="text-foreground/90">{item.q.question}</span>
-                        {item.q.answer ? (
-                          <span className="border-t border-border/50 pt-1 text-muted-foreground">
-                            {formatAnswerPrefix(item.q.answered_by)}
-                            {item.q.answer}
-                          </span>
-                        ) : null}
+              <div
+                ref={dialogListRef}
+                className="flex max-h-56 flex-col gap-1.5 overflow-y-auto"
+              >
+                {handoffDialogItems.map((item) =>
+                  item.kind === "clarification" ? (
+                    <div
+                      key={`clar-${item.q.id}`}
+                      className="flex flex-col gap-1 rounded bg-muted/40 p-2 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                        <span className="font-medium text-foreground">{questionSenderLabel}</span>
+                        <span>{t("确认提问")}</span>
                       </div>
-                    ) : (
+                      <span className="text-foreground/90">{item.q.question}</span>
+                      {item.q.answer ? (
+                        <span className="border-t border-border/50 pt-1 text-muted-foreground">
+                          {formatAnswerPrefix(item.q.answered_by)}
+                          {item.q.answer}
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : (() => {
+                    const msgTime = formatEventTimeShort(item.msg.created_at);
+                    const isAdviceForward = item.msg.body.startsWith(
+                      "[Assistant Advice Review Request]\n",
+                    );
+                    const displayBody = isAdviceForward
+                      ? stripAdviceForwardBoilerplate(item.msg.body)
+                      : item.msg.body;
+                    return (
                       <div
                         key={`msg-${item.msg.id}`}
                         className="flex flex-col gap-0.5 rounded bg-muted/40 p-2 text-xs"
                       >
                         <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                          <span className="font-medium text-foreground">
-                            {formatMessageSender(item.msg.sender_role, item.msg.sender_label)}
+                          <span className="inline-flex min-w-0 items-center gap-1.5">
+                            <span className="truncate font-medium text-foreground">
+                              {formatMessageSender(item.msg.sender_role, item.msg.sender_label)}
+                            </span>
+                            {isAdviceForward ? (
+                              <span className="shrink-0 opacity-75">· {t("转交核实")}</span>
+                            ) : null}
                           </span>
-                          <span className="font-mono">#{item.msg.seq}</span>
+                          {msgTime ? (
+                            <AppTooltip content={formatEventTimeFull(item.msg.created_at)} side="left">
+                              <span className="shrink-0 font-mono text-[10px] opacity-75 tabular-nums">
+                                {msgTime}
+                              </span>
+                            </AppTooltip>
+                          ) : null}
                         </div>
-                        <MarkdownView content={item.msg.body} className="text-xs" />
+                        <MarkdownView content={displayBody} className="text-xs" />
                       </div>
-                    ),
-                  )}
-                </div>
-              ) : null}
-              {canPostMessage ? (
-                <div className="flex gap-2">
-                  <Input
-                    value={messageText}
-                    onChange={(e) => onMessageTextChange(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.shiftKey && messageText.trim() && !busy) {
-                        e.preventDefault();
-                        onPostMessage(task.task_id, messageText);
-                      }
-                    }}
-                    placeholder={t("向当前任务发送补充说明或追加指示…")}
-                    className="h-8 text-xs"
-                  />
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-8"
-                    disabled={busy || !messageText.trim()}
-                    onClick={() => onPostMessage(task.task_id, messageText)}
-                  >
-                    <Send data-icon="inline-start" className="size-3.5" />
-                    {t("发送")}
-                  </Button>
-                </div>
-              ) : null}
+                    );
+                  })(),
+                )}
+              </div>
+            ) : null}
+            {showInlineComposer ? (
+              <div className="flex gap-2">
+                <Input
+                  value={messageText}
+                  onChange={(e) => onMessageTextChange(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey && messageText.trim() && !busy) {
+                      e.preventDefault();
+                      onPostMessage(task.task_id, messageText);
+                    }
+                  }}
+                  placeholder={t("向当前任务发送补充说明或追加指示…")}
+                  className="h-8 text-xs"
+                />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-8"
+                  disabled={busy || !messageText.trim()}
+                  onClick={() => onPostMessage(task.task_id, messageText)}
+                >
+                  <Send data-icon="inline-start" className="size-3.5" />
+                  {t("发送")}
+                </Button>
+              </div>
+            ) : null}
+          </div>
+        );
+
+        if (isLiveSteerStage) {
+          return (
+            <div className="flex min-w-0 flex-col gap-2 rounded-[10px] border border-border/80 bg-card/45 px-3 py-2.5">
+              <div className="flex items-center justify-between gap-2 text-xs font-medium text-foreground">
+                <span>{t("任务对话")}</span>
+                {handoffDialogItems.length > 0 ? (
+                  <span className="text-[11px] font-normal text-muted-foreground tabular-nums">
+                    {handoffDialogItems.length}
+                  </span>
+                ) : null}
+              </div>
+              {dialogBody}
             </div>
-          ) : null}
-        </div>
-      ) : null}
+          );
+        }
+
+        return (
+          <div className="min-w-0 rounded-[10px] border border-border/80 bg-card/40 px-3 py-2">
+            <button
+              type="button"
+              aria-expanded={dialogOpen}
+              onClick={() => setDialogOpen((v) => !v)}
+              className="flex w-full cursor-pointer items-center justify-between gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <ChevronRight
+                  className={cn("size-3.5 transition-transform", dialogOpen && "rotate-90")}
+                />
+                {t("任务对话")}
+              </span>
+              {handoffDialogItems.length > 0 ? (
+                <span className="text-[11px] tabular-nums opacity-75">
+                  {handoffDialogItems.length}
+                </span>
+              ) : null}
+            </button>
+            {dialogOpen ? (
+              <div className="mt-2 border-t border-border/60 pt-2">{dialogBody}</div>
+            ) : null}
+          </div>
+        );
+      })()}
 
       {/* 7. 关联任务（合并前置任务、继承提交与子任务为一个抽屉，减少零散折叠条） */}
       {(() => {
@@ -2978,32 +3295,47 @@ export function TaskDetail({
             </summary>
             <div className="mt-2 flex flex-col gap-2.5 border-t border-border/60 pt-2 text-xs">
               {showDeps ? (
-                <div className="flex flex-col gap-1">
+                <div className="flex flex-col gap-1.5">
                   <span className="text-[11px] font-medium text-muted-foreground">
                     {t("前置任务")}
                   </span>
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex flex-col gap-1.5">
                     {upstreamDeps.map(({ id, record }) => {
                       const depMeta = record ? taskStatusMeta(t, record) : null;
+                      const depCode = record ? formatTaskShortCode(record.short_code) : null;
                       return record && onSelectDependencyTask ? (
                         <button
                           key={id}
                           type="button"
                           onClick={() => onSelectDependencyTask(record.task_id, record.space_id)}
-                          className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-border bg-background px-2 py-0.5 text-left transition-colors hover:border-foreground/35 hover:bg-muted/50"
+                          className="group/rel flex w-full cursor-pointer items-center justify-between gap-3 rounded-md border border-border/75 bg-background/55 px-3 py-2 text-left text-xs transition-colors hover:border-foreground/30 hover:bg-muted/45"
                         >
-                          <span className="truncate font-medium text-foreground">{record.spec.title}</span>
-                          {depMeta ? (
-                            <Badge variant={depMeta.variant} className="shrink-0 px-1.5 py-0 text-[10px] leading-4">
-                              {depMeta.label}
-                            </Badge>
-                          ) : null}
-                          <ArrowRight className="size-3 shrink-0 text-muted-foreground" />
+                          <span className="inline-flex min-w-0 flex-1 items-center gap-1.5">
+                            {depCode ? (
+                              <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+                                {depCode}
+                              </span>
+                            ) : null}
+                            <span className="truncate font-medium text-foreground">
+                              {record.spec.title}
+                            </span>
+                          </span>
+                          <span className="inline-flex shrink-0 items-center gap-2">
+                            {depMeta ? (
+                              <Badge variant={depMeta.variant} className="shrink-0 px-1.5 py-0 text-[10px] leading-4">
+                                {depMeta.label}
+                              </Badge>
+                            ) : null}
+                            <ArrowRight className="size-3.5 shrink-0 text-muted-foreground transition-transform group-hover/rel:translate-x-0.5 group-hover/rel:text-foreground" />
+                          </span>
                         </button>
                       ) : (
-                        <code key={id} className="rounded border border-border bg-background px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
-                          {id}
-                        </code>
+                        <div
+                          key={id}
+                          className="flex w-full items-center rounded-md border border-border/70 bg-muted/25 px-3 py-2 font-mono text-[11px] text-muted-foreground"
+                        >
+                          <span className="truncate">{id}</span>
+                        </div>
                       );
                     })}
                   </div>
@@ -3021,11 +3353,11 @@ export function TaskDetail({
                 </div>
               ) : null}
               {showChildren ? (
-                <div className="flex flex-col gap-1">
+                <div className="flex flex-col gap-1.5">
                   <span className="text-[11px] font-medium text-muted-foreground">
                     {t("子任务")}
                   </span>
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex flex-col gap-1.5">
                     {childTasks.map((child) => {
                       const childMeta = taskStatusMeta(t, child);
                       const childCode = formatTaskShortCode(child.short_code);
@@ -3035,32 +3367,42 @@ export function TaskDetail({
                           key={child.task_id}
                           type="button"
                           onClick={() => onSelectDependencyTask(child.task_id, child.space_id)}
-                          className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md border border-border bg-background px-2 py-0.5 text-left transition-colors hover:border-foreground/35 hover:bg-muted/50"
+                          className="group/rel flex w-full cursor-pointer items-center justify-between gap-3 rounded-md border border-border/75 bg-background/55 px-3 py-2 text-left text-xs transition-colors hover:border-foreground/30 hover:bg-muted/45"
                         >
-                          {childCode ? (
-                            <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
-                              {childCode}
+                          <span className="inline-flex min-w-0 flex-1 items-center gap-1.5">
+                            {childCode ? (
+                              <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+                                {childCode}
+                              </span>
+                            ) : null}
+                            <span className="truncate font-medium text-foreground">
+                              {child.spec.title}
                             </span>
-                          ) : null}
-                          <span className="truncate font-medium text-foreground">{child.spec.title}</span>
-                          <Badge variant={childMeta.variant} className="shrink-0 px-1.5 py-0 text-[10px] leading-4">
-                            {childMeta.label}
-                          </Badge>
-                          <ArrowRight className="size-3 shrink-0 text-muted-foreground" />
+                          </span>
+                          <span className="inline-flex shrink-0 items-center gap-2">
+                            <Badge variant={childMeta.variant} className="shrink-0 px-1.5 py-0 text-[10px] leading-4">
+                              {childMeta.label}
+                            </Badge>
+                            <ArrowRight className="size-3.5 shrink-0 text-muted-foreground transition-transform group-hover/rel:translate-x-0.5 group-hover/rel:text-foreground" />
+                          </span>
                         </button>
                       ) : (
-                        <span
+                        <div
                           key={child.task_id}
-                          className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-border/70 bg-muted/30 px-2 py-0.5 text-muted-foreground"
+                          className="flex w-full items-center justify-between gap-3 rounded-md border border-border/70 bg-muted/25 px-3 py-2 text-xs text-muted-foreground"
                         >
-                          {childCode ? (
-                            <span className="shrink-0 font-mono text-[11px]">{childCode}</span>
-                          ) : null}
-                          <span className="truncate">{child.spec.title}</span>
+                          <span className="inline-flex min-w-0 flex-1 items-center gap-1.5">
+                            {childCode ? (
+                              <span className="shrink-0 font-mono text-[11px] tabular-nums">
+                                {childCode}
+                              </span>
+                            ) : null}
+                            <span className="truncate">{child.spec.title}</span>
+                          </span>
                           <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px] leading-4">
                             {childArchived ? t("已归档") : childMeta.label}
                           </Badge>
-                        </span>
+                        </div>
                       );
                     })}
                   </div>
@@ -3088,45 +3430,343 @@ export function TaskDetail({
         </div>
       ) : null}
 
-      {/* 8. 事件时间线与工作区技术详情（默认折叠收纳） */}
-      {task.events.length > 0 || task.effective_cwd ? (
-        <details className="group rounded-[10px] border border-border/80 bg-card/40 px-3 py-2">
-          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-xs font-medium text-muted-foreground select-none hover:text-foreground">
-            <span className="inline-flex items-center gap-1.5">
-              <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
-              {t("执行记录与目录")}
-            </span>
-            {task.events.length > 0 && <span className="text-[11px] tabular-nums opacity-75">{task.events.length}</span>}
-          </summary>
-          <div className="mt-2 flex flex-col gap-2 border-t border-border/60 pt-2 text-xs text-muted-foreground">
-            {task.effective_cwd ? (
-              <div className="flex flex-col gap-0.5 rounded bg-muted/35 px-2 py-1.5 font-mono text-[11px]">
-                <span className="select-text break-all text-foreground/85">{task.effective_cwd}</span>
-                <span className="text-[10px] text-muted-foreground tabular-nums">
-                  {task.task_id}
-                  {task.disk_usage.total_bytes > 0 ? ` · ${t("当前占用：{0}", formatBytes(task.disk_usage.total_bytes))}` : null}
-                </span>
-              </div>
-            ) : null}
-            {task.events.length > 0 ? (
-              <div className="flex max-h-40 flex-col gap-1 overflow-auto">
-                {task.events.map((ev) => (
-                  <div key={ev.seq} className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-mono text-[11px] opacity-70">#{ev.seq}</span>
-                    <span className="font-medium text-foreground">{formatEventKind(t, ev.kind)}</span>
-                    <span className="text-[11px]">· {formatEventActor(t, ev.actor)}</span>
-                    {ev.detail ? (
-                      <span className="truncate text-[11px] text-muted-foreground/85">
-                        — {formatEventDetail(t, diagnostic, ev.detail)}
+      {/* 8. 更多记录与详情：收起态展示内容导览，展开态按「过程记录 / 事件与目录」双页签切换防长瀑布 */}
+      {(() => {
+        const hasHistoryPlan = Boolean(task.plan && !isPlanFocus);
+        const hasHistoryAdvices = archivedAdviceEntries.length > 0;
+        const hasRevisions = (task.revisions?.length ?? 0) > 0;
+        const failedList = task.failed_attempts ?? [];
+        const effectsList = task.side_effects ?? [];
+        const hasHandoffNotes = failedList.length > 0 || effectsList.length > 0;
+        const hasProcessContent =
+          hasHistoryPlan || hasHistoryAdvices || hasRevisions || hasHandoffNotes;
+        const hasTechEvents = task.events.length > 0 || Boolean(task.effective_cwd);
+        if (!hasProcessContent && !hasTechEvents) {
+          return null;
+        }
+        const activeTab: "process" | "events" =
+          hasProcessContent && hasTechEvents
+            ? moreDetailsTab
+            : hasProcessContent
+              ? "process"
+              : "events";
+        const eventActorContext = {
+          museLabel,
+          tokenId: task.token_id,
+          workerLabel,
+          workerId: task.worker?.worker_id,
+          workerKind: task.worker?.worker_kind,
+        };
+
+        return (
+          <details className="group min-w-0 rounded-[10px] border border-border/80 bg-card/40 px-3 py-2 text-xs">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 font-medium text-muted-foreground select-none hover:text-foreground">
+              <span className="inline-flex shrink-0 items-center gap-1.5">
+                <ChevronRight className="size-3.5 transition-transform group-open:rotate-90" />
+                <span>{t("更多记录与详情")}</span>
+              </span>
+            </summary>
+
+            <div className="mt-2 flex min-w-0 flex-col gap-3 border-t border-border/60 pt-2.5 text-xs">
+              {hasProcessContent && hasTechEvents ? (
+                <div
+                  role="tablist"
+                  className="inline-flex w-fit items-center gap-1 rounded-md border border-border/70 bg-muted/30 p-0.5"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === "process"}
+                    onClick={() => setMoreDetailsTab("process")}
+                    className={cn(
+                      "cursor-pointer rounded px-2.5 py-1 text-[11px] font-medium transition-colors",
+                      activeTab === "process"
+                        ? "bg-background text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {t("过程记录")}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === "events"}
+                    onClick={() => setMoreDetailsTab("events")}
+                    className={cn(
+                      "cursor-pointer rounded px-2.5 py-1 text-[11px] font-medium transition-colors",
+                      activeTab === "events"
+                        ? "bg-background text-foreground shadow-xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {t("事件与目录")}
+                  </button>
+                </div>
+              ) : null}
+
+              {activeTab === "process" ? (
+                <div className="flex min-w-0 flex-col gap-3">
+                  {hasHistoryPlan && task.plan ? (
+                    <div className="flex min-w-0 flex-col gap-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium text-muted-foreground">
+                          {t("修改方案")}
+                        </span>
+                        {task.plan.approved === true ? (
+                          <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+                            {t("已批准")}
+                          </Badge>
+                        ) : task.plan.approved === false ? (
+                          <Badge variant="danger" className="px-1.5 py-0 text-[10px]">
+                            {t("已打回")}
+                          </Badge>
+                        ) : null}
+                      </div>
+                      <MarkdownView
+                        content={task.plan.summary}
+                        className="text-xs leading-[18px] text-foreground/90"
+                      />
+                    </div>
+                  ) : null}
+
+                  {hasHistoryAdvices ? (
+                    <div
+                      className={cn(
+                        "flex min-w-0 flex-col gap-1",
+                        hasHistoryPlan && "border-t border-border/60 pt-2.5",
+                      )}
+                    >
+                      <span className="text-[11px] font-medium text-muted-foreground">
+                        {t("预审记录")}
                       </span>
-                    ) : null}
-                  </div>
-                ))}
-              </div>
-            ) : null}
-          </div>
-        </details>
-      ) : null}
+                      {renderFlatHistoryList(archivedAdviceEntries)}
+                    </div>
+                  ) : null}
+
+                  {hasRevisions ? (
+                    <div
+                      className={cn(
+                        "flex min-w-0 flex-col gap-1.5",
+                        (hasHistoryPlan || hasHistoryAdvices) &&
+                          "border-t border-border/60 pt-2.5",
+                      )}
+                    >
+                      <span className="text-[11px] font-medium text-muted-foreground">
+                        {t("往轮返工记录")}
+                      </span>
+                      <div className="divide-y divide-border/50">
+                        {[...task.revisions].reverse().map((rev, idx) => (
+                          <div
+                            key={`${rev.revision}-${idx}`}
+                            className="flex min-w-0 flex-col gap-1 py-1.5 first:pt-0 last:pb-0"
+                          >
+                            <span className="text-[11px] font-medium text-foreground/90">
+                              {t("第 {0} 轮", rev.revision)} ·{" "}
+                              {formatEventActor(t, rev.actor, eventActorContext)}
+                            </span>
+                            <MarkdownView
+                              content={rev.feedback}
+                              className="text-xs leading-[18px] text-muted-foreground"
+                            />
+                            {rev.failed_criteria.length > 0 ? (
+                              <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-muted-foreground">
+                                {rev.failed_criteria.map((c, cIdx) => (
+                                  <li key={cIdx}>{c}</li>
+                                ))}
+                              </ul>
+                            ) : null}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {hasHandoffNotes ? (
+                    <div
+                      className={cn(
+                        "flex min-w-0 flex-col gap-2",
+                        (hasHistoryPlan || hasHistoryAdvices || hasRevisions) &&
+                          "border-t border-border/60 pt-2.5",
+                      )}
+                    >
+                      <span className="text-[11px] font-medium text-muted-foreground">
+                        {t("交接备忘")}
+                      </span>
+                      {failedList.length > 0 ? (
+                        <div className="flex min-w-0 flex-col gap-1">
+                          <span className="text-[11px] text-muted-foreground/85">
+                            {t("已验证的无效方案")}
+                          </span>
+                          {failedList.map((item, idx) => (
+                            <div
+                              key={idx}
+                              className="flex min-w-0 flex-col gap-0.5 rounded bg-muted/35 px-2.5 py-1.5"
+                            >
+                              <span className="min-w-0 break-words [overflow-wrap:anywhere] font-medium text-foreground/90">
+                                {item.approach}
+                              </span>
+                              {item.outcome || item.reason_ruled_out ? (
+                                <span className="min-w-0 break-words [overflow-wrap:anywhere] text-muted-foreground">
+                                  {[item.outcome, item.reason_ruled_out]
+                                    .filter(Boolean)
+                                    .join(" · ")}
+                                </span>
+                              ) : null}
+                            </div>
+                          ))}
+                          {(task.failed_attempts_dropped ?? 0) > 0 ? (
+                            <span className="text-[11px] text-muted-foreground">
+                              {t(
+                                "另有 {0} 条更早的无效方案因超过上限未展示。",
+                                task.failed_attempts_dropped ?? 0,
+                              )}
+                            </span>
+                          ) : null}
+                        </div>
+                      ) : null}
+                      {effectsList.length > 0 ? (
+                        <div className="flex min-w-0 flex-col gap-1">
+                          <span className="text-[11px] text-muted-foreground/85">
+                            {t("代码库外的操作记录")}
+                          </span>
+                          {effectsList.map((item, idx) => (
+                            <div
+                              key={idx}
+                              className="flex min-w-0 flex-col gap-0.5 rounded bg-muted/35 px-2.5 py-1.5"
+                            >
+                              <div className="flex min-w-0 items-start justify-between gap-2">
+                                <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] font-medium text-foreground/90">
+                                  {item.action}
+                                </span>
+                                {item.reversible === false ? (
+                                  <AppTooltip
+                                    content={t("由 Agent 自报，MuseLink 无法自动回滚或验证仓库外操作")}
+                                  >
+                                    <Badge
+                                      variant="warning"
+                                      className="shrink-0 px-1.5 py-0 text-[10px]"
+                                    >
+                                      {t("不可逆")}
+                                    </Badge>
+                                  </AppTooltip>
+                                ) : null}
+                              </div>
+                              {item.target ? (
+                                <code className="w-fit max-w-full break-all font-mono text-[11px] text-muted-foreground">
+                                  {item.target}
+                                </code>
+                              ) : null}
+                            </div>
+                          ))}
+                          {(task.side_effects_dropped ?? 0) > 0 ? (
+                            <span className="text-[11px] text-status-warning">
+                              {(task.irreversible_side_effects_dropped ?? 0) > 0
+                                ? t(
+                                    "另有 {0} 条外部操作记录因超过上限未展示（其中 {1} 条标为不可逆），请结合上下文与执行方核对。",
+                                    task.side_effects_dropped ?? 0,
+                                    task.irreversible_side_effects_dropped ?? 0,
+                                  )
+                                : t(
+                                    "另有 {0} 条外部操作记录因超过上限未展示，请结合上下文与执行方核对。",
+                                    task.side_effects_dropped ?? 0,
+                                  )}
+                            </span>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              ) : (
+                <div className="flex min-w-0 flex-col gap-2 text-muted-foreground">
+                  {task.events.length > 0 ? (
+                    <div className="flex max-h-48 flex-col gap-1.5 overflow-auto pr-1">
+                      {task.events.map((ev) => {
+                        const shortTime = formatEventTimeShort(ev.ts);
+                        const actorText = formatEventActor(t, ev.actor, eventActorContext);
+                        const detailText = ev.detail
+                          ? formatEventDetail(t, diagnostic, ev.detail)
+                          : null;
+                        return (
+                          <div
+                            key={ev.seq}
+                            className="flex min-w-0 items-baseline gap-2 text-[11px] leading-snug"
+                          >
+                            {shortTime ? (
+                              <AppTooltip content={formatEventTimeFull(ev.ts)} side="left">
+                                <span className="shrink-0 font-mono text-[10px] text-muted-foreground/75 tabular-nums">
+                                  {shortTime}
+                                </span>
+                              </AppTooltip>
+                            ) : null}
+                            <div className="min-w-0 flex-1 break-words">
+                              <span className="font-medium text-foreground/90">
+                                {formatEventKind(t, ev.kind)}
+                              </span>
+                              <span className="text-muted-foreground"> · {actorText}</span>
+                              {detailText ? (
+                                <span className="text-muted-foreground/80"> — {detailText}</span>
+                              ) : null}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+
+                  {task.effective_cwd ? (
+                    <div
+                      className={cn(
+                        "flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 font-mono text-[11px] text-muted-foreground/80",
+                        task.events.length > 0 && "border-t border-border/50 pt-2",
+                      )}
+                    >
+                      <AppTooltip content={`${task.effective_cwd} · ${t("复制路径")}`} side="top" align="start" className="max-w-md break-all">
+                        <button
+                          type="button"
+                          aria-label={t("复制路径")}
+                          onClick={() => void copyMetaValue("cwd", task.effective_cwd)}
+                          className="group/meta inline-flex min-w-0 max-w-full flex-1 cursor-pointer items-center gap-1.5 text-left transition-colors hover:text-foreground"
+                        >
+                          <span className="min-w-0 truncate">{task.effective_cwd}</span>
+                          {copiedMetaField === "cwd" ? (
+                            <Check className="size-3 shrink-0 text-status-success" />
+                          ) : (
+                            <Copy className="size-3 shrink-0 opacity-0 transition-opacity group-hover/meta:opacity-80" />
+                          )}
+                        </button>
+                      </AppTooltip>
+
+                      <div className="inline-flex shrink-0 items-center gap-2 text-[10px] tabular-nums">
+                        <AppTooltip content={t("复制任务 ID")} side="top" align="end">
+                          <button
+                            type="button"
+                            aria-label={t("复制任务 ID")}
+                            onClick={() => void copyMetaValue("id", task.task_id)}
+                            className="group/meta inline-flex cursor-pointer items-center gap-1 transition-colors hover:text-foreground"
+                          >
+                            <span>{task.task_id}</span>
+                            {copiedMetaField === "id" ? (
+                              <Check className="size-2.5 shrink-0 text-status-success" />
+                            ) : (
+                              <Copy className="size-2.5 shrink-0 opacity-0 transition-opacity group-hover/meta:opacity-80" />
+                            )}
+                          </button>
+                        </AppTooltip>
+                        {task.disk_usage.total_bytes > 0 ? (
+                          <span className="opacity-75">
+                            · {formatBytes(task.disk_usage.total_bytes)}
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              )}
+            </div>
+          </details>
+        );
+      })()}
     </div>
   );
 
@@ -3173,20 +3813,12 @@ export function TaskDetail({
                 <Badge variant={meta.variant} className="w-fit px-2 py-0.5 text-[10px] leading-4">
                   {meta.label}
                 </Badge>
-                {(task.handoff_count ?? 0) > 0 ? (
+                {(task.handoff_count ?? 0) >= Math.max(1, (task.max_handoffs ?? 4) - 1) ? (
                   <Badge
-                    variant={
-                      (task.handoff_count ?? 0) >= (task.max_handoffs ?? 4) ? "warning" : "outline"
-                    }
+                    variant="warning"
                     className="px-1.5 py-0.5 text-[10px] leading-4 tabular-nums"
                   >
                     {t("交接 {0}/{1}", task.handoff_count ?? 0, task.max_handoffs ?? 4)}
-                  </Badge>
-                ) : null}
-                {task.worktree_branch && !task.worktree_cleaned ? (
-                  <Badge variant="outline" className="gap-1 px-2 py-0.5 text-[10px] leading-4">
-                    <GitBranch className="size-2.5" />
-                    {t("独立副本")}
                   </Badge>
                 ) : null}
               </div>
@@ -3301,20 +3933,12 @@ export function TaskDetail({
               <Badge variant={meta.variant} className="px-2 py-0.5 text-[10px] leading-4">
                 {meta.label}
               </Badge>
-              {(task.handoff_count ?? 0) > 0 ? (
+              {(task.handoff_count ?? 0) >= Math.max(1, (task.max_handoffs ?? 4) - 1) ? (
                 <Badge
-                  variant={
-                    (task.handoff_count ?? 0) >= (task.max_handoffs ?? 4) ? "warning" : "outline"
-                  }
+                  variant="warning"
                   className="px-1.5 py-0.5 text-[10px] leading-4 tabular-nums"
                 >
                   {t("交接 {0}/{1}", task.handoff_count ?? 0, task.max_handoffs ?? 4)}
-                </Badge>
-              ) : null}
-              {task.worktree_branch && !task.worktree_cleaned ? (
-                <Badge variant="outline" className="gap-1 px-2 py-0.5 text-[10px] leading-4">
-                  <GitBranch className="size-2.5" />
-                  {t("独立副本")}
                 </Badge>
               ) : null}
             </div>

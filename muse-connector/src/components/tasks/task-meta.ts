@@ -1,6 +1,12 @@
 import { targetWorkerMeta } from "@/lib/cli-tools";
 import type { Language, Translate } from "@/lib/i18n";
-import type { AgentTaskStatus, TaskDetailView, TaskEndpoint } from "@/lib/use-bridge";
+import type {
+  AdviceStance,
+  AgentTaskStatus,
+  AssistantAdvice,
+  TaskDetailView,
+  TaskEndpoint,
+} from "@/lib/use-bridge";
 
 export const TERMINAL_STATUSES: ReadonlySet<AgentTaskStatus> = new Set([
   "completed",
@@ -218,7 +224,9 @@ export function formatEventKind(t: Translate, kind: string): string {
     case "clarification_answered":
       return t("已答复澄清");
     case "assistant_advised":
-      return t("助理提出建议");
+      return t("提交预审意见");
+    case "queued_unclaimed_timeout":
+      return t("排队超时未认领");
     case "auto_continue_queued":
       return t("自动续跑已排队");
     case "result_submitted":
@@ -298,14 +306,71 @@ export function formatEventKind(t: Translate, kind: string): string {
   }
 }
 
-export function formatEventActor(t: Translate, actor: string): string {
-  if (actor === "desktop:local" || actor.startsWith("user:")) return t("你");
-  if (actor.startsWith("remote:") || actor.startsWith("remote_web:")) return t("远程审批台");
-  if (actor.startsWith("muse:")) return actor.slice(5) || "Muse";
-  if (actor.startsWith("worker:")) return actor.slice(7) || t("本机 Agent");
-  if (actor === "policy:auto_accept_when_clean") return t("自动验收策略");
-  if (actor.startsWith("system:")) return t("系统");
-  return actor;
+export interface EventActorContext {
+  museLabel?: string | null;
+  tokenId?: string | null;
+  workerLabel?: string | null;
+  workerId?: string | null;
+  workerKind?: string | null;
+}
+
+const KNOWN_WORKER_PREFIXES: Record<string, string> = {
+  codex: "Codex",
+  claude: "Claude Code",
+  claude_code: "Claude Code",
+  antigravity: "Antigravity",
+  cursor: "Cursor",
+  workbuddy: "WorkBuddy",
+  codebuddy: "CodeBuddy",
+  dsh: "DeepSeek Harness",
+  omp: "Oh My Pi",
+  opencode: "OpenCode",
+  windsurf: "Windsurf",
+  cline: "Cline",
+};
+
+export function formatEventActor(
+  t: Translate,
+  actor: string,
+  context?: EventActorContext,
+): string {
+  const trimmed = actor.trim();
+  if (!trimmed) return t("系统");
+  if (trimmed === "desktop:local" || trimmed.startsWith("user:")) return t("你");
+  if (trimmed.startsWith("remote:") || trimmed.startsWith("remote_web:")) return t("远程审批台");
+  if (trimmed === "policy:auto_accept_when_clean") return t("自动验收策略");
+  if (trimmed === "system" || trimmed.startsWith("system:")) return t("系统");
+  if (trimmed.startsWith("muse:")) {
+    const rest = trimmed.slice(5).trim();
+    if (!rest) return context?.museLabel?.trim() || "Muse";
+    if (context?.tokenId && rest === context.tokenId && context.museLabel?.trim()) {
+      return context.museLabel.trim();
+    }
+    if (rest.startsWith("tok_")) return "Muse";
+    return rest;
+  }
+  if (trimmed.startsWith("worker:")) {
+    const rest = trimmed.slice(7).trim();
+    if (context?.workerId && rest === context.workerId && context.workerLabel?.trim()) {
+      return context.workerLabel.trim();
+    }
+    return rest || context?.workerLabel?.trim() || t("本机 Agent");
+  }
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx > 0) {
+    const prefix = trimmed.slice(0, colonIdx).toLowerCase();
+    const rest = trimmed.slice(colonIdx + 1).trim();
+    if (context?.workerId && rest === context.workerId && context.workerLabel?.trim()) {
+      return context.workerLabel.trim();
+    }
+    if (prefix in KNOWN_WORKER_PREFIXES) {
+      if (context?.workerKind?.toLowerCase() === prefix && context.workerLabel?.trim()) {
+        return context.workerLabel.trim();
+      }
+      return KNOWN_WORKER_PREFIXES[prefix];
+    }
+  }
+  return trimmed;
 }
 
 /** 将后端事件中的标准内部标识转换为四语可读文案；未知内容交由 diagnostic 兜底 */
@@ -349,7 +414,27 @@ export function formatEventDetail(
       return t("超过确认时限，已自动过期");
     case "awaiting local or remote approval before delivery to Muse":
       return t("等待本地或远程确认后送达 Muse");
+    case "concern":
+      return t("存在偏差");
+    case "caution":
+      return t("需留意");
+    case "support":
+      return t("建议通过");
+    case "queued unclaimed > 180s":
+      return t("排队超过 3 分钟未被认领");
     default: {
+      const stancePrefix = /^\[(concern|caution|support)\]\s*(.*)$/i.exec(trimmed);
+      if (stancePrefix) {
+        const stanceKey = stancePrefix[1].toLowerCase();
+        const stanceText =
+          stanceKey === "concern"
+            ? t("存在偏差")
+            : stanceKey === "caution"
+              ? t("需留意")
+              : t("建议通过");
+        const rest = stancePrefix[2]?.trim();
+        return rest ? `${stanceText} · ${rest}` : stanceText;
+      }
       const reasonMap: Record<string, string> = {
         git_unavailable: t("未检测到可用 Git 仓库"),
         evidence_incomplete: t("Git 证据采集不完整"),
@@ -879,4 +964,200 @@ export function buildMuseHandoffNotice(language: Language, task: TaskDetailView)
     return `MuseLink에 역방향 인계${codeSegment} 「${title}」(task_id: ${id})가 도착했습니다. GET /agent/v1/agent-tasks/${id}로 본문을 읽고 처리한 뒤, POST /agent/v1/agent-tasks/${id}/muse-result로 결과를 돌려주세요.`;
   }
   return `MuseLink 收到了反向交接${codeSegment}「${title}」（task_id: ${id}）。请用 GET /agent/v1/agent-tasks/${id} 读取正文并处理，完成后用 POST /agent/v1/agent-tasks/${id}/muse-result 交回结果。`;
+}
+
+const STANCE_PRIORITY: Record<AdviceStance, number> = {
+  concern: 3,
+  caution: 2,
+  support: 1,
+};
+
+export interface PartitionedTaskAdvices {
+  /** 针对当前阶段最新一轮提交的有效预审意见（按风险等级 concern > caution > support 降序排列） */
+  current: AssistantAdvice[];
+  /** 跨阶段历史意见，或执行方在该意见之后已重新提交新一轮方案/结果的往轮意见（按时间倒序排列） */
+  historical: Array<{ advice: AssistantAdvice; supersededByResubmit: boolean }>;
+  /** 当前有效意见中的最高风险立场 */
+  highestStance: AdviceStance | null;
+}
+
+/**
+ * 将任务的预审意见切分为「本轮有效意见」与「往轮/跨阶段历史意见」：
+ * - 若意见的 `task_status` 与当前状态不同，归入历史；
+ * - 若当前处于 `awaiting_plan_review` 或 `awaiting_review`，且意见创建时间严格早于最新方案/结果的 `submitted_at`，
+ *   说明执行 Agent 已提交新一轮版本回应，旧意见自动降级归入往轮历史（避免旧红灯持续误导）。
+ */
+export function partitionTaskAdvices(
+  task: Pick<TaskDetailView, "status" | "assistant_advices" | "plan" | "latest_result">,
+): PartitionedTaskAdvices {
+  const advices = task.assistant_advices ?? [];
+  if (advices.length === 0) {
+    return { current: [], historical: [], highestStance: null };
+  }
+
+  const activeSubmissionIso =
+    task.status === "awaiting_plan_review"
+      ? task.plan?.submitted_at
+      : task.status === "awaiting_review"
+        ? task.latest_result?.submitted_at
+        : null;
+  const submissionMs = activeSubmissionIso ? Date.parse(activeSubmissionIso) : Number.NaN;
+
+  const currentWithIdx: Array<{ advice: AssistantAdvice; idx: number }> = [];
+  const historical: Array<{ advice: AssistantAdvice; supersededByResubmit: boolean }> = [];
+
+  advices.forEach((advice, idx) => {
+    const matchesStage = !advice.task_status || advice.task_status === task.status;
+    if (!matchesStage) {
+      historical.push({ advice, supersededByResubmit: false });
+      return;
+    }
+    const adviceMs = Date.parse(advice.created_at);
+    const supersededByResubmit =
+      Number.isFinite(submissionMs) &&
+      Number.isFinite(adviceMs) &&
+      adviceMs < submissionMs;
+    if (supersededByResubmit) {
+      historical.push({ advice, supersededByResubmit: true });
+      return;
+    }
+    currentWithIdx.push({ advice, idx });
+  });
+
+  currentWithIdx.sort((a, b) => {
+    const diff = STANCE_PRIORITY[b.advice.stance] - STANCE_PRIORITY[a.advice.stance];
+    if (diff !== 0) return diff;
+    return b.idx - a.idx;
+  });
+
+  historical.sort((a, b) => {
+    const stageSame = (a.advice.task_status ?? "") === (b.advice.task_status ?? "");
+    if (stageSame && a.supersededByResubmit === b.supersededByResubmit) {
+      const stanceDiff =
+        STANCE_PRIORITY[b.advice.stance] - STANCE_PRIORITY[a.advice.stance];
+      if (stanceDiff !== 0) return stanceDiff;
+    }
+    return Date.parse(b.advice.created_at) - Date.parse(a.advice.created_at);
+  });
+  const current = currentWithIdx.map((item) => item.advice);
+  const highestStance = current.length > 0 ? current[0].stance : null;
+  return { current, historical, highestStance };
+}
+
+export interface ActiveAdviceEvalContext {
+  evalCount: number;
+  maxEvals: number;
+  forwardedSummary: string;
+}
+
+/**
+ * 检测当前任务是否正处于「转交执行 Agent 核实预审疑点」的运行轮次中：
+ * 当状态为 `planning` 或 `running`，且最近一次 `advice_forwarded` 事件晚于最近一次 `plan_submitted`/`result_submitted` 时返回。
+ */
+export function getActiveAdviceEvalContext(
+  task: Pick<TaskDetailView, "status" | "advice_eval_count" | "events" | "assistant_advices">,
+): ActiveAdviceEvalContext | null {
+  if (task.status !== "planning" && task.status !== "running") return null;
+  const events = task.events ?? [];
+  let lastForwardSeq = -1;
+  let lastForwardDetail = "";
+  let lastSubmitSeq = -1;
+  for (const ev of events) {
+    if (ev.kind === "advice_forwarded" && ev.seq > lastForwardSeq) {
+      lastForwardSeq = ev.seq;
+      lastForwardDetail = (ev.detail ?? "").trim();
+    } else if (
+      (ev.kind === "plan_submitted" || ev.kind === "result_submitted") &&
+      ev.seq > lastSubmitSeq
+    ) {
+      lastSubmitSeq = ev.seq;
+    }
+  }
+  if (lastForwardSeq <= 0 || lastForwardSeq < lastSubmitSeq) return null;
+  const latestAdviceSummary =
+    (task.assistant_advices ?? [])[Math.max(0, (task.assistant_advices?.length ?? 1) - 1)]?.summary?.trim() ?? "";
+  return {
+    evalCount: Math.max(1, task.advice_eval_count ?? 1),
+    maxEvals: 6,
+    forwardedSummary: lastForwardDetail || latestAdviceSummary,
+  };
+}
+
+/**
+ * 生成面向云端 Muse 的极简、低 Token 增量对齐提示词（不塞整份 Diff，仅传任务锚点、当前轮次结论与改动文件清单），
+ * 用于「主人让 Muse 看看本机 Agent 的最新方案/解释并对齐意见」场景。
+ */
+export function buildMuseAlignmentPrompt(
+  language: Language,
+  task: TaskDetailView,
+  spaceLabel: string,
+): string {
+  const code = formatTaskShortCode(task.short_code);
+  const codePrefix = code ? `${code} ` : "";
+  const workerName =
+    task.worker?.worker_name ??
+    task.worker?.worker_kind ??
+    (task.effective_target_worker ? targetWorkerMeta(task.effective_target_worker).label : null) ??
+    "Agent";
+  const isPlan = task.status === "awaiting_plan_review" && Boolean(task.plan);
+  const round = isPlan ? (task.plan?.revision ?? 1) : (task.latest_result?.revision ?? Math.max(1, task.revision));
+  const rawSummary = ((isPlan ? task.plan?.summary : task.latest_result?.summary) ?? "")
+    .trim()
+    .replace(/\s+/g, " ");
+  const summarySnippet = rawSummary.length > 320 ? `${rawSummary.slice(0, 320)}…` : rawSummary;
+  const files = isPlan
+    ? (task.plan?.files_to_touch ?? []).slice(0, 8)
+    : (task.latest_result?.git_evidence.task_changed_files ?? []).slice(0, 8);
+  const sensitive = task.latest_result?.git_evidence.sensitive_paths_touched ?? [];
+  const outOfScope = task.latest_result?.git_evidence.out_of_scope_paths_touched ?? [];
+  const endpoint = isPlan
+    ? `GET /agent/v1/agent-tasks/${task.task_id}`
+    : `GET /agent/v1/agent-tasks/${task.task_id}/result`;
+
+  if (language === "en") {
+    return [
+      `Please review ${workerName}'s latest ${isPlan ? "plan" : "delivery"} on MuseLink task ${codePrefix}\`${task.task_id}\` ("${task.spec.title}", space: ${spaceLabel}, round ${round}).`,
+      summarySnippet ? `- ${workerName} summary: ${summarySnippet}` : null,
+      files.length > 0 ? `- Files (${files.length}): ${files.join(", ")}` : null,
+      sensitive.length > 0 ? `- Sensitive paths touched: ${sensitive.join(", ")}` : null,
+      outOfScope.length > 0 ? `- Out-of-scope paths touched: ${outOfScope.join(", ")}` : null,
+      `- Inspect via \`${endpoint}\` if needed, and share your updated assessment or next action.`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (language === "ja") {
+    return [
+      `MuseLink タスク ${codePrefix}\`${task.task_id}\`（「${task.spec.title}」、スペース: ${spaceLabel}、第 ${round} 回）に対する ${workerName} の最新${isPlan ? "計画" : "提出結果"}を確認してください。`,
+      summarySnippet ? `- ${workerName} の要約: ${summarySnippet}` : null,
+      files.length > 0 ? `- 対象ファイル (${files.length}): ${files.join(", ")}` : null,
+      sensitive.length > 0 ? `- 機密パス変更: ${sensitive.join(", ")}` : null,
+      outOfScope.length > 0 ? `- 範囲外パス変更: ${outOfScope.join(", ")}` : null,
+      `- 必要に応じて \`${endpoint}\` を参照し、見解の更新または次の対応を教えてください。`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+  if (language === "ko") {
+    return [
+      `MuseLink 작업 ${codePrefix}\`${task.task_id}\`("${task.spec.title}", 스페이스: ${spaceLabel}, ${round}차)에 대한 ${workerName}의 최신 ${isPlan ? "계획" : "제출 결과"}를 확인해 주세요.`,
+      summarySnippet ? `- ${workerName} 요약: ${summarySnippet}` : null,
+      files.length > 0 ? `- 변경 파일 (${files.length}): ${files.join(", ")}` : null,
+      sensitive.length > 0 ? `- 민감 경로 포함: ${sensitive.join(", ")}` : null,
+      outOfScope.length > 0 ? `- 범위 외 경로 포함: ${outOfScope.join(", ")}` : null,
+      `- 필요 시 \`${endpoint}\`로 세부 정보를 확인하고 업데이트된 검토 의견이나 다음 조치를 알려 주세요.`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+  return [
+    `请查看 MuseLink 任务 ${codePrefix}\`${task.task_id}\`（「${task.spec.title}」，空间：${spaceLabel}，第 ${round} 轮）中 ${workerName} 的最新${isPlan ? "方案" : "交付说明"}并帮我核对意见：`,
+    summarySnippet ? `- ${workerName} 说明摘要：${summarySnippet}` : null,
+    files.length > 0 ? `- 涉及文件（${files.length}）：${files.join(", ")}` : null,
+    sensitive.length > 0 ? `- 触及敏感路径：${sensitive.join(", ")}` : null,
+    outOfScope.length > 0 ? `- 触及越界路径：${outOfScope.join(", ")}` : null,
+    `- 如需核对详情可读取 \`${endpoint}\`，请告诉我你的最新判断或下一步处理建议。`,
+  ]
+    .filter(Boolean)
+    .join("\n");
 }

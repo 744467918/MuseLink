@@ -1350,9 +1350,10 @@ test("task model summaries show configured, alias, MCP self-report, and Unknown 
   // Executed task with empty config/report shows Unknown in detail.
   await update({revision:4, taskRows:[{...task, cli_executions:[{...record,requested:null,requested_effort:null,configured:null,reported:[]}]}]});
   await page.getByText("Unknown", {exact:true}).first().waitFor();
-  // Legacy v0.7.2 task (no cli_executions, no mcp_reported_model) opens cleanly and shows Unknown.
+  // Legacy v0.7.2 task (no cli_executions, no mcp_reported_model) opens cleanly without cluttering subtitle with Unknown.
   await update({revision:5, taskRows:[{...task, cli_executions:undefined, mcp_reported_model:undefined}]});
-  await page.getByText("Unknown", {exact:true}).first().waitFor();
+  await page.getByText(task.spec.title).first().waitFor();
+  assert.equal(await page.getByText("Unknown", {exact:true}).count(), 0);
   // External MCP self-reported model shows even without cli_executions.
   await update({revision:6, taskRows:[{...task, cli_executions:undefined, mcp_reported_model:"claude-external-v1"}]});
   await page.getByText("claude-external-v1", {exact:true}).first().waitFor();
@@ -2992,6 +2993,16 @@ test("v0.8.0 Phase 1b: Direction A advice card hides suggested_options, forwards
         task_status: "awaiting_review",
         created_at: "2026-12-28T00:00:00Z",
       },
+      {
+        id: "adv_2",
+        actor: "muse:Blue",
+        stance: "support",
+        summary: "Core auth validation looks clean.",
+        referenced_guardrails: [],
+        suggested_options: [],
+        task_status: "awaiting_review",
+        created_at: "2026-12-28T00:01:00Z",
+      },
     ],
     advice_eval_count: 0,
     latest_result: {
@@ -3030,10 +3041,13 @@ test("v0.8.0 Phase 1b: Direction A advice card hides suggested_options, forwards
     taskDetails: { tsk_adv_1: advisedTask },
   });
 
-  // Source label + stance are shown; misleading suggested_options buttons are gone.
-  await page.getByText("Blue 助理参考意见（不阻断你的决定）").waitFor();
+  // Source label + highest-risk stance stay expanded even when a later `support` note exists;
+  // misleading suggested_options buttons are gone, and `support` does not render a second forward button.
+  await page.getByText("Blue · 预审意见").waitFor();
+  await page.getByText("Please double-check edge case handling.").waitFor();
   assert.equal(await page.getByRole("button", { name: "Draft Choice A" }).count(), 0);
   assert.equal(await page.getByRole("button", { name: "Draft Choice B" }).count(), 0);
+  assert.equal(await page.getByRole("button", { name: "转交 Codex 核实" }).count(), 1);
 
   // Server-finalized commit badge is visible.
   await page.getByText("已本地提交", { exact: true }).waitFor();
@@ -3041,6 +3055,12 @@ test("v0.8.0 Phase 1b: Direction A advice card hides suggested_options, forwards
   // Accept button stays enabled right away without dismissing advice.
   const acceptBtn = page.getByRole("button", { name: "验收通过" });
   assert.equal(await acceptBtn.isDisabled(), false);
+
+  // Adopting advice populates the revision feedback box; clearing it keeps pure evaluate_advice payload.
+  await page.getByRole("button", { name: "填入打回意见" }).click();
+  const feedbackInput = page.getByPlaceholder("验收意见（打回返工时必填）");
+  assert.equal(await feedbackInput.inputValue(), "Please double-check edge case handling.");
+  await feedbackInput.fill("");
 
   // Forwarding advice sends reply_agent_task with action: "evaluate_advice".
   await page.getByRole("button", { name: "转交 Codex 核实" }).click();
@@ -3053,8 +3073,8 @@ test("v0.8.0 Phase 1b: Direction A advice card hides suggested_options, forwards
   assert.equal(replyCall.args.req.message, "Please double-check edge case handling.");
 
   // Dismissing advice collapses it cleanly.
-  await page.getByRole("button", { name: "收起/忽略" }).click();
-  assert.equal(await page.getByRole("button", { name: "收起/忽略" }).count(), 0);
+  await page.getByRole("button", { name: "收起", exact: true }).click();
+  assert.equal(await page.getByRole("button", { name: "收起", exact: true }).count(), 0);
 });
 
 test("v0.8.0 Phase 1b: space editor supports claim-only pool (disable_auto_cli) and result shows uncommitted badge", async t => {
@@ -3098,12 +3118,17 @@ test("v0.8.0 Phase 1b: space editor supports claim-only pool (disable_auto_cli) 
   // Uncommitted changes warning badge is visible.
   await page.getByText("含未提交改动", { exact: true }).waitFor();
 
-  // Open Edit Space dialog and pick claim-only mode.
+  // Open Edit Space dialog, switch to Workflow tab, and pick claim-only mode.
   await page.getByRole("button", { name: "空间操作" }).first().click();
   await page.getByText("编辑空间", { exact: true }).click();
   const dialog = page.getByRole("dialog");
+  await dialog.getByRole("tab", { name: /协作流转/ }).click();
   await dialog.locator("#space-policy-worker").click();
   await page.getByRole("option", { name: "仅等待外部认领（不自动启动 CLI）" }).click();
+  assert.equal(
+    await dialog.getByText(/该工具当前未开启自动启动/).count(),
+    0,
+  );
   await dialog.getByRole("button", { name: "保存设置" }).click();
   await page.waitForFunction(
     () => window.calls.some((c) => c.command === "update_task_space"),

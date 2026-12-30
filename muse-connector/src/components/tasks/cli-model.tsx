@@ -1317,21 +1317,6 @@ export function modelSummary(task: TaskDetailView, t: Translate): TaskModelSumma
     };
   }
 
-  if (task.direction !== "agent_to_muse" && (task.worker || task.latest_result)) {
-    return {
-      kind: "unknown",
-      label: t("未知"),
-      compactLabel: "",
-      effort: null,
-      sourceBadge: null,
-      title: `${t("执行模型")} · ${t("未知")}`,
-      switched: false,
-      isAlias: false,
-      warning: null,
-      tool: workerTool,
-    };
-  }
-
   return null;
 }
 
@@ -1384,11 +1369,18 @@ export function TaskModelBar({
             type="button"
             aria-label={runsCount > 1 ? t("执行历史") : t("模型记录")}
             className={cn(
-              "group/model inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-muted/70 focus-visible:outline focus-visible:outline-ring",
+              "group/model inline-flex h-5 max-w-full min-w-0 cursor-pointer items-center gap-1 rounded px-1 leading-none text-left transition-colors hover:bg-muted/70 focus-visible:outline focus-visible:outline-ring",
               compact ? "text-[11px]" : "text-xs",
             )}
           >
-            <span className="min-w-0 truncate font-mono text-foreground/90">{displayName}</span>
+            <span
+              className={cn(
+                "min-w-0 truncate text-foreground/90",
+                model && model.kind !== "unknown" && "font-mono",
+              )}
+            >
+              {displayName}
+            </span>
             {model?.isAlias ? (
               <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px] leading-4 font-normal">
                 {t("别名")}

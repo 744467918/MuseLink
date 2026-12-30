@@ -53,6 +53,10 @@ export function HandoffSection({
     }
   };
 
+  if (files.length === 0) {
+    return null;
+  }
+
   return (
     <>
       <details className="group min-w-0 rounded-[10px] border border-border/80 bg-card/40 px-3 py-2">

@@ -98,6 +98,8 @@ export function DiffViewer({
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const reqSeqRef = useRef(0);
 
+  const sensitiveSet = useMemo(() => new Set(sensitivePaths), [sensitivePaths]);
+  const outOfScopeSet = useMemo(() => new Set(outOfScopePaths), [outOfScopePaths]);
   const flaggedSet = useMemo(
     () => new Set([...sensitivePaths, ...outOfScopePaths]),
     [sensitivePaths, outOfScopePaths],
@@ -154,11 +156,11 @@ export function DiffViewer({
             );
           });
     return [...sourceList].sort((a, b) => {
-      const aFlag = flaggedSet.has(a.path) ? 0 : 1;
-      const bFlag = flaggedSet.has(b.path) ? 0 : 1;
-      return aFlag - bFlag;
+      const rank = (p: string) =>
+        sensitiveSet.has(p) ? 0 : outOfScopeSet.has(p) ? 1 : 2;
+      return rank(a.path) - rank(b.path);
     });
-  }, [diffs, changedFiles, flaggedSet]);
+  }, [diffs, changedFiles, sensitiveSet, outOfScopeSet]);
 
   const totals = useMemo(() => {
     let additions = 0;
@@ -174,9 +176,14 @@ export function DiffViewer({
     return { additions, deletions, hasStats };
   }, [orderedFiles]);
 
-  const flaggedCount = useMemo(
-    () => orderedFiles.filter((f) => flaggedSet.has(f.path)).length,
-    [orderedFiles, flaggedSet],
+  const sensitiveCount = useMemo(
+    () => orderedFiles.filter((f) => sensitiveSet.has(f.path)).length,
+    [orderedFiles, sensitiveSet],
+  );
+  const outOfScopeOnlyCount = useMemo(
+    () =>
+      orderedFiles.filter((f) => !sensitiveSet.has(f.path) && outOfScopeSet.has(f.path)).length,
+    [orderedFiles, sensitiveSet, outOfScopeSet],
   );
 
   const openDiffDialog = (focusPath?: string) => {
@@ -246,9 +253,13 @@ export function DiffViewer({
                 <span className="text-xs font-medium text-foreground">
                   {t("已编辑 {0} 个文件", orderedFiles.length)}
                 </span>
-                {flaggedCount > 0 ? (
-                  <Badge variant="danger" className="gap-0.5 px-1.5 py-0 text-[10px] leading-4">
-                    <AlertTriangle className="size-2.5" />
+                {sensitiveCount > 0 ? (
+                  <Badge variant="danger" className="px-1.5 py-0 text-[10px] leading-4">
+                    {t("敏感")}
+                  </Badge>
+                ) : null}
+                {outOfScopeOnlyCount > 0 ? (
+                  <Badge variant="warning" className="px-1.5 py-0 text-[10px] leading-4">
                     {t("越界")}
                   </Badge>
                 ) : null}
@@ -302,7 +313,6 @@ export function DiffViewer({
         <div className="divide-y divide-border/50">
           {visibleFiles.map((item) => {
             const { dir, file } = splitFilePath(item.path);
-            const flagged = flaggedSet.has(item.path);
             return (
               <button
                 key={item.path}
@@ -310,17 +320,9 @@ export function DiffViewer({
                 onClick={() => openDiffDialog(item.path)}
                 className="flex w-full cursor-pointer items-center justify-between gap-3 px-3 py-2 text-left text-xs transition-colors hover:bg-muted/35 focus-visible:bg-muted/40 focus-visible:outline-none"
               >
-                <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 font-mono">
-                  <span className="truncate">
-                    {dir ? <span className="text-muted-foreground">{dir}</span> : null}
-                    <span className="font-medium text-foreground">{file}</span>
-                  </span>
-                  {flagged ? (
-                    <Badge variant="danger" className="shrink-0 gap-0.5 px-1 py-0 text-[10px]">
-                      <AlertTriangle className="size-2.5" />
-                      {t("越界")}
-                    </Badge>
-                  ) : null}
+                <span className="min-w-0 flex-1 truncate font-mono">
+                  {dir ? <span className="text-muted-foreground">{dir}</span> : null}
+                  <span className="font-medium text-foreground">{file}</span>
                 </span>
                 <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] tabular-nums">
                   {item.status === "binary" ? (
@@ -429,7 +431,8 @@ export function DiffViewer({
 
               {orderedFiles.map((item) => {
                 const open = Boolean(expanded[item.path]);
-                const flagged = flaggedSet.has(item.path);
+                const isSensitive = sensitiveSet.has(item.path);
+                const isOutOfScope = !isSensitive && outOfScopeSet.has(item.path);
                 const { dir, file } = splitFilePath(item.path);
                 return (
                   <div
@@ -453,8 +456,13 @@ export function DiffViewer({
                           {dir ? <span className="text-muted-foreground">{dir}</span> : null}
                           <span className="font-medium text-foreground">{file}</span>
                         </span>
-                        {flagged ? (
+                        {isSensitive ? (
                           <Badge variant="danger" className="gap-0.5 px-1 py-0 text-[10px]">
+                            <AlertTriangle className="size-3" />
+                            {t("敏感")}
+                          </Badge>
+                        ) : isOutOfScope ? (
+                          <Badge variant="warning" className="gap-0.5 px-1 py-0 text-[10px]">
                             <AlertTriangle className="size-3" />
                             {t("越界")}
                           </Badge>
