@@ -156,6 +156,57 @@ window.__TAURI_INTERNALS__ = {
       if (window.failSave) throw new Error("Disk full");
       return null;
     }
+    if (command === "set_health_poll_interval") {
+      window.calls.push({ command, args });
+      const nextDesktop = { ...(state.desktop ?? {}), health_poll_interval_sec: args.intervalSec };
+      window.renderQA({ desktop: nextDesktop });
+      return args.intervalSec;
+    }
+    if (command === "set_custom_mcp_worker_exposed") {
+      window.calls.push({ command, args });
+      const nextTasks = {
+        ...(state.agent_tasks ?? {}),
+        discovered_mcp_clients: (state.agent_tasks?.discovered_mcp_clients ?? []).map((item) =>
+          item.slug === args.slug ? { ...item, exposed_to_muse: args.exposed } : item,
+        ),
+      };
+      window.renderQA({ agent_tasks: nextTasks });
+      return args.exposed ? [args.slug] : [];
+    }
+    if (command === "save_enqueue_hooks_config") {
+      window.calls.push({ command, args });
+      const saved = {
+        enabled: Boolean(args.config.enabled),
+        rules: (args.config.rules ?? []).map((rule, idx) => ({
+          ...rule,
+          id: rule.id || `ehk_qa_${idx + 1}`,
+        })),
+      };
+      const nextSnap = {
+        config: saved,
+        recent_runs: state.enqueue_hooks?.recent_runs ?? [],
+      };
+      window.renderQA({ enqueue_hooks: nextSnap });
+      return nextSnap;
+    }
+    if (command === "test_enqueue_hook") {
+      window.calls.push({ command, args });
+      const runView = {
+        rule_id: args.ruleId,
+        rule_label: "Local queue",
+        task_id: "tsk_test",
+        event: "hook_test",
+        status: "ok",
+        duration_ms: 12,
+        triggered_at: "2026-12-28T00:00:00Z",
+      };
+      const nextSnap = {
+        config: state.enqueue_hooks?.config ?? { enabled: true, rules: [] },
+        recent_runs: [runView, ...(state.enqueue_hooks?.recent_runs ?? [])],
+      };
+      window.renderQA({ enqueue_hooks: nextSnap });
+      return runView;
+    }
     throw new Error(command);
   },
 };
@@ -183,6 +234,7 @@ window.renderQA = (patch) => {
     },
     windowVisible: true,
     tailscalePreflight: null,
+    async refresh() {},
     async checkTailscalePreflight() {},
     async run(_, command, args) {
       window.calls.push({ command, args });

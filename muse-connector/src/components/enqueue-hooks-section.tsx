@@ -54,6 +54,7 @@ import {
   type EnqueueHookRunView,
   type EnqueueHooksConfig,
   type EnqueueHooksSnapshot,
+  type LocalCliTool,
   type TargetWorker,
   type TaskSpaceSummary,
 } from "@/lib/use-bridge";
@@ -313,11 +314,15 @@ export default function EnqueueHooksSection({
   snapshot,
   spaces = [],
   connectedWorkers = [],
+  autoRunEnabled = false,
+  allowedAutoTools = [],
 }: {
   bridge: BridgeModel;
   snapshot: EnqueueHooksSnapshot | undefined;
   spaces?: TaskSpaceSummary[];
   connectedWorkers?: TargetWorker[];
+  autoRunEnabled?: boolean;
+  allowedAutoTools?: LocalCliTool[];
 }) {
   const { t, language, diagnostic } = useLanguage();
   const config: EnqueueHooksConfig = snapshot?.config ?? { enabled: false, rules: [] };
@@ -336,6 +341,35 @@ export default function EnqueueHooksSection({
   const [guideCopied, setGuideCopied] = useState(false);
 
   const effectiveEnabled = pendingEnabled ?? config.enabled;
+
+  const autoRunOverlapNotice = useMemo(() => {
+    if (!autoRunEnabled || allowedAutoTools.length === 0) return null;
+    const overlappingBuiltIns = draft.targetWorkers.filter((w) =>
+      allowedAutoTools.includes(w as LocalCliTool),
+    );
+    if (overlappingBuiltIns.length > 0) {
+      const labels = overlappingBuiltIns
+        .map((w) => targetWorkerMeta(w as TargetWorker).label)
+        .join(" / ");
+      return t(
+        "上方已开启 {0} 的内置自动执行，同时唤醒可能重复抢单；建议改选外部工具或将对应空间设为「仅外部认领池」。",
+        labels,
+      );
+    }
+    if (draft.targetWorkers.length === 0) {
+      const allSelectedSpacesDisableAutoCli =
+        draft.spaceIds.length > 0 &&
+        draft.spaceIds.every((id) =>
+          spaces.find((s) => s.space_id === id)?.effective_policy?.disable_auto_cli === true,
+        );
+      if (!allSelectedSpacesDisableAutoCli) {
+        return t(
+          "上方已开启内置自动执行；未限定外部目标工具时，新任务可能同时触发内置执行与本次唤醒。建议限定目标工具，或将对应空间设为「仅外部认领池」。",
+        );
+      }
+    }
+    return null;
+  }, [autoRunEnabled, allowedAutoTools, draft.targetWorkers, draft.spaceIds, spaces, t]);
 
   const activeSpaces = useMemo(() => spaces.filter((s) => !s.archived), [spaces]);
   const spaceNameMap = useMemo(() => {
@@ -1075,6 +1109,11 @@ export default function EnqueueHooksSection({
                   </button>
                 ))}
               </div>
+              {autoRunOverlapNotice ? (
+                <p className="pt-0.5 text-[11px] leading-relaxed text-status-warning">
+                  {autoRunOverlapNotice}
+                </p>
+              ) : null}
             </Field>
 
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/70 bg-muted/15 px-3 py-2.5">

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { isTauri } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { toast } from "sonner";
 import { useLanguage } from "@/lib/i18n";
 import { Card, CardHeader, CardTitle, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -38,12 +39,40 @@ export default function Settings({
   clearLogsRequest?: { nonce: number; defaultScope: ClearLogsScope } | null;
   onConsumeClearLogsRequest?: () => void;
 }) {
-  const { language, t } = useLanguage();
+  const { language, t, diagnostic } = useLanguage();
   const { snapshot: s, busy, run } = bridge;
   const [exportOpen, setExportOpen] = useState(false);
   const [clearOpen, setClearOpen] = useState(false);
   const [clearScope, setClearScope] = useState<ClearLogsScope>("all");
   const [archivedOpen, setArchivedOpen] = useState(false);
+  const [pendingHealthPollSec, setPendingHealthPollSec] = useState<string | null>(null);
+  const [savingHealthPoll, setSavingHealthPoll] = useState(false);
+
+  const changeHealthPollInterval = async (value: string) => {
+    if (savingHealthPoll) return;
+    if (!isTauri()) {
+      await run(
+        t("正在保存状态检查间隔"),
+        "set_health_poll_interval",
+        { intervalSec: Number(value) },
+        t("状态检查间隔已保存"),
+      );
+      return;
+    }
+    setSavingHealthPoll(true);
+    setPendingHealthPollSec(value);
+    try {
+      await invoke("set_health_poll_interval", { intervalSec: Number(value) });
+      await bridge.refresh();
+      toast.success(t("状态检查间隔已保存"));
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      toast.error(diagnostic(message));
+    } finally {
+      setSavingHealthPoll(false);
+      setPendingHealthPollSec(null);
+    }
+  };
 
   useEffect(() => {
     if (!clearLogsRequest) return;
@@ -176,12 +205,12 @@ export default function Settings({
             <Field orientation="horizontal">
               <FieldContent>
                 <FieldLabel htmlFor="health-poll-interval">{t("状态检查间隔")}</FieldLabel>
-                <FieldDescription>{t("连接稳定在线时的后台状态检查周期（断线或异常时仍会自动快速退避重试）。")}</FieldDescription>
+                <FieldDescription>{t("连接稳定在线时的后台检查周期；断线或异常时会自动加快重试。")}</FieldDescription>
               </FieldContent>
               <Select
-                value={String(s.desktop.health_poll_interval_sec ?? 15)}
-                disabled={!!busy}
-                onValueChange={value => void run(t("正在保存状态检查间隔"), "set_health_poll_interval", { intervalSec: Number(value) }, t("状态检查间隔已保存"))}
+                value={pendingHealthPollSec ?? String(s.desktop.health_poll_interval_sec ?? 15)}
+                disabled={!!busy || savingHealthPoll}
+                onValueChange={value => void changeHealthPollInterval(value)}
               >
                 <SelectTrigger id="health-poll-interval" className="w-40">
                   <SelectValue />

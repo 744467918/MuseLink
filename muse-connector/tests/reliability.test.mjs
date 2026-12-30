@@ -2902,7 +2902,7 @@ test("Phase 5 P2-01/02/03: remote mixed banner, live badge language switch, and 
 });
 
 test("v0.7.5 mesh safety notice: layered Connection checklist, per-OS help tooltip, and separate Serve/Funnel/Cloudflare exposure copy", async t => {
-  // 1. Desktop Connection page (Windows): Serve shows plain-language notice + `?` hover tooltip + Windows-specific checklist.
+  // 1. Desktop Connection page (Windows): Serve shows plain-language notice + `?` per-OS hardening tooltip + read-only mesh audit button.
   const { page, update } = await setup(t, false, {
     view: "connection",
     platform: "windows",
@@ -2911,47 +2911,41 @@ test("v0.7.5 mesh safety notice: layered Connection checklist, per-OS help toolt
   const notice = page.locator('[data-slot="tailscale-mesh-notice"]');
   await notice.waitFor({ state: "visible" });
   const serveText = await notice.innerText();
-  assert.ok(serveText.includes("不暴露公网"));
+  assert.ok(serveText.includes("同网设备默认可互访"));
   assert.ok(serveText.includes("文件共享或远程桌面"));
-  assert.equal(await page.locator("#tailscale-mesh-checklist").count(), 0);
+  await notice.getByRole("button", { name: "只读自查" }).waitFor({ state: "visible" });
 
   // Hovering the `?` icon reveals the OS-specific hardening tooltip with the active port.
   const helpBtn = notice.locator('[data-slot="tailscale-mesh-help"]');
   await helpBtn.hover();
   const winTip = await page.locator('[role="tooltip"]').innerText();
   assert.ok(winTip.includes("Windows 收紧方式"));
+  assert.ok(winTip.includes("135/139/445"));
+  assert.ok(winTip.includes("3389"));
   assert.ok(winTip.includes("HTTPS :8443"));
 
-  await notice.getByRole("button", { name: "查看端口与自查清单" }).click();
-  const checklist = page.locator("#tailscale-mesh-checklist");
-  await checklist.waitFor({ state: "visible" });
-  const winChecklist = await checklist.innerText();
-  assert.ok(winChecklist.includes("135、139、445"));
-  assert.ok(winChecklist.includes("3389"));
-  assert.ok(!winChecklist.includes("5900"));
-  assert.ok(winChecklist.includes("HTTPS :8443"));
-  assert.ok(winChecklist.includes("不会改动你的系统防火墙"));
-
-  // macOS platform switches checklist & tooltip to macOS paths (and warns against Shields Up).
+  // macOS platform switches tooltip to macOS paths (and warns against Shields Up).
   await update({ platform: "macos" });
-  const macChecklist = await checklist.innerText();
-  assert.ok(macChecklist.includes("系统设置 → 通用 → 共享"));
-  assert.ok(macChecklist.includes("5900"));
-  assert.ok(macChecklist.includes("Shields Up"));
-  assert.ok(!macChecklist.includes("3389"));
+  await helpBtn.hover();
+  const macTip = await page.locator('[role="tooltip"]').innerText();
+  assert.ok(macTip.includes("系统设置 → 通用 → 共享"));
+  assert.ok(macTip.includes("5900"));
+  assert.ok(macTip.includes("Shields Up"));
+  assert.ok(!macTip.includes("3389"));
 
-  // Linux platform switches checklist to ufw/firewalld/nftables & tailscale0.
+  // Linux platform switches tooltip to ufw/firewalld/nftables & tailscale0.
   await update({ platform: "linux" });
-  const linuxChecklist = await checklist.innerText();
-  assert.ok(linuxChecklist.includes("tailscale0"));
-  assert.ok(linuxChecklist.includes("ufw / firewalld / nftables"));
-  assert.ok(!linuxChecklist.includes("系统设置 → 通用 → 共享"));
+  await helpBtn.hover();
+  const linuxTip = await page.locator('[role="tooltip"]').innerText();
+  assert.ok(linuxTip.includes("tailscale0"));
+  assert.ok(linuxTip.includes("ufw / firewalld / nftables"));
+  assert.ok(!linuxTip.includes("系统设置 → 通用 → 共享"));
 
   // Funnel shows distinct copy (public + Tailscale network), not Serve copy.
   await update({ platform: "windows", desktop: { exec_enabled: true, provider: { kind: "tailscale", tunnel_id: "", hostname: "", https_port: 443 } } });
   const funnelText = await notice.innerText();
-  assert.ok(funnelText.includes("Funnel 入口公网可达"));
-  assert.ok(!funnelText.includes("不暴露公网"));
+  assert.ok(funnelText.includes("Funnel 公网可达"));
+  assert.ok(!funnelText.includes("同网设备默认可互访"));
 
   // Cloudflare hides Tailscale mesh notice completely.
   await update({ desktop: { exec_enabled: true, provider: { kind: "cloudflare_named", tunnel_id: "t1", hostname: "a.example", https_port: 443 } } });
@@ -3178,17 +3172,20 @@ test("v0.8.0 Phase 3: desktop scheduled grants section skips next and creates vi
     },
   });
 
-  await page.getByText("定时预约放行", { exact: true }).waitFor();
+  await page.getByText("定时允许 Muse 自动执行命令", { exact: true }).waitFor();
   await page.getByText("夜间队列", { exact: true }).waitFor();
-  await page.getByRole("button", { name: "跳过下次" }).click();
-  await page.waitForFunction(() => window.calls.some((c) => c.command === "skip_next_scheduled_grant"));
-  const skipCall = (await calls()).find((c) => c.command === "skip_next_scheduled_grant");
-  assert.equal(skipCall.args.ruleId, "sch_night_1");
+  await page.getByRole("button", { name: "暂停", exact: true }).click();
+  await page.waitForFunction(() => window.calls.some((c) => c.command === "set_scheduled_grant_status"));
+  const pauseCall = (await calls()).find((c) => c.command === "set_scheduled_grant_status");
+  assert.equal(pauseCall.args.ruleId, "sch_night_1");
+  assert.equal(pauseCall.args.enabled, false);
 
-  await page.getByRole("button", { name: "新建预约" }).click();
+  await page.getByRole("button", { name: "新建定时" }).click();
   const dialog = page.getByRole("dialog");
-  await dialog.getByRole("button", { name: "夜间沙箱 · 每日 00:00 (8h)" }).click();
-  await dialog.getByRole("button", { name: "保存预约" }).click();
+  await dialog.getByRole("combobox", { name: "重复" }).click();
+  await page.getByRole("option", { name: "每天" }).click();
+  await dialog.getByRole("button", { name: "8h", exact: true }).click();
+  await dialog.getByRole("button", { name: "创建定时" }).click();
   await page.waitForFunction(() => window.calls.some((c) => c.command === "upsert_scheduled_grant"));
   const upsertCall = (await calls()).find((c) => c.command === "upsert_scheduled_grant");
   assert.equal(upsertCall.args.input.tier, "sandbox");
@@ -3316,11 +3313,12 @@ test("v0.8.0 Phase 4: connection Tailscale read-only mesh audit dialog renders p
       provider: { kind: "tailscale_serve", tunnel_id: "", hostname: "", https_port: 443 },
     },
   });
-  await page.getByRole("button", { name: "一键只读自查" }).click();
+  await page.getByRole("button", { name: "只读自查" }).click();
   const dialog = page.getByRole("dialog");
   await dialog.getByRole("heading", { name: "组网只读自查" }).waitFor();
-  await dialog.getByText("SMB", { exact: true }).waitFor();
-  await dialog.getByText(":445", { exact: true }).waitFor();
+  await dialog.getByText("系统文件共享", { exact: true }).waitFor();
+  await dialog.getByText("端口 445", { exact: true }).waitFor();
+  await dialog.getByRole("button", { name: "高级：查看终端排查命令" }).click();
   await dialog.getByText("Get-NetFirewallRule -DisplayGroup '*File and Printer Sharing*'").waitFor();
   const call = (await calls()).find((c) => c.command === "run_tailscale_mesh_audit");
   assert.ok(call);
@@ -3363,17 +3361,23 @@ test("v0.8.0 Phase 4+4b: connect page toggles unknown MCP client sharing and man
   const exposeCall = (await calls()).find((c) => c.command === "set_custom_mcp_worker_exposed");
   assert.deepEqual(exposeCall.args, { slug: "acme-agent", exposed: true });
 
-  // 2. Add a loopback webhook rule, enable global switch, and run manual test.
+  // 2. Enable global switch to reveal the collapsed hooks card, add a loopback webhook rule, and run manual test.
   const hookCard = page.locator('[data-slot="enqueue-hooks-card"]');
+  await hookCard.getByRole("switch", { name: "开启或关闭外部工具自动唤醒" }).click();
+  await page.waitForFunction(() => window.calls.some((c) => c.command === "save_enqueue_hooks_config"));
+
   await hookCard.getByRole("button", { name: "添加规则" }).click();
   const dialog = page.getByRole("dialog");
   await dialog.locator("#enqueue-hook-label").fill("Local queue");
+  await dialog.locator("#enqueue-hook-kind").click();
+  await page.getByRole("option", { name: "本地 HTTP（Webhook）" }).click();
   await dialog.locator("#enqueue-hook-url").fill("http://127.0.0.1:8787/hook");
   await dialog.getByRole("button", { name: "保存规则" }).click();
-  await page.waitForFunction(() => window.calls.some((c) => c.command === "save_enqueue_hooks_config"));
+  await page.waitForFunction(() =>
+    window.calls.filter((c) => c.command === "save_enqueue_hooks_config").length >= 2,
+  );
 
-  await hookCard.getByRole("switch", { name: "开启或关闭入队通知" }).click();
-  await hookCard.getByRole("button", { name: "测试", exact: true }).click();
+  await hookCard.getByRole("button", { name: "测试规则 Local queue" }).click();
   await page.waitForFunction(() => window.calls.some((c) => c.command === "test_enqueue_hook"));
   const testCall = (await calls()).find((c) => c.command === "test_enqueue_hook");
   assert.equal(testCall.args.ruleId, "ehk_qa_1");
@@ -3433,17 +3437,18 @@ test("v0.8.0 Phase 5 QA: health poll defaults to 15s when unset, failed mesh aud
       hints: [],
     },
   });
-  await connPage.getByRole("button", { name: "一键只读自查" }).click();
+  await connPage.getByRole("button", { name: "只读自查" }).click();
   const auditDialog = connPage.getByRole("dialog");
   await auditDialog.getByText("未能读取本机监听端口列表，无法确认端口暴露情况，请稍后重试。").waitFor();
   assert.equal(await auditDialog.getByText("未发现暴露在非回环地址的高风险共享或远程端口").count(), 0);
 
-  // 3. P2-05: comma-only filter blocks save on enqueue hooks dialog.
+  // 3. P2-05: hook dialog validates required/non-loopback target before saving (spaces now use safe toggle chips).
   const { page: hookPage, calls: hookCalls } = await setup(t, false, {
     view: "connect",
     language: "zh-CN",
     remote_approval: { enabled: false, mode: "remote_preferred", has_pin: false, active_clients: 0, devices: [] },
     cli_runner: { detected_tools: [], auto_run_enabled: false, permission_mode: "workspace_auto", runs: [] },
+    enqueue_hooks: { config: { enabled: true, rules: [] }, recent_runs: [] },
     agent_tasks: {
       enabled: true,
       mcp_running: true,
@@ -3461,11 +3466,12 @@ test("v0.8.0 Phase 5 QA: health poll defaults to 15s when unset, failed mesh aud
   const hookCard = hookPage.locator('[data-slot="enqueue-hooks-card"]');
   await hookCard.getByRole("button", { name: "添加规则" }).click();
   const hDialog = hookPage.getByRole("dialog");
-  await hDialog.locator("#enqueue-hook-label").fill("Comma test");
-  await hDialog.locator("#enqueue-hook-url").fill("http://127.0.0.1:8787/hook");
-  await hDialog.locator("#enqueue-hook-spaces").fill(" , ， ");
+  await hDialog.locator("#enqueue-hook-label").fill("Invalid hook");
+  await hDialog.locator("#enqueue-hook-kind").click();
+  await hookPage.getByRole("option", { name: "本地 HTTP（Webhook）" }).click();
+  await hDialog.locator("#enqueue-hook-url").fill("   ");
   await hDialog.getByRole("button", { name: "保存规则" }).click();
-  await hDialog.getByText("限定空间 ID 包含无效分隔符；若需匹配全部空间请留空。").waitFor();
+  await hDialog.getByText("请填写带端口的 HTTP 回环地址。").waitFor();
   assert.equal((await hookCalls()).filter((c) => c.command === "save_enqueue_hooks_config").length, 0);
 });
 
@@ -3500,11 +3506,11 @@ test("v0.8.0 Phase 5 QA: scheduled grant dialog preserves 0.5h precision and res
       storage_backend: "windows_dpapi",
     },
   });
-  await page.getByRole("button", { name: "编辑" }).click();
+  await page.getByRole("button", { name: "编辑", exact: true }).click();
   const dialog = page.getByRole("dialog");
-  // P1-07: 1800s displays as 0.5, not rounded to 1.
-  assert.equal(await dialog.locator("#sched-duration-hours").inputValue(), "0.5");
-  await dialog.getByText("此规则当前处于暂停状态；保存修改不会自动恢复启用，需在列表手动点「启用」。").waitFor();
+  // P1-07: 1800s displays as 30 minutes (01:00–01:30), not rounded to 1h.
+  await dialog.getByText("共 30 分钟", { exact: true }).waitFor();
+  await dialog.getByText("当前为暂停状态，保存后需在列表手动启用").waitFor();
 
   // Edit label, then simulate a background snapshot poll with fresh tokens array reference (P1-06).
   await dialog.locator("#sched-label").fill("30m renamed");
@@ -3515,9 +3521,9 @@ test("v0.8.0 Phase 5 QA: scheduled grant dialog preserves 0.5h precision and res
       ],
     });
   });
-  // Input must NOT be clobbered!
+  // Input and preserved 30-minute range must NOT be clobbered!
   assert.equal(await dialog.locator("#sched-label").inputValue(), "30m renamed");
-  assert.equal(await dialog.locator("#sched-duration-hours").inputValue(), "0.5");
+  await dialog.getByText("共 30 分钟", { exact: true }).waitFor();
 
   await dialog.getByRole("button", { name: "保存修改" }).click();
   await page.waitForFunction(() => window.calls.some((c) => c.command === "upsert_scheduled_grant"));

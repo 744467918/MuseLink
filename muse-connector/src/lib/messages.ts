@@ -3176,6 +3176,12 @@ export const english = {
   "子任务继承并受限于父任务的权限与工作区边界": "Subtask inherits and is capped by the parent task's permissions and workspace bounds",
   "查看": "View",
   "确认更换 Agent 放行后，仅将交接上限 +1 并重新入队，其他约束与独立副本改动均保持不变。": "Confirming resume raises only the handoff limit by 1 and requeues; other bounds and isolated copy changes stay intact.",
+  "默认仅在本地可见；开启后 Muse 可将其作为可选执行工具，30 分钟未活跃自动隐藏。": "Local only by default; when enabled, Muse can target this client as a worker (auto-hidden after 30 min of inactivity).",
+  "仅勾选的内置工具可被后台自动拉起；支持勾选多个配合任务指定执行工具。": "Only checked built-in tools can auto-launch in the background; select multiple to match task-specified tools.",
+  "上方已开启 {0} 的内置自动执行，同时唤醒可能重复抢单；建议改选外部工具或将对应空间设为「仅外部认领池」。": "Built-in auto-run is enabled above for {0}, so waking it here may race to claim the same task. Select an external tool or set the space to Claim-only pool.",
+  "上方已开启内置自动执行；未限定外部目标工具时，新任务可能同时触发内置执行与本次唤醒。建议限定目标工具，或将对应空间设为「仅外部认领池」。": "Built-in auto-run is enabled above. Without an external target filter, new tasks may trigger both built-in execution and this hook. Pick target tools or set the space to Claim-only pool.",
+  "连接稳定在线时的后台检查周期；断线或异常时会自动加快重试。": "Background check interval while online; retries speed up automatically on disconnect or error.",
+  "当前为浏览器预览，调整设置请在桌面端操作。": "Browser preview only—change settings in the desktop app.",
 } as const;
 
 export const japanese: Record<keyof typeof english, string> = {
@@ -6356,6 +6362,12 @@ export const japanese: Record<keyof typeof english, string> = {
   "子任务继承并受限于父任务的权限与工作区边界": "サブタスクは親タスクの権限と作業範囲を継承し、その上限内に制限されます",
   "查看": "開く",
   "确认更换 Agent 放行后，仅将交接上限 +1 并重新入队，其他约束与独立副本改动均保持不变。": "再開を確定すると引き継ぎ上限のみ +1 して再キューします。他の制約と隔離コピーの変更はそのまま保持されます。",
+  "默认仅在本地可见；开启后 Muse 可将其作为可选执行工具，30 分钟未活跃自动隐藏。": "既定ではローカル表示のみです。有効にすると Muse から実行先として指定可能になります（30 分間応答がない場合は自動で非表示）。",
+  "仅勾选的内置工具可被后台自动拉起；支持勾选多个配合任务指定执行工具。": "選択した内蔵ツールのみバックグラウンドで自動起動できます。タスク側の指定に合わせて複数選択可能です。",
+  "上方已开启 {0} 的内置自动执行，同时唤醒可能重复抢单；建议改选外部工具或将对应空间设为「仅外部认领池」。": "上で {0} の内蔵自動実行が有効なため、ここでも起動すると同じタスクを取り合う可能性があります。外部ツールを選ぶか、該当スペースを「外部受注専用」にしてください。",
+  "上方已开启内置自动执行；未限定外部目标工具时，新任务可能同时触发内置执行与本次唤醒。建议限定目标工具，或将对应空间设为「仅外部认领池」。": "上で内蔵自動実行が有効です。外部の対象ツールを絞らないと、新しいタスクで内蔵実行とこの通知が同時に動く場合があります。対象ツールを指定するか、該当スペースを「外部受注専用」にしてください。",
+  "连接稳定在线时的后台检查周期；断线或异常时会自动加快重试。": "安定接続時のバックグラウンド確認間隔です。切断や異常時は自動で再試行を早めます。",
+  "当前为浏览器预览，调整设置请在桌面端操作。": "ブラウザプレビューでは設定を変更できません。デスクトップアプリから操作してください。",
 };
 
 export const korean: Record<keyof typeof english, string> = {
@@ -9536,4 +9548,10 @@ export const korean: Record<keyof typeof english, string> = {
   "子任务继承并受限于父任务的权限与工作区边界": "하위 작업은 상위 작업의 권한과 작업 공간 경계를 상속하며 그 범위로 제한됩니다",
   "查看": "보기",
   "确认更换 Agent 放行后，仅将交接上限 +1 并重新入队，其他约束与独立副本改动均保持不变。": "재개를 확정하면 인계 상한만 +1 높여 다시 대기열에 넣으며 다른 제약과 격리 복사본 변경 내용은 유지됩니다.",
+  "默认仅在本地可见；开启后 Muse 可将其作为可选执行工具，30 分钟未活跃自动隐藏。": "기본값은 로컬 표시 전용이며, 켜면 Muse가 이 클라이언트를 실행 대상으로 지정할 수 있습니다(30분간 비활성 시 자동 숨김).",
+  "仅勾选的内置工具可被后台自动拉起；支持勾选多个配合任务指定执行工具。": "선택한 내장 도구만 백그라운드에서 자동 실행됩니다. 작업 지정 도구에 맞춰 여러 개를 선택할 수 있습니다.",
+  "上方已开启 {0} 的内置自动执行，同时唤醒可能重复抢单；建议改选外部工具或将对应空间设为「仅外部认领池」。": "위에서 {0} 내장 자동 실행이 켜져 있어 동시에 호출하면 같은 작업을 두고 경합할 수 있습니다. 외부 도구를 선택하거나 해당 스페이스를 '외부 수령 전용'으로 설정하세요.",
+  "上方已开启内置自动执行；未限定外部目标工具时，新任务可能同时触发内置执行与本次唤醒。建议限定目标工具，或将对应空间设为「仅外部认领池」。": "위에서 내장 자동 실행이 켜져 있습니다. 외부 대상 도구를 제한하지 않으면 새 작업이 내장 실행과 이 호출을 동시에 트리거할 수 있습니다. 대상 도구를 지정하거나 해당 스페이스를 '외부 수령 전용'으로 설정하세요.",
+  "连接稳定在线时的后台检查周期；断线或异常时会自动加快重试。": "온라인 안정 상태에서의 백그라운드 확인 주기입니다. 연결 끊김이나 오류 시 자동으로 더 빠르게 재시도합니다.",
+  "当前为浏览器预览，调整设置请在桌面端操作。": "브라우저 미리보기입니다. 설정 변경은 데스크톱 앱에서 진행하세요.",
 };
