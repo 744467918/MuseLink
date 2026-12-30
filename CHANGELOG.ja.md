@@ -29,8 +29,8 @@
   - `tunnel.rs::run_tailscale_mesh_audit`・`tailscale-mesh-audit-dialog.tsx`・`service.rs::set_health_poll_interval`・`local-mcp-card.tsx`・`discovered_mcp_clients` を追加。
 
 ### 改善
-- **呼び出し元の観測性を強化：待機超過アラート・フィールド単位 400 エラー・`/roots` 機能要約**（[#80](https://github.com/Aenvo/MuseLink/issues/80)）：3 分以上未受注のまま待機しているタスクに `needs_attention`（理由 `queued_unclaimed_timeout`）を付与してデスクトップの一覧と詳細に警告表示し、協業 JSON 入力エラー時にマスク済み `field_errors` と `hint` を返却、`GET /agent/v1/roots` に読み取り専用の `exec_capabilities` と `search_index_status` 要約を追加しました。
-  - 4 言語の `agent-setup.ts` に `/roots` 要約項目と `POST /agent/v1/agent-tasks` の最小 JSON 例を追記。
+- **呼び出し元の観測性を強化：待機超過アラート・フィールド単位 400 エラー・`/roots` 機能要約**（[#80](https://github.com/Aenvo/MuseLink/issues/80)・[#86](https://github.com/Aenvo/MuseLink/pull/86) · [@yuxino](https://github.com/yuxino)）：3 分以上未受注のまま待機しているタスクに `needs_attention`（理由 `queued_unclaimed_timeout`）を付与してデスクトップの一覧と詳細に警告表示し、協業エンドポイントではトークン権限確認後にデシリアライズして有界かつマスク済みの `field_errors`（`field`・`code`・`message`、元の値や機密キー名は非エコー）と `hint` を返却、`GET /agent/v1/roots` に読み取り専用の `exec_capabilities` と `search_index_status` 要約を追加しました。
+  - `core/api.rs` の起票・返信デシリアライズを権限検証の後ろへ移し、上限 16 件のマスク済み診断（欠落・型／配列添字・列挙値・重複エイリアス・`<redacted>` 未知キー）とコンパイル時スキーマ同期ガードを実装；4 言語の `agent-setup.ts` に `/roots` 要約項目と `POST /agent/v1/agent-tasks`・`/reply` の最小 JSON 例を追記。
 - **アシスタント助言フローの整理と Windows 管理下 Worktree 未コミット成果の反映改善**（[#78](https://github.com/Aenvo/MuseLink/issues/78)）：助言カードの誤解を招く選択肢ボタンを廃し「実行 Agent に確認を依頼」（`MAX_ADVICE_EVALS = 6`、差し戻し回数を消費しない）へ統一し、直接の承認・検収を妨げないようにしました。管理下 Worktree で完全性・機密／範囲外・ドリフト検査を通過した未コミット変更は、タスクブランチ限定でサーバー側ローカルコミット（自動 merge/push なし）を行いコミット／未コミット状態を表示します。
   - ユーザー確認駆動の管理下 CLI 自動続行上限を `MAX_AUTO_CONTINUES = 10` へ引き上げ、`dispatch_only` / `require_task_approval` がデスクトップとペアリング済み `/approval` の双方を許可することを明確化。
 

@@ -29,8 +29,8 @@
   - 对应 `tunnel.rs::run_tailscale_mesh_audit`、`tailscale-mesh-audit-dialog.tsx`、`service.rs::set_health_poll_interval`、`local-mcp-card.tsx` 与 `discovered_mcp_clients`。
 
 ### 优化
-- **增强调用方可观测性：排队超时关注告警、字段级 400 错误提示与 `/roots` 能力摘要**（[#80](https://github.com/Aenvo/MuseLink/issues/80)）：排队超过 3 分钟仍无人认领的任务会自动标记 `needs_attention`（原因 `queued_unclaimed_timeout`）并在桌面任务列表与详情中提醒；协作接口参数反序列化失败时返回脱敏的字段级 `field_errors` 与 `hint`；`GET /agent/v1/roots` 新增只读 `exec_capabilities` 与 `search_index_status` 摘要，减少调用方盲猜。
-  - 四语 `agent-setup.ts` 同步补充 `/roots` 摘要字段与 `POST /agent/v1/agent-tasks` 最简 JSON 示例。
+- **增强调用方可观测性：排队超时关注告警、字段级 400 错误提示与 `/roots` 能力摘要**（[#80](https://github.com/Aenvo/MuseLink/issues/80)、[#86](https://github.com/Aenvo/MuseLink/pull/86)，感谢 [@yuxino](https://github.com/yuxino)）：排队超过 3 分钟仍无人认领的任务会自动标记 `needs_attention`（原因 `queued_unclaimed_timeout`）并在桌面任务列表与详情中提醒；协作接口先校验令牌与协作权限再反序列化，请求体有误时返回有界、脱敏的字段级 `field_errors`（含字段名、错误码与期望类型/枚举提示，绝不回显原始值或敏感键名）与 `hint`；`GET /agent/v1/roots` 新增只读 `exec_capabilities` 与 `search_index_status` 摘要，减少调用方盲猜。
+  - 在 `core/api.rs` 中将协作建单与回复反序列化置于令牌和协作权限校验之后，新增上限 16 条的脱敏字段诊断器（覆盖缺失、类型不符含数组下标、枚举非法、重复别名与 `<redacted>` 脱敏未知键）及编译期字段同步守卫；四语 `agent-setup.ts` 同步补充 `/roots` 摘要字段与 `POST /agent/v1/agent-tasks` 及 `/reply` 各动作的最小 JSON 示例。
 - **收敛助理评审流并完善 Windows 托管 Worktree 未提交交付闭环**（[#78](https://github.com/Aenvo/MuseLink/issues/78)）：任务详情移除易误导的助理建议快捷按钮，改为「转交执行 Agent 核实」（独立上限 `MAX_ADVICE_EVALS = 6`，不扣减返工配额）且不阻断主人直接批准/验收；托管 Worktree 中提交未提交改动且通过完整性、敏感路径、越界与漂移校验时，可在任务分支执行窄范围服务端本地提交（不自动 merge/push）并显式标注提交/未提交状态。
   - 同步将人工确认驱动的托管 CLI 续跑上限放宽至 `MAX_AUTO_CONTINUES = 10`，并明确 `dispatch_only` / `require_task_approval` 均允许主人通过桌面端或已配对 `/approval` 确认。
 

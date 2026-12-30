@@ -27,8 +27,8 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use serde::Serialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 use tokio::sync::{Semaphore, broadcast};
 
 use super::access::{ERR_NOT_AUTHORIZED, ERR_PROTECTED, ERR_REPARSE, Operation};
@@ -2366,36 +2366,44 @@ async fn agent_exec_submit(State(state): State<ApiState>, request: Request) -> R
             }
         } else if wait_for_approval {
             let capped_ms = wait_ms.unwrap_or(20_000).min(MAX_STATUS_WAIT_MS);
-            if capped_ms > 0
-                && let Some((view, rx, expires)) =
+            if capped_ms > 0 {
+                if let Some((view, rx, expires)) =
                     exec_for_wait.subscribe_job_for(&token_id, &job_id)
-            {
-                match wait_exec_job_view(
-                    &state,
-                    &parts,
-                    &exec_for_wait,
-                    &token_id,
-                    &job_id,
-                    view,
-                    rx,
-                    expires,
-                    capped_ms,
-                )
-                .await
                 {
-                    Ok(waited_view) => {
-                        let code = if waited_view.status.is_terminal() {
-                            200
-                        } else {
-                            202
-                        };
-                        response = exec_no_store_response(code, &waited_view);
-                    }
-                    Err(err_resp) => {
-                        if err_resp.status() == StatusCode::UNAUTHORIZED {
-                            response = *err_resp;
+                    match wait_exec_job_view(
+                        &state,
+                        &parts,
+                        &exec_for_wait,
+                        &token_id,
+                        &job_id,
+                        view,
+                        rx,
+                        expires,
+                        capped_ms,
+                    )
+                    .await
+                    {
+                        Ok(waited_view) => {
+                            let code = if waited_view.status.is_terminal() {
+                                200
+                            } else {
+                                202
+                            };
+                            response = exec_no_store_response(code, &waited_view);
+                        }
+                        Err(err_resp) => {
+                            if err_resp.status() == StatusCode::UNAUTHORIZED {
+                                response = *err_resp;
+                            }
                         }
                     }
+                } else if !state.check_auth_readonly(auth_header(&parts)) {
+                    let state = state.clone();
+                    let parts = parts.clone();
+                    response = blocking_response(state.inner.control_jobs.clone(), move || {
+                        unauthorized_response(&state, &parts)
+                    })
+                    .await;
                 }
             }
         }
@@ -2424,6 +2432,16 @@ async fn wait_exec_job_view(
     mut current_expires: Option<Instant>,
     wait_ms: u64,
 ) -> Result<crate::core::exec_runtime::ExecJobView, Box<Response>> {
+    if !state.check_auth_readonly(auth_header(parts)) {
+        let state = state.clone();
+        let parts = parts.clone();
+        return Err(Box::new(
+            blocking_response(state.inner.control_jobs.clone(), move || {
+                unauthorized_response(&state, &parts)
+            })
+            .await,
+        ));
+    }
     if wait_ms == 0 || current_view.status.is_terminal() {
         return Ok(current_view);
     }
@@ -2966,109 +2984,416 @@ async fn agent_task_muse_result(
     .await
 }
 
-const SUBMIT_REQUIRED: &[&str] = &[
+const MAX_FIELD_ERRORS: usize = 16;
+const MAX_REPORTED_FIELD_NAME_LEN: usize = 32;
+
+const AGENT_TASK_SUBMIT_KNOWN_FIELDS: &[&str] = &[
+    "target_worker",
+    "target_agent",
     "title",
     "goal",
     "root",
+    "cwd",
     "acceptance_criteria",
     "out_of_scope",
+    "scope_paths",
+    "context_refs",
+    "instructions",
+    "require_plan_review",
+    "workspace_mode",
+    "space",
+    "parent_task_id",
+    "depends_on",
+    "timeout_sec",
+    "max_revisions",
     "idempotency_key",
 ];
-const REPLY_REQUIRED: &[&str] = &["action"];
 
-fn safe_deser_field(key: &str) -> &str {
-    if !key.is_empty()
-        && key.len() <= 64
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-    {
-        key
-    } else {
-        "body"
+const AGENT_TASK_REPLY_KNOWN_FIELDS: &[&str] = &[
+    "action",
+    "message",
+    "failed_criteria",
+    "selected_option_index",
+    "stance",
+    "referenced_guardrails",
+    "suggested_options",
+    "expected_review_seq",
+];
+
+const WORKSPACE_MODE_VALUES: &str = "inplace, managed_worktree, external_worktree";
+const REPLY_ACTION_VALUES: &str =
+    "requeue, comment, advise, answer, approve_plan, reject_plan, accept, request_revision";
+const ADVICE_STANCE_VALUES: &str = "support, caution, concern";
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct FieldError {
+    field: String,
+    code: &'static str,
+    message: String,
+}
+
+fn push_field_error(
+    errors: &mut Vec<FieldError>,
+    field: impl Into<String>,
+    code: &'static str,
+    message: impl Into<String>,
+) {
+    if errors.len() < MAX_FIELD_ERRORS {
+        errors.push(FieldError {
+            field: field.into(),
+            code,
+            message: message.into(),
+        });
     }
 }
 
-fn describe_deser_field_errors(
-    err: &serde_json::Error,
-    body: &Value,
-    required_fields: &[&str],
-) -> Vec<Value> {
-    let mut errors: Vec<_> = required_fields
-        .iter()
-        .filter(|&&key| body.get(key).is_none())
-        .map(|key| json!({"field":key,"reason":"missing"}))
+fn sanitize_unknown_field_name(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let has_token_prefix = raw.len() >= 4
+        && (raw.as_bytes()[..4].eq_ignore_ascii_case(b"mfa_")
+            || raw.as_bytes()[..4].eq_ignore_ascii_case(b"mas_"));
+    if !bytes.is_empty()
+        && bytes.len() <= MAX_REPORTED_FIELD_NAME_LEN
+        && !has_token_prefix
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+    {
+        raw.to_owned()
+    } else {
+        "<redacted>".to_owned()
+    }
+}
+
+fn push_unknown_fields(
+    map: &Map<String, Value>,
+    known: &[&str],
+    message: &str,
+    errors: &mut Vec<FieldError>,
+) {
+    let mut unknown_keys: Vec<&str> = map
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !known.contains(key))
         .collect();
-    // Never echo serde details: invalid values, enum variants and paths can all
-    // occur in those strings. Only accept a complete, safe top-level field name.
-    let message = err.to_string();
-    if let Some(rest) = message.strip_prefix("unknown field `")
-        && let Some((key, _)) = rest.split_once('`')
+    unknown_keys.sort_unstable();
+    let mut saw_redacted = false;
+    for key in unknown_keys {
+        if errors.len() >= MAX_FIELD_ERRORS {
+            break;
+        }
+        let field = sanitize_unknown_field_name(key);
+        if field == "<redacted>" {
+            if saw_redacted {
+                continue;
+            }
+            saw_redacted = true;
+        }
+        push_field_error(errors, field, "unknown_field", message);
+    }
+}
+
+fn check_required_string(map: &Map<String, Value>, field: &str, errors: &mut Vec<FieldError>) {
+    match map.get(field) {
+        None => push_field_error(
+            errors,
+            field,
+            "missing_field",
+            "required string field is missing",
+        ),
+        Some(Value::String(_)) => {}
+        Some(_) => push_field_error(errors, field, "invalid_type", "expected string"),
+    }
+}
+
+fn check_default_string(map: &Map<String, Value>, field: &str, errors: &mut Vec<FieldError>) {
+    if let Some(value) = map.get(field)
+        && !value.is_string()
     {
-        let safe = if body.get(key).is_some() {
-            safe_deser_field(key)
-        } else {
-            "body"
-        };
-        errors.push(json!({"field":safe,"reason":"unknown_field"}));
-    } else if errors.is_empty()
-        && let Some(fields) = body.as_object()
+        push_field_error(errors, field, "invalid_type", "expected string");
+    }
+}
+
+fn check_optional_string(map: &Map<String, Value>, field: &str, errors: &mut Vec<FieldError>) {
+    if let Some(value) = map.get(field)
+        && !value.is_null()
+        && !value.is_string()
     {
-        // These two flat request models have no dynamic field names. Replay
-        // each field in isolation; missing required siblings are expected.
-        for (key, value) in fields {
-            let single = json!({(key):value});
-            let failure = if required_fields == REPLY_REQUIRED {
-                serde_json::from_value::<AgentTaskReplyRequest>(single).err()
-            } else {
-                serde_json::from_value::<AgentTaskSubmitRequest>(single).err()
-            };
-            if let Some(failure) = failure {
-                let detail = failure.to_string();
-                if detail.starts_with("missing field ") || detail.starts_with("unknown field ") {
-                    continue;
+        push_field_error(errors, field, "invalid_type", "expected string or null");
+    }
+}
+
+fn check_string_array_value(field: &str, value: &Value, errors: &mut Vec<FieldError>) {
+    if errors.len() >= MAX_FIELD_ERRORS {
+        return;
+    }
+    match value {
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                if !item.is_string() {
+                    push_field_error(
+                        errors,
+                        format!("{field}[{idx}]"),
+                        "invalid_type",
+                        "expected string",
+                    );
+                    if errors.len() >= MAX_FIELD_ERRORS {
+                        break;
+                    }
                 }
-                let reason = if detail.starts_with("invalid type:") {
-                    "invalid_type"
-                } else {
-                    "invalid_value"
-                };
-                errors.push(json!({"field":safe_deser_field(key),"reason":reason}));
-                break;
             }
         }
+        _ => push_field_error(errors, field, "invalid_type", "expected array of strings"),
     }
+}
+
+fn check_required_string_array(
+    map: &Map<String, Value>,
+    field: &str,
+    errors: &mut Vec<FieldError>,
+) {
+    match map.get(field) {
+        None => push_field_error(
+            errors,
+            field,
+            "missing_field",
+            "required array of strings is missing",
+        ),
+        Some(value) => check_string_array_value(field, value, errors),
+    }
+}
+
+fn check_default_string_array(map: &Map<String, Value>, field: &str, errors: &mut Vec<FieldError>) {
+    if let Some(value) = map.get(field) {
+        check_string_array_value(field, value, errors);
+    }
+}
+
+fn check_default_bool(map: &Map<String, Value>, field: &str, errors: &mut Vec<FieldError>) {
+    if let Some(value) = map.get(field)
+        && !value.is_boolean()
+    {
+        push_field_error(errors, field, "invalid_type", "expected boolean");
+    }
+}
+
+fn check_optional_u64(map: &Map<String, Value>, field: &str, errors: &mut Vec<FieldError>) {
+    if let Some(value) = map.get(field)
+        && !value.is_null()
+        && !value.is_u64()
+    {
+        push_field_error(
+            errors,
+            field,
+            "invalid_type",
+            "expected non-negative integer or null",
+        );
+    }
+}
+
+fn check_optional_u32(map: &Map<String, Value>, field: &str, errors: &mut Vec<FieldError>) {
+    if let Some(value) = map.get(field)
+        && !value.is_null()
+        && value.as_u64().is_none_or(|v| u32::try_from(v).is_err())
+    {
+        push_field_error(
+            errors,
+            field,
+            "invalid_type",
+            "expected non-negative 32-bit integer or null",
+        );
+    }
+}
+
+fn check_optional_usize(map: &Map<String, Value>, field: &str, errors: &mut Vec<FieldError>) {
+    if let Some(value) = map.get(field)
+        && !value.is_null()
+        && value.as_u64().is_none_or(|v| usize::try_from(v).is_err())
+    {
+        push_field_error(
+            errors,
+            field,
+            "invalid_type",
+            "expected non-negative integer or null",
+        );
+    }
+}
+
+fn diagnose_agent_task_submit_error(body: &Value) -> Vec<FieldError> {
+    let mut errors = Vec::new();
+    let Some(map) = body.as_object() else {
+        push_field_error(&mut errors, "$", "invalid_type", "expected JSON object");
+        return errors;
+    };
+
+    check_required_string(map, "title", &mut errors);
+    check_required_string(map, "goal", &mut errors);
+    check_required_string(map, "root", &mut errors);
+    check_required_string_array(map, "acceptance_criteria", &mut errors);
+    check_required_string_array(map, "out_of_scope", &mut errors);
+    check_required_string(map, "idempotency_key", &mut errors);
+
+    if map.contains_key("target_worker") && map.contains_key("target_agent") {
+        push_field_error(
+            &mut errors,
+            "target_agent",
+            "duplicate_field",
+            "duplicate alias of target_worker; provide only one",
+        );
+    }
+    check_optional_string(map, "target_worker", &mut errors);
+    check_optional_string(map, "target_agent", &mut errors);
+    check_default_string(map, "cwd", &mut errors);
+    check_default_string_array(map, "scope_paths", &mut errors);
+    check_default_string_array(map, "context_refs", &mut errors);
+    check_optional_string(map, "instructions", &mut errors);
+    check_default_bool(map, "require_plan_review", &mut errors);
+    if let Some(value) = map.get("workspace_mode")
+        && !value.is_null()
+        && super::agent_tasks::model::WorkspaceMode::deserialize(value).is_err()
+    {
+        match value {
+            Value::String(_) => push_field_error(
+                &mut errors,
+                "workspace_mode",
+                "invalid_value",
+                format!("expected one of: {WORKSPACE_MODE_VALUES}"),
+            ),
+            _ => push_field_error(
+                &mut errors,
+                "workspace_mode",
+                "invalid_type",
+                format!("expected string ({WORKSPACE_MODE_VALUES}) or null"),
+            ),
+        }
+    }
+    check_optional_string(map, "space", &mut errors);
+    check_optional_string(map, "parent_task_id", &mut errors);
+    check_default_string_array(map, "depends_on", &mut errors);
+    check_optional_u64(map, "timeout_sec", &mut errors);
+    check_optional_u32(map, "max_revisions", &mut errors);
+
+    push_unknown_fields(
+        map,
+        AGENT_TASK_SUBMIT_KNOWN_FIELDS,
+        "unknown field is not allowed",
+        &mut errors,
+    );
+
     if errors.is_empty() {
-        let reason = if body.is_object() {
-            "invalid_value"
-        } else {
-            "invalid_type"
-        };
-        errors.push(json!({"field":"body","reason":reason}));
+        push_field_error(
+            &mut errors,
+            "$",
+            "invalid_payload",
+            "request payload does not match the expected schema",
+        );
     }
     errors
 }
 
-async fn task_deser_failure(
-    state: ApiState,
-    parts: axum::http::request::Parts,
-    message: &'static str,
-    errors: Vec<Value>,
-) -> Response {
-    blocking_response(state.inner.control_jobs.clone(), move || {
-        let hint = crate::profile::msg(
-            "请检查必填字段和枚举值，详见 GET /agent/v1/agent-tasks/capabilities。",
-            "Check required fields and enum values. See GET /agent/v1/agent-tasks/capabilities.",
-            "必須フィールドと列挙値を確認してください。詳細は GET /agent/v1/agent-tasks/capabilities を参照してください。",
-            "필수 필드와 열거 값을 확인하세요. 자세한 내용은 GET /agent/v1/agent-tasks/capabilities를 참조하세요.",
+fn diagnose_agent_task_reply_error(body: &Value) -> Vec<FieldError> {
+    let mut errors = Vec::new();
+    let Some(map) = body.as_object() else {
+        push_field_error(&mut errors, "$", "invalid_type", "expected JSON object");
+        return errors;
+    };
+
+    match map.get("action") {
+        None => push_field_error(
+            &mut errors,
+            "action",
+            "missing_field",
+            format!("required string field is missing; expected one of: {REPLY_ACTION_VALUES}"),
+        ),
+        Some(value)
+            if super::agent_tasks::model::AgentTaskReplyAction::deserialize(value).is_err() =>
+        {
+            match value {
+                Value::String(_) => push_field_error(
+                    &mut errors,
+                    "action",
+                    "invalid_value",
+                    format!("expected one of: {REPLY_ACTION_VALUES}"),
+                ),
+                _ => push_field_error(
+                    &mut errors,
+                    "action",
+                    "invalid_type",
+                    format!("expected string; one of: {REPLY_ACTION_VALUES}"),
+                ),
+            }
+        }
+        Some(_) => {}
+    }
+
+    check_optional_string(map, "message", &mut errors);
+    check_default_string_array(map, "failed_criteria", &mut errors);
+    check_optional_usize(map, "selected_option_index", &mut errors);
+    if let Some(value) = map.get("stance")
+        && !value.is_null()
+        && super::agent_tasks::model::AdviceStance::deserialize(value).is_err()
+    {
+        match value {
+            Value::String(_) => push_field_error(
+                &mut errors,
+                "stance",
+                "invalid_value",
+                format!("expected one of: {ADVICE_STANCE_VALUES}"),
+            ),
+            _ => push_field_error(
+                &mut errors,
+                "stance",
+                "invalid_type",
+                format!("expected string ({ADVICE_STANCE_VALUES}) or null"),
+            ),
+        }
+    }
+    check_default_string_array(map, "referenced_guardrails", &mut errors);
+    check_default_string_array(map, "suggested_options", &mut errors);
+    check_optional_u64(map, "expected_review_seq", &mut errors);
+
+    push_unknown_fields(
+        map,
+        AGENT_TASK_REPLY_KNOWN_FIELDS,
+        "unknown field; allowed fields: action, message, failed_criteria, selected_option_index, stance, referenced_guardrails",
+        &mut errors,
+    );
+
+    if errors.is_empty() {
+        push_field_error(
+            &mut errors,
+            "$",
+            "invalid_payload",
+            "request payload does not match the expected schema",
         );
-        respond(
-            &state, &parts, 400,
-            json!({"error": message, "field_errors": errors, "hint": hint}),
-            true, None, None, None,
-        )
-    })
-    .await
+    }
+    errors
+}
+
+fn task_deser_failure_response(
+    state: &ApiState,
+    parts: &axum::http::request::Parts,
+    message: &'static str,
+    task_id: Option<&str>,
+    field_errors: Vec<FieldError>,
+) -> Response {
+    let hint = crate::profile::msg(
+        "请检查必填字段和枚举值，详见 GET /agent/v1/agent-tasks/capabilities。",
+        "Check required fields and enum values. See GET /agent/v1/agent-tasks/capabilities.",
+        "必須フィールドと列挙値を確認してください。詳細は GET /agent/v1/agent-tasks/capabilities を参照してください。",
+        "필수 필드와 열거 값을 확인하세요. 자세한 내용은 GET /agent/v1/agent-tasks/capabilities를 참조하세요.",
+    );
+    respond(
+        state,
+        parts,
+        400,
+        json!({"error": message, "field_errors": field_errors, "hint": hint}),
+        true,
+        None,
+        task_id,
+        None,
+    )
 }
 
 async fn agent_task_submit(State(state): State<ApiState>, request: Request) -> Response {
@@ -3076,18 +3401,6 @@ async fn agent_task_submit(State(state): State<ApiState>, request: Request) -> R
     let body = match post_gate_limited(&state, &parts, body, 64 * 1024).await {
         Ok(body) => body,
         Err(response) => return response,
-    };
-    let req = match <AgentTaskSubmitRequest as serde::Deserialize>::deserialize(&body) {
-        Ok(req) => req,
-        Err(err) => {
-            return task_deser_failure(
-                state,
-                parts,
-                "invalid agent task request",
-                describe_deser_field_errors(&err, &body, SUBMIT_REQUIRED),
-            )
-            .await;
-        }
     };
     let client = client_of(&parts);
     blocking_response(state.inner.control_jobs.clone(), move || {
@@ -3099,6 +3412,28 @@ async fn agent_task_submit(State(state): State<ApiState>, request: Request) -> R
             Ok(tasks) => tasks,
             Err(reason) => {
                 return task_unavailable_response(&state, &parts, None, reason);
+            }
+        };
+        if !principal.agent_task_role.allows_dispatch() {
+            return task_error_response(
+                &state,
+                &parts,
+                None,
+                TaskError::Forbidden(
+                    "token role is assistant_only and cannot dispatch tasks".to_owned(),
+                ),
+            );
+        }
+        let req = match AgentTaskSubmitRequest::deserialize(&body) {
+            Ok(req) => req,
+            Err(_) => {
+                return task_deser_failure_response(
+                    &state,
+                    &parts,
+                    "invalid agent task request",
+                    None,
+                    diagnose_agent_task_submit_error(&body),
+                );
             }
         };
         match tasks.submit_task(&principal, req, &client) {
@@ -3309,18 +3644,6 @@ async fn agent_task_reply(
         Ok(body) => body,
         Err(response) => return response,
     };
-    let req = match <AgentTaskReplyRequest as serde::Deserialize>::deserialize(&body) {
-        Ok(req) => req,
-        Err(err) => {
-            return task_deser_failure(
-                state,
-                parts,
-                "invalid agent task reply",
-                describe_deser_field_errors(&err, &body, REPLY_REQUIRED),
-            )
-            .await;
-        }
-    };
     blocking_response(state.inner.control_jobs.clone(), move || {
         let _guard = state.access_guard();
         let Some(principal) = state.agent_principal(auth_header(&parts)) else {
@@ -3329,6 +3652,18 @@ async fn agent_task_reply(
         let tasks = match state.agent_tasks_check_for(&principal) {
             Ok(tasks) => tasks,
             Err(reason) => return task_unavailable_response(&state,&parts,Some(&task_id),reason),
+        };
+        let req = match AgentTaskReplyRequest::deserialize(&body) {
+            Ok(req) => req,
+            Err(_) => {
+                return task_deser_failure_response(
+                    &state,
+                    &parts,
+                    "invalid agent task reply",
+                    Some(&task_id),
+                    diagnose_agent_task_reply_error(&body),
+                );
+            }
         };
         use super::agent_tasks::model::AgentTaskReplyAction;
         match req.action {
@@ -8676,8 +9011,8 @@ mod tests {
     async fn phase4_02_submit_errors_redact_values_and_paths() {
         let e = CollaborationEnv::new();
         let secret = r"C:\private\SubmitSecret";
-        for (key, reason) in [
-            ("title", "missing"),
+        for (key, code) in [
+            ("title", "missing_field"),
             ("extra_key", "unknown_field"),
             ("workspace_mode", "invalid_value"),
             ("acceptance_criteria", "invalid_type"),
@@ -8685,7 +9020,7 @@ mod tests {
         ] {
             let mut body = p2_target_request("SecretKey", "codex");
             body["goal"] = json!(secret);
-            if reason == "missing" {
+            if code == "missing_field" {
                 body.as_object_mut().unwrap().remove(key);
             } else {
                 body[key] = json!(secret);
@@ -8694,9 +9029,10 @@ mod tests {
             assert_eq!(res["error"], "invalid agent task request");
             assert_eq!(
                 res["field_errors"][0]["field"],
-                if key == secret { "body" } else { key }
+                if key == secret { "<redacted>" } else { key }
             );
-            assert_eq!(res["field_errors"][0]["reason"], reason);
+            assert_eq!(res["field_errors"][0]["code"], code);
+            assert!(res["field_errors"][0]["message"].is_string());
             assert!(res["hint"].is_string());
             assert!(!res.to_string().contains("Secret"));
         }
@@ -8705,17 +9041,16 @@ mod tests {
     #[tokio::test]
     async fn phase4_03_reply_action_error_is_redacted() {
         let e = CollaborationEnv::new();
-        for (data, reason) in [
-            (json!({"message":"Secret"}), "missing"),
+        for (data, code) in [
+            (json!({"message":"Secret"}), "missing_field"),
             (json!({"action":"/home/Secret"}), "invalid_value"),
             (json!({"action":42}), "invalid_type"),
         ] {
             let res = e.http(&e.a.secret, "/example/reply", Some(data), 400).await;
             assert_eq!(res["error"], "invalid agent task reply");
-            assert_eq!(
-                res["field_errors"],
-                json!([{"field":"action","reason":reason}])
-            );
+            assert_eq!(res["field_errors"][0]["field"], "action");
+            assert_eq!(res["field_errors"][0]["code"], code);
+            assert!(res["field_errors"][0]["message"].is_string());
             assert!(!res.to_string().contains("Secret"));
         }
     }
@@ -11288,5 +11623,482 @@ mod tests {
 
         // Non-owner B must still get 404.
         let _ = e.http(b, &format!("/{id}/result"), None, 404).await;
+    }
+
+    #[tokio::test]
+    async fn issue80_agent_task_create_and_reply_400_returns_sanitized_field_errors() {
+        use crate::core::agent_tokens::{AgentTokenDraft, AgentTokenScopes};
+        let e = CollaborationEnv::new();
+        let a = &e.a.secret;
+        let task = e.submit("issue80-valid", json!([])).await;
+        let id = task["task_id"].as_str().unwrap();
+
+        // 1. Empty JSON object on create lists all required missing fields.
+        let empty_create = e.http(a, "", Some(json!({})), 400).await;
+        assert_eq!(empty_create["error"], "invalid agent task request");
+        assert!(empty_create["hint"].is_string());
+        let create_errors = empty_create["field_errors"].as_array().unwrap();
+        let missing_fields: Vec<&str> = create_errors
+            .iter()
+            .filter(|item| item["code"] == "missing_field")
+            .map(|item| item["field"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            missing_fields,
+            vec![
+                "title",
+                "goal",
+                "root",
+                "acceptance_criteria",
+                "out_of_scope",
+                "idempotency_key",
+            ]
+        );
+
+        // 2. Create with wrong types, invalid enum, duplicate alias, and sensitive/token-shaped unknown keys.
+        let fake_agent_token = format!("mfa_{}", "A".repeat(43));
+        let fake_session_token = format!("mas_{}", "B".repeat(43));
+        let fake_bare_token = "C".repeat(43);
+        let overlong_ascii_key = "k".repeat(MAX_REPORTED_FIELD_NAME_LEN + 1);
+        let mut bad_create_map = Map::new();
+        bad_create_map.insert("title".into(), json!(123));
+        bad_create_map.insert("goal".into(), json!("secret-goal-value-never-echoed"));
+        bad_create_map.insert("root".into(), json!("work"));
+        bad_create_map.insert("cwd".into(), Value::Null);
+        bad_create_map.insert("acceptance_criteria".into(), json!(["ok", 42]));
+        bad_create_map.insert("out_of_scope".into(), json!("not-an-array"));
+        bad_create_map.insert("idempotency_key".into(), json!("k1"));
+        bad_create_map.insert("target_worker".into(), Value::Null);
+        bad_create_map.insert("target_agent".into(), Value::Null);
+        bad_create_map.insert("require_plan_review".into(), json!("yes"));
+        bad_create_map.insert("workspace_mode".into(), json!("secret-workspace-mode"));
+        bad_create_map.insert("timeout_sec".into(), json!(1.5));
+        bad_create_map.insert("max_revisions".into(), json!(5_000_000_000u64));
+        bad_create_map.insert("extra_field".into(), json!("secret-val"));
+        bad_create_map.insert(
+            "C:\\Users\\Alice\\.ssh\\id_rsa".into(),
+            json!("private-key"),
+        );
+        bad_create_map.insert("/etc/passwd".into(), json!(1));
+        bad_create_map.insert(fake_agent_token.clone(), json!(1));
+        bad_create_map.insert(fake_session_token.clone(), json!(1));
+        bad_create_map.insert(fake_bare_token.clone(), json!(1));
+        bad_create_map.insert("mfa_short".into(), json!(1));
+        bad_create_map.insert(overlong_ascii_key.clone(), json!(1));
+
+        let bad_create = e
+            .http(a, "", Some(Value::Object(bad_create_map)), 400)
+            .await;
+        assert_eq!(bad_create["error"], "invalid agent task request");
+        let bad_create_text = bad_create.to_string();
+        for leaked in [
+            "secret-goal-value-never-echoed",
+            "secret-workspace-mode",
+            "secret-val",
+            "Alice",
+            "id_rsa",
+            "private-key",
+            "/etc/passwd",
+            fake_agent_token.as_str(),
+            fake_session_token.as_str(),
+            fake_bare_token.as_str(),
+            "mfa_short",
+            overlong_ascii_key.as_str(),
+        ] {
+            assert!(
+                !bad_create_text.contains(leaked),
+                "400 response leaked raw input {leaked:?}: {bad_create_text}"
+            );
+        }
+        let items = bad_create["field_errors"].as_array().unwrap();
+        let has = |field: &str, code: &str| {
+            items
+                .iter()
+                .any(|item| item["field"] == field && item["code"] == code)
+        };
+        assert!(has("title", "invalid_type"), "{bad_create}");
+        assert!(has("cwd", "invalid_type"), "{bad_create}");
+        assert!(
+            has("acceptance_criteria[1]", "invalid_type"),
+            "{bad_create}"
+        );
+        assert!(has("out_of_scope", "invalid_type"), "{bad_create}");
+        assert!(has("target_agent", "duplicate_field"), "{bad_create}");
+        assert!(has("require_plan_review", "invalid_type"), "{bad_create}");
+        assert!(has("workspace_mode", "invalid_value"), "{bad_create}");
+        assert!(has("timeout_sec", "invalid_type"), "{bad_create}");
+        assert!(has("max_revisions", "invalid_type"), "{bad_create}");
+        assert!(has("extra_field", "unknown_field"), "{bad_create}");
+        let redacted_count = items
+            .iter()
+            .filter(|item| item["field"] == "<redacted>" && item["code"] == "unknown_field")
+            .count();
+        assert_eq!(redacted_count, 1, "{bad_create}");
+
+        // 3. Empty JSON object on reply reports missing action and lists allowed actions.
+        let empty_reply = e
+            .http(a, &format!("/{id}/reply"), Some(json!({})), 400)
+            .await;
+        assert_eq!(empty_reply["error"], "invalid agent task reply");
+        assert_eq!(empty_reply["field_errors"][0]["field"], "action");
+        assert_eq!(empty_reply["field_errors"][0]["code"], "missing_field");
+        let empty_reply_msg = empty_reply["field_errors"][0]["message"].as_str().unwrap();
+        assert!(empty_reply_msg.contains("request_revision"));
+        assert!(empty_reply_msg.contains("advise"));
+
+        // 4. Reply with unknown `body` field (exact issue #80 failure) names `body` and allowed fields.
+        let body_reply = e
+            .http(
+                a,
+                &format!("/{id}/reply"),
+                Some(json!({"action": "answer", "body": "secret-reply-text"})),
+                400,
+            )
+            .await;
+        assert_eq!(body_reply["error"], "invalid agent task reply");
+        assert!(!body_reply.to_string().contains("secret-reply-text"));
+        assert_eq!(body_reply["field_errors"][0]["field"], "body");
+        assert_eq!(body_reply["field_errors"][0]["code"], "unknown_field");
+        let msg = body_reply["field_errors"][0]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("action")
+                && msg.contains("message")
+                && msg.contains("failed_criteria")
+                && msg.contains("stance")
+        );
+
+        // 5. Reply with invalid action, wrong message/stance/selected_option_index/referenced_guardrails, and non-object body.
+        let bad_reply = e
+            .http(
+                a,
+                &format!("/{id}/reply"),
+                Some(json!({
+                    "action": "secret-unknown-action",
+                    "message": 42,
+                    "failed_criteria": null,
+                    "selected_option_index": -1,
+                    "stance": "secret-stance",
+                    "referenced_guardrails": ["ok", 7]
+                })),
+                400,
+            )
+            .await;
+        assert!(!bad_reply.to_string().contains("secret-unknown-action"));
+        assert!(!bad_reply.to_string().contains("secret-stance"));
+        let r_items = bad_reply["field_errors"].as_array().unwrap();
+        assert!(
+            r_items
+                .iter()
+                .any(|i| i["field"] == "action" && i["code"] == "invalid_value")
+        );
+        assert!(
+            r_items
+                .iter()
+                .any(|i| i["field"] == "message" && i["code"] == "invalid_type")
+        );
+        assert!(
+            r_items
+                .iter()
+                .any(|i| i["field"] == "failed_criteria" && i["code"] == "invalid_type")
+        );
+        assert!(
+            r_items
+                .iter()
+                .any(|i| i["field"] == "selected_option_index" && i["code"] == "invalid_type")
+        );
+        assert!(
+            r_items
+                .iter()
+                .any(|i| i["field"] == "stance" && i["code"] == "invalid_value")
+        );
+        assert!(
+            r_items
+                .iter()
+                .any(|i| i["field"] == "referenced_guardrails[1]" && i["code"] == "invalid_type")
+        );
+
+        let non_object = e
+            .http(a, "", Some(json!(["not", "an", "object"])), 400)
+            .await;
+        assert_eq!(non_object["field_errors"][0]["field"], "$");
+        assert_eq!(non_object["field_errors"][0]["code"], "invalid_type");
+
+        let non_object_reply = e
+            .http(
+                a,
+                &format!("/{id}/reply"),
+                Some(json!("not-an-object")),
+                400,
+            )
+            .await;
+        assert_eq!(non_object_reply["field_errors"][0]["field"], "$");
+        assert_eq!(non_object_reply["field_errors"][0]["code"], "invalid_type");
+
+        let bad_criteria_elem = e
+            .http(
+                a,
+                &format!("/{id}/reply"),
+                Some(json!({"action": "request_revision", "failed_criteria": ["ok", 42]})),
+                400,
+            )
+            .await;
+        assert_eq!(
+            bad_criteria_elem["field_errors"][0]["field"],
+            "failed_criteria[1]"
+        );
+        assert_eq!(bad_criteria_elem["field_errors"][0]["code"], "invalid_type");
+
+        // 6. Field errors are bounded even with many unknown keys.
+        let mut many_unknown = Map::new();
+        for i in 0..30 {
+            many_unknown.insert(format!("extra_{i:02}"), json!(i));
+        }
+        let bounded = e
+            .http(
+                a,
+                &format!("/{id}/reply"),
+                Some(Value::Object(many_unknown)),
+                400,
+            )
+            .await;
+        assert_eq!(
+            bounded["field_errors"].as_array().unwrap().len(),
+            MAX_FIELD_ERRORS
+        );
+
+        // Audit records only keep generic error strings and never persist raw payload values or field_errors.
+        let audit_entries = e.env.state.audit().recent(None, 50);
+        let audit_dump = serde_json::to_string(&audit_entries).unwrap();
+        assert!(audit_dump.contains("invalid agent task request"));
+        assert!(audit_dump.contains("invalid agent task reply"));
+        for leaked in [
+            "secret-goal-value-never-echoed",
+            "secret-reply-text",
+            "secret-unknown-action",
+            "secret-stance",
+            "field_errors",
+            fake_agent_token.as_str(),
+        ] {
+            assert!(
+                !audit_dump.contains(leaked),
+                "audit log leaked {leaked:?}: {audit_dump}"
+            );
+        }
+
+        // 7. Tokens without agent_tasks scope or assistant_only tokens get 403 without schema field_errors.
+        let access = e.env.state.access().unwrap().clone();
+        let no_collab = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "No collab".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: true,
+                        exec: false,
+                        agent_tasks: false,
+                    },
+                    ..Default::default()
+                },
+                false,
+                |_| {},
+            )
+            .unwrap();
+        let denied_create = e.http(&no_collab.secret, "", Some(json!({})), 403).await;
+        assert_eq!(denied_create["error"], "token_agent_tasks_scope_disabled");
+        assert!(denied_create.get("field_errors").is_none());
+        let denied_reply = e
+            .http(
+                &no_collab.secret,
+                &format!("/{id}/reply"),
+                Some(json!({})),
+                403,
+            )
+            .await;
+        assert_eq!(denied_reply["error"], "token_agent_tasks_scope_disabled");
+        assert!(denied_reply.get("field_errors").is_none());
+
+        let assistant_only = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "Assistant".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: false,
+                        exec: false,
+                        agent_tasks: true,
+                    },
+                    agent_task_role: AgentTaskRole::AssistantOnly,
+                    ..Default::default()
+                },
+                false,
+                |_| {},
+            )
+            .unwrap();
+        let denied_assistant = e
+            .http(&assistant_only.secret, "", Some(json!({})), 403)
+            .await;
+        assert!(denied_assistant.get("field_errors").is_none());
+    }
+
+    #[test]
+    fn agent_task_validation_schema_stays_in_sync_with_request_types() {
+        use crate::core::agent_tasks::model::{AdviceStance, AgentTaskReplyAction, WorkspaceMode};
+
+        // Compile-time guard: adding a field to either request struct will fail this test
+        // until the field list and diagnostics in api.rs are updated to match.
+        let _guard_submit = |req: AgentTaskSubmitRequest| {
+            let AgentTaskSubmitRequest {
+                target_worker: _,
+                title: _,
+                goal: _,
+                root: _,
+                cwd: _,
+                acceptance_criteria: _,
+                out_of_scope: _,
+                scope_paths: _,
+                context_refs: _,
+                instructions: _,
+                require_plan_review: _,
+                workspace_mode: _,
+                space: _,
+                parent_task_id: _,
+                depends_on: _,
+                timeout_sec: _,
+                max_revisions: _,
+                idempotency_key: _,
+            } = req;
+        };
+        let _guard_reply = |req: AgentTaskReplyRequest| {
+            let AgentTaskReplyRequest {
+                action: _,
+                message: _,
+                failed_criteria: _,
+                selected_option_index: _,
+                stance: _,
+                referenced_guardrails: _,
+                suggested_options: _,
+                expected_review_seq: _,
+            } = req;
+        };
+        for mode in [
+            WorkspaceMode::Inplace,
+            WorkspaceMode::ManagedWorktree,
+            WorkspaceMode::ExternalWorktree,
+        ] {
+            let label = match mode {
+                WorkspaceMode::Inplace => "inplace",
+                WorkspaceMode::ManagedWorktree => "managed_worktree",
+                WorkspaceMode::ExternalWorktree => "external_worktree",
+            };
+            assert!(WORKSPACE_MODE_VALUES.split(", ").any(|v| v == label));
+        }
+        for stance in [
+            AdviceStance::Support,
+            AdviceStance::Caution,
+            AdviceStance::Concern,
+        ] {
+            let label = match stance {
+                AdviceStance::Support => "support",
+                AdviceStance::Caution => "caution",
+                AdviceStance::Concern => "concern",
+            };
+            assert!(ADVICE_STANCE_VALUES.split(", ").any(|v| v == label));
+        }
+        for action in [
+            AgentTaskReplyAction::Requeue,
+            AgentTaskReplyAction::Comment,
+            AgentTaskReplyAction::Advise,
+            AgentTaskReplyAction::EvaluateAdvice,
+            AgentTaskReplyAction::Answer,
+            AgentTaskReplyAction::ApprovePlan,
+            AgentTaskReplyAction::RejectPlan,
+            AgentTaskReplyAction::Accept,
+            AgentTaskReplyAction::RequestRevision,
+        ] {
+            match action {
+                AgentTaskReplyAction::EvaluateAdvice => {
+                    // Desktop/remote human-only; intentionally excluded from cloud REPLY_ACTION_VALUES.
+                    assert!(
+                        !REPLY_ACTION_VALUES
+                            .split(", ")
+                            .any(|v| v == "evaluate_advice")
+                    );
+                }
+                other => {
+                    let label = match other {
+                        AgentTaskReplyAction::Requeue => "requeue",
+                        AgentTaskReplyAction::Comment => "comment",
+                        AgentTaskReplyAction::Advise => "advise",
+                        AgentTaskReplyAction::EvaluateAdvice => unreachable!(),
+                        AgentTaskReplyAction::Answer => "answer",
+                        AgentTaskReplyAction::ApprovePlan => "approve_plan",
+                        AgentTaskReplyAction::RejectPlan => "reject_plan",
+                        AgentTaskReplyAction::Accept => "accept",
+                        AgentTaskReplyAction::RequestRevision => "request_revision",
+                    };
+                    assert!(REPLY_ACTION_VALUES.split(", ").any(|v| v == label));
+                }
+            }
+        }
+        // Exhaustive known-field count check (18 submit fields + 1 target_agent alias = 19; 8 reply fields).
+        assert_eq!(AGENT_TASK_SUBMIT_KNOWN_FIELDS.len(), 19);
+        assert_eq!(AGENT_TASK_REPLY_KNOWN_FIELDS.len(), 8);
+    }
+
+    #[tokio::test]
+    async fn wait_exec_job_view_checks_auth_before_terminal_fast_return() {
+        let e = CollaborationEnv::new();
+        let access = e.env.state.access().unwrap().clone();
+        let exec = Arc::new(ExecRuntime::new(&e.env.dir, true, access.clone()));
+        let token_id = e.a.token.id.clone();
+        let secret = e.a.secret.clone();
+        access
+            .revoke_agent_token_and_reconcile(&token_id, || {})
+            .unwrap();
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/agent/v1/exec")
+            .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+            .body(Body::empty())
+            .unwrap();
+        let (parts, _) = req.into_parts();
+        let (_, rx) = tokio::sync::watch::channel(0u64);
+        let terminal_view = crate::core::exec_runtime::ExecJobView {
+            job_id: "job_revoked".into(),
+            status: ExecJobStatus::Denied,
+            sandboxed: true,
+            tier: crate::core::exec_policy::RiskTier::Session,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+            duration_ms: None,
+            error: Some("token disabled".into()),
+            sandbox_hint: None,
+            retry_after_ms: None,
+            poll_url: None,
+            next_action: None,
+            approval: None,
+        };
+        let agent_state = e.env.state.as_agent();
+        let res = wait_exec_job_view(
+            &agent_state,
+            &parts,
+            &exec,
+            &token_id,
+            "job_revoked",
+            terminal_view,
+            rx,
+            None,
+            20_000,
+        )
+        .await;
+        match res {
+            Err(resp) => assert_eq!(resp.status(), StatusCode::UNAUTHORIZED),
+            Ok(view) => panic!("expected 401 when token revoked before wait, got {view:?}"),
+        }
     }
 }

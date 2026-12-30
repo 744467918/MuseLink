@@ -29,8 +29,8 @@
   - `tunnel.rs::run_tailscale_mesh_audit`, `tailscale-mesh-audit-dialog.tsx`, `service.rs::set_health_poll_interval`, `local-mcp-card.tsx`, `discovered_mcp_clients` 추가.
 
 ### 개선
-- **호출자 관측성 강화: 대기 초과 경고, 필드 단위 400 오류 및 `/roots` 요약 노출**([#80](https://github.com/Aenvo/MuseLink/issues/80)): 3분 이상 수령되지 않은 대기 작업에 `needs_attention`(`queued_unclaimed_timeout`)을 표시해 데스크톱 목록·상세에서 안내하며, 협업 JSON 파싱 오류 시 마스킹된 `field_errors`와 `hint`를 반환하고, `GET /agent/v1/roots`에 읽기 전용 `exec_capabilities`와 `search_index_status` 요약을 노출했습니다.
-  - 4개 언어 `agent-setup.ts`에 `/roots` 요약 필드와 `POST /agent/v1/agent-tasks` 최소 JSON 예시를 반영했습니다.
+- **호출자 관측성 강화: 대기 초과 경고, 필드 단위 400 오류 및 `/roots` 요약 노출**([#80](https://github.com/Aenvo/MuseLink/issues/80), [#86](https://github.com/Aenvo/MuseLink/pull/86), [@yuxino](https://github.com/yuxino) 기여): 3분 이상 수령되지 않은 대기 작업에 `needs_attention`(`queued_unclaimed_timeout`)을 표시해 데스크톱 목록·상세에서 안내하며, 협업 엔드포인트는 토큰 권한 검증 후 역직렬화를 수행해 유계·마스킹된 `field_errors`(`field`·`code`·`message`, 원본 값·민감 키 비노출)와 `hint`를 반환하고, `GET /agent/v1/roots`에 읽기 전용 `exec_capabilities`와 `search_index_status` 요약을 노출했습니다.
+  - `core/api.rs`의 생성·응답 역직렬화를 권한 검증 뒤로 이동하고 최대 16건의 마스킹 진단기(누락·타입/배열 인덱스·허용 열거값·중복 별칭·`<redacted>` 미정의 키)와 컴파일 타임 스키마 동기화 가드를 추가했으며, 4개 언어 `agent-setup.ts`에 `/roots` 요약 필드와 `POST /agent/v1/agent-tasks`·`/reply` 최소 JSON 예시를 보강했습니다.
 - **어시스턴트 의견 흐름 간소화 및 Windows 관리형 Worktree 미커밋 전달 마무리 개선**([#78](https://github.com/Aenvo/MuseLink/issues/78)): 어시스턴트 의견 카드의 오해 소지 있는 선택지 버튼을 제거하고 「실행 Agent에게 확인 요청」(`MAX_ADVICE_EVALS = 6`, 재작업 한도 미차감)으로 단순화했으며 직접 승인·검수를 막지 않도록 했습니다. 관리형 Worktree에서 완전성·민감/범위 이탈·드리프트 검사를 통과한 미커밋 변경분은 작업 브랜치에 한해 서버 측 로컬 커밋(자동 merge/push 없음)을 수행하고 커밋/미커밋 상태를 표시합니다.
   - 사용자 확인 기반 관리형 CLI 자동 이어받기 상한을 `MAX_AUTO_CONTINUES = 10`으로 완화하고 `dispatch_only` / `require_task_approval`이 데스크톱과 페어링된 `/approval` 모두를 허용함을 명확히 했습니다.
 
