@@ -2345,7 +2345,11 @@ mod tests {
         for name in [FILE, "scheduled-grants.key", "scheduled-grants.key.dpapi"] {
             let path = f.profile.home.join(name);
             fs::write(&path, b"fixture").unwrap();
-            assert!(f.access.is_protected_path(&path) && f.access.is_write_protected_path(&path));
+            let canonical = fs::canonicalize(&path).unwrap();
+            assert!(
+                f.access.is_protected_path(&canonical)
+                    && f.access.is_write_protected_path(&canonical)
+            );
             for op in [Operation::Read, Operation::Write] {
                 assert!(f.access.resolve_agent_file(op, "work", name).is_err());
                 fs::write(f.profile.home.join("ordinary"), b"test").unwrap();
