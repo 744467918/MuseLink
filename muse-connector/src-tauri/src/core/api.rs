@@ -3353,10 +3353,14 @@ fn diagnose_agent_task_reply_error(body: &Value) -> Vec<FieldError> {
     check_default_string_array(map, "suggested_options", &mut errors);
     check_optional_u64(map, "expected_review_seq", &mut errors);
 
+    let reply_allowed = format!(
+        "unknown field; allowed fields: {}",
+        AGENT_TASK_REPLY_KNOWN_FIELDS.join(", ")
+    );
     push_unknown_fields(
         map,
         AGENT_TASK_REPLY_KNOWN_FIELDS,
-        "unknown field; allowed fields: action, message, failed_criteria, selected_option_index, stance, referenced_guardrails",
+        &reply_allowed,
         &mut errors,
     );
 
@@ -12045,6 +12049,15 @@ mod tests {
         // Exhaustive known-field count check (18 submit fields + 1 target_agent alias = 19; 8 reply fields).
         assert_eq!(AGENT_TASK_SUBMIT_KNOWN_FIELDS.len(), 19);
         assert_eq!(AGENT_TASK_REPLY_KNOWN_FIELDS.len(), 8);
+        let unknown_diag =
+            diagnose_agent_task_reply_error(&json!({"action": "comment", "bogus": 1}));
+        let allowed_msg = &unknown_diag[0].message;
+        for field in AGENT_TASK_REPLY_KNOWN_FIELDS {
+            assert!(
+                allowed_msg.contains(field),
+                "reply unknown_field hint missing {field}: {allowed_msg}"
+            );
+        }
     }
 
     #[tokio::test]

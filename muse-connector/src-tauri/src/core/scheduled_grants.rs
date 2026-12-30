@@ -331,6 +331,16 @@ pub enum SchedulePattern {
     },
 }
 
+fn local_date_of<Tz: chrono::TimeZone>(timestamp_ms: i64, tz: &Tz) -> Option<String> {
+    Some(
+        tz.timestamp_millis_opt(timestamp_ms)
+            .single()?
+            .date_naive()
+            .format("%Y-%m-%d")
+            .to_string(),
+    )
+}
+
 impl SchedulePattern {
     fn duration(&self) -> u64 {
         match self {
@@ -365,6 +375,27 @@ impl SchedulePattern {
                 })
             }
         }
+    }
+    fn start_on_local_date<Tz: chrono::TimeZone>(&self, date_str: &str, tz: &Tz) -> Option<i64> {
+        let Self::Recurring {
+            weekdays,
+            start_minute_of_day,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let day = chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d").ok()?;
+        if !weekdays.contains(&(day.weekday().number_from_monday() as u8)) {
+            return None;
+        }
+        let minute = u32::from(*start_minute_of_day);
+        let naive = day.and_hms_opt(minute / 60, minute % 60, 0)?;
+        Some(
+            tz.from_local_datetime(&naive)
+                .earliest()?
+                .timestamp_millis(),
+        )
     }
 }
 
@@ -420,6 +451,8 @@ pub struct ScheduledGrantView {
 struct Rule {
     view: ScheduledGrantView,
     expected_scope_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    skip_next_local_date: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -935,7 +968,8 @@ impl ScheduledGrantRuntime {
     ) -> std::result::Result<ScheduledGrantView, String> {
         self.request(move |e, rt| {
             let mut rules = e.editable()?;
-            let v = &mut find(&mut rules, &id)?.view;
+            let rule = find(&mut rules, &id)?;
+            let v = &mut rule.view;
             let now = now_ms();
             if v.status != ScheduleRuleStatus::Enabled {
                 return Err("schedule_paused");
@@ -947,6 +981,9 @@ impl ScheduledGrantRuntime {
                 return Err("schedule_window_started");
             }
             v.skip_next_start_ms = Some(start);
+            rule.skip_next_local_date = matches!(v.pattern, SchedulePattern::Recurring { .. })
+                .then(|| local_date_of(start, &Local))
+                .flatten();
             v.updated_at_ms = now;
             v.rule_revision = v.rule_revision.saturating_add(1);
             let new_rev = v.rule_revision;
@@ -1059,15 +1096,58 @@ impl Engine {
                         continue;
                     }
                     if let Some(skipped) = v.skip_next_start_ms {
-                        // A timezone change while offline can move the skipped start past
-                        // the old UTC deadline. Re-evaluate from the last recorded intent.
-                        let pending = skipped > now
-                            || v.pattern.next(v.updated_at_ms).is_some_and(|s| s > now);
-                        let next = pending.then(|| v.pattern.next(now)).flatten();
-                        if next != Some(skipped) {
-                            v.skip_next_start_ms = next;
-                            v.rule_revision = v.rule_revision.saturating_add(1);
-                            changed = true;
+                        match &v.pattern {
+                            SchedulePattern::Recurring { .. } => {
+                                if let Some(date_str) = rule.skip_next_local_date.as_deref() {
+                                    // Recompute the exact skipped local date in the current
+                                    // timezone rather than inferring from updated_at_ms.
+                                    let rebound = v
+                                        .pattern
+                                        .start_on_local_date(date_str, &Local)
+                                        .filter(|&s| s > now);
+                                    if rebound != Some(skipped) {
+                                        v.skip_next_start_ms = rebound;
+                                        if rebound.is_none() {
+                                            rule.skip_next_local_date = None;
+                                        }
+                                        v.rule_revision = v.rule_revision.saturating_add(1);
+                                        changed = true;
+                                    }
+                                } else if skipped > now {
+                                    if let Some(next_start) = v.pattern.next(now)
+                                        && next_start != skipped
+                                    {
+                                        v.skip_next_start_ms = Some(next_start);
+                                        rule.skip_next_local_date =
+                                            local_date_of(next_start, &Local);
+                                        v.rule_revision = v.rule_revision.saturating_add(1);
+                                        changed = true;
+                                    }
+                                } else if v.tier == TimedGrantTier::Full
+                                    && now - skipped <= 26 * 3_600_000
+                                {
+                                    // Legacy signed Full rule without a local-date anchor whose
+                                    // UTC skip fell behind now within a possible TZ shift:
+                                    // pause conservatively instead of activating a skipped Full window.
+                                    v.status = ScheduleRuleStatus::PausedUser;
+                                    v.skip_next_start_ms = None;
+                                    v.last_skipped_reason = Some("tz_skip_uncertain".into());
+                                    v.rule_revision = v.rule_revision.saturating_add(1);
+                                    changed = true;
+                                } else {
+                                    v.skip_next_start_ms = None;
+                                    v.rule_revision = v.rule_revision.saturating_add(1);
+                                    changed = true;
+                                }
+                            }
+                            SchedulePattern::Once { .. } => {
+                                if skipped <= now {
+                                    v.skip_next_start_ms = None;
+                                    rule.skip_next_local_date = None;
+                                    v.rule_revision = v.rule_revision.saturating_add(1);
+                                    changed = true;
+                                }
+                            }
                         }
                     }
                     if matches!(v.pattern,SchedulePattern::Once{start_at_ms,..} if start_at_ms<=now)
@@ -1214,6 +1294,7 @@ impl Engine {
             existing.view.rule_revision = existing.view.rule_revision.saturating_add(1);
             if pattern_or_token_changed {
                 existing.view.skip_next_start_ms = None;
+                existing.skip_next_local_date = None;
             }
             // Never implicitly re-enable paused or completed rules on edit; user must explicitly enable.
             let view = existing.view.clone();
@@ -1263,6 +1344,7 @@ impl Engine {
         rules.push(Rule {
             view: view.clone(),
             expected_scope_fingerprint,
+            skip_next_local_date: None,
         });
         validate(&rules)?;
         let start = view.pattern.next(now).ok_or("schedule_no_future")?;
@@ -1292,6 +1374,7 @@ impl Engine {
             v.idle_windows_count = 0;
             v.idle_since_ms = None;
             v.skip_next_start_ms = None;
+            rule.skip_next_local_date = None;
         } else {
             rt.exec.revoke_scheduled(Some(id), false);
             if v.status != ScheduleRuleStatus::Enabled {
@@ -1391,15 +1474,26 @@ impl Engine {
                 continue;
             };
             self.next.insert(v.id.clone(), start);
-            // Skip is a one-shot intent for the next local occurrence, not a UTC alarm.
-            if v.skip_next_start_ms.is_some_and(|old| old != start) {
-                v.skip_next_start_ms = Some(start);
-                v.updated_at_ms = now;
-                v.rule_revision = v.rule_revision.saturating_add(1);
-                if let Some(entry) = self.live_window_gen.get_mut(&v.id) {
-                    entry.1 = v.rule_revision;
+            // Skip is anchored to the chosen local calendar date, not a fixed UTC alarm.
+            if let Some(old_skip) = v.skip_next_start_ms {
+                let rebound = if let Some(date_str) = r.skip_next_local_date.as_deref() {
+                    v.pattern
+                        .start_on_local_date(date_str, &Local)
+                        .filter(|&s| s > now)
+                } else {
+                    Some(start)
+                };
+                let next_date = rebound.and_then(|s| local_date_of(s, &Local));
+                if rebound != Some(old_skip) || next_date != r.skip_next_local_date {
+                    v.skip_next_start_ms = rebound;
+                    r.skip_next_local_date = next_date;
+                    v.updated_at_ms = now;
+                    v.rule_revision = v.rule_revision.saturating_add(1);
+                    if let Some(entry) = self.live_window_gen.get_mut(&v.id) {
+                        entry.1 = v.rule_revision;
+                    }
+                    changed = true;
                 }
-                changed = true;
             }
         }
         if changed {
@@ -1435,6 +1529,7 @@ impl Engine {
                 let skipped = v.skip_next_start_ms == Some(start);
                 if v.skip_next_start_ms.is_some_and(|s| s <= now) {
                     v.skip_next_start_ms = None;
+                    r.skip_next_local_date = None;
                 }
                 let result = if jumped {
                     Err("clock_jump")
@@ -2771,6 +2866,7 @@ mod tests {
                 ..v.clone()
             },
             expected_scope_fingerprint: f.rt.exec.schedule_scope(&f.id).unwrap(),
+            skip_next_local_date: None,
         };
         let mut signed = SignedScheduleStore {
             version: 1,
@@ -2782,9 +2878,11 @@ mod tests {
             hmac_hex: String::new(),
         };
         let canonical = signed.canonical().unwrap();
+        let canonical_str = String::from_utf8_lossy(&canonical);
         assert!(
-            !String::from_utf8_lossy(&canonical).contains("rule_revision"),
-            "zero rule_revision must be omitted to keep pre-rule_revision signed stores valid"
+            !canonical_str.contains("rule_revision")
+                && !canonical_str.contains("skip_next_local_date"),
+            "zero rule_revision and empty skip_next_local_date must be omitted to keep legacy signed stores valid"
         );
         let (key, _) = keys.key(&home, KeyMode::Load).unwrap();
         signed.hmac_hex = hex(&hmac_sha256(&key, &canonical));
@@ -2876,29 +2974,116 @@ mod tests {
             )
             .await;
         let skipped = f.rt.skip_next(view.id.clone(), None).await.unwrap();
-        for expired in [false, true] {
+        let next = skipped.skip_next_start_ms.unwrap();
+        let target_date = local_date_of(next, &Local).unwrap();
+        let yesterday_date = local_date_of(next - DAY, &Local).unwrap();
+
+        // Both early and late updated_at_ms on the prior day (including the P1-01 westward
+        // offline shift case where updated_at_ms falls before the rule's local HH:MM in the
+        // new zone) must preserve the skipped local date, skip the Full window at due time,
+        // and resume normally on the next occurrence.
+        for updated_offset in [DAY - 1_800_000, DAY + 1_800_000] {
             let mut store = f.store(0);
             let id = view.id.clone();
-            let next = skipped.skip_next_start_ms.unwrap();
+            let target_date = target_date.clone();
             f.rt.request(move |e, rt| {
                 let mut rules = e.rules.clone();
-                let v = &mut rules[0].view;
-                v.skip_next_start_ms = Some(next - 3_600_000);
-                v.updated_at_ms = next - if expired { DAY + 3_600_000 } else { 7_200_000 };
+                rules[0].view.skip_next_start_ms = Some(next - 3_600_000);
+                rules[0].view.updated_at_ms = next - updated_offset;
+                rules[0].skip_next_local_date = Some(target_date);
                 e.commit(rt, rules, false)?;
                 store.keys = e.store.keys.clone();
-                *e = Engine::load(store, rt);
-                assert!(e.error.is_none());
-                assert_eq!(e.next[&id], next);
+                let mut loaded = Engine::load(store, rt);
+                assert!(loaded.error.is_none());
+                assert_eq!(loaded.next[&id], next);
+                assert_eq!(loaded.rules[0].view.skip_next_start_ms, Some(next));
+                // Fire at the skipped target minute: must skip and never activate Full.
+                let instant = Instant::now();
+                loaded.last = (instant, next);
+                loaded.tick(rt, next, instant);
+                assert!(rt.exec.active_timed_grants().is_empty());
                 assert_eq!(
-                    e.rules[0].view.skip_next_start_ms,
-                    (!expired).then_some(next)
+                    loaded.rules[0].view.last_skipped_reason.as_deref(),
+                    Some("skip_next")
                 );
+                assert_eq!(loaded.rules[0].view.skip_next_start_ms, None);
+                assert_eq!(loaded.rules[0].skip_next_local_date, None);
+                // The next occurrence (next day) must be scheduled without skip and activate cleanly when due.
+                let following = loaded.next[&id];
+                assert!(following > next);
+                let resume_at = now_ms();
+                loaded.next.insert(id.clone(), resume_at);
+                loaded.last = (instant, resume_at);
+                loaded.tick(rt, resume_at, instant);
+                assert_eq!(rt.exec.active_timed_grants().len(), 1);
+                assert_eq!(loaded.rules[0].view.last_skipped_reason, None);
+                rt.exec.revoke_scheduled(None, false);
+                *e = loaded;
                 Ok(())
             })
             .await
             .unwrap();
         }
+
+        // An already-past skipped local date (yesterday) must be cleared without skipping today.
+        let mut store = f.store(0);
+        let id = view.id.clone();
+        f.rt.request(move |e, rt| {
+            let mut rules = e.rules.clone();
+            rules[0].view.skip_next_start_ms = Some(next - DAY);
+            rules[0].skip_next_local_date = Some(yesterday_date);
+            e.commit(rt, rules, false)?;
+            store.keys = e.store.keys.clone();
+            *e = Engine::load(store, rt);
+            assert!(e.error.is_none());
+            assert_eq!(e.next[&id], next);
+            assert_eq!(e.rules[0].view.skip_next_start_ms, None);
+            assert_eq!(e.rules[0].skip_next_local_date, None);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn phase5g_legacy_ambiguous_full_skip_fails_closed_on_reload() {
+        use chrono::Timelike;
+        let f = Fixture::new();
+        let later = Local::now() + chrono::Duration::minutes(30);
+        let view = f
+            .add(
+                Full,
+                recurring(
+                    &[1, 2, 3, 4, 5, 6, 7],
+                    (later.hour() * 60 + later.minute()) as u16,
+                    600,
+                ),
+            )
+            .await;
+        let mut store = f.store(0);
+        let id = view.id.clone();
+        f.rt.request(move |e, rt| {
+            let mut rules = e.rules.clone();
+            // Simulate a legacy signed Full rule without skip_next_local_date whose UTC skip
+            // fell 1 hour behind now (ambiguous offline westward shift vs elapsed window).
+            rules[0].view.skip_next_start_ms = Some(now_ms() - 3_600_000);
+            rules[0].skip_next_local_date = None;
+            e.commit(rt, rules, false)?;
+            store.keys = e.store.keys.clone();
+            *e = Engine::load(store, rt);
+            assert!(e.error.is_none());
+            assert_eq!(e.rules[0].view.status, ScheduleRuleStatus::PausedUser);
+            assert_eq!(e.rules[0].view.skip_next_start_ms, None);
+            assert_eq!(
+                e.rules[0].view.last_skipped_reason.as_deref(),
+                Some("tz_skip_uncertain")
+            );
+            assert!(!e.next.contains_key(&id));
+            assert!(rt.exec.active_timed_grants().is_empty());
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
