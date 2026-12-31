@@ -1081,6 +1081,8 @@ impl ServiceController {
             let revoke_err: Arc<std::sync::Mutex<Option<String>>> =
                 Arc::new(std::sync::Mutex::new(None));
             let revoke_err_cb = revoke_err.clone();
+            let requires_human_confirm = update.require_task_approval
+                || !update.agent_task_role.allows_decisions();
             let view = access.update_agent_token_and_reconcile(
                 &token_id,
                 update,
@@ -1103,6 +1105,8 @@ impl ServiceController {
                             agent_tasks.revoke_token_tasks(&tid, "read/write scope disabled")
                         } else if !allows_agent_tasks {
                             agent_tasks.revoke_token_tasks(&tid, "agent_tasks scope disabled")
+                        } else if requires_human_confirm {
+                            agent_tasks.enforce_token_human_confirmation(&tid)
                         } else {
                             Ok(0)
                         };
@@ -3392,7 +3396,22 @@ impl ServiceController {
             // The emergency off switch still works if a configured program disappeared.
             config
         } else {
-            enqueue_hooks::validate_config(config)?
+            let validated = enqueue_hooks::validate_config(config)?;
+            for rule in &validated.rules {
+                if let enqueue_hooks::EnqueueHookAction::LocalCommand { program, .. } = &rule.action
+                    && self
+                        .access
+                        .is_inside_writable_root(std::path::Path::new(program))
+                {
+                    return Err(msg(
+                        "入队通知程序不能位于已授权的可写目录内，请将其放在可写工作区之外。",
+                        "The enqueue hook program cannot reside inside an authorized writable folder; place it outside writable workspaces.",
+                        "キュー通知プログラムは書き込み許可フォルダー内に配置できません。書き込み可能な作業領域外に置いてください。",
+                        "대기열 알림 프로그램은 쓰기 허용 폴더 안에 둘 수 없습니다. 쓰기 가능한 작업 공간 밖에 배치하세요.",
+                    ));
+                }
+            }
+            validated
         };
         let old = previous.protected_paths();
         let new = config.protected_paths();
@@ -3524,8 +3543,13 @@ impl ServiceController {
             .as_ref()
             .filter(|_| run.is_command())
             .map(|candidate| self.hook_monitor(candidate));
-        let view = run
-            .execute(
+        let hook_in_writable_root = run
+            .local_command_program()
+            .is_some_and(|p| self.access.is_inside_writable_root(std::path::Path::new(p)));
+        let view = if hook_in_writable_root {
+            run.blocked_in_writable_root()
+        } else {
+            run.execute(
                 || {
                     !self.maintenance.load(Ordering::Acquire)
                         && !self.exiting.load(Ordering::Acquire)
@@ -3538,7 +3562,8 @@ impl ServiceController {
                 },
                 monitor,
             )
-            .await;
+            .await
+        };
         self.enqueue_hooks.remember(&view);
         let entry = view.audit();
         let api = self.api.clone();
@@ -6552,9 +6577,19 @@ mod tests {
         #[tokio::test]
         async fn phase4b_03_program_validation_and_protection() {
             let (ctrl, _) = setup().await;
-            let dir = ctrl.profile.home.join("files/work");
+            let writable_dir = ctrl.profile.home.join("files/work");
+            let writable_exe = writable_dir.join("in_workspace.exe");
+            std::fs::write(&writable_exe, b"validation only").unwrap();
+            let dir = ctrl.profile.home.join("hook_bin");
+            std::fs::create_dir_all(&dir).unwrap();
             let exe = dir.join("fixed.exe");
             std::fs::write(&exe, b"validation only").unwrap();
+            // v0.8.0 Audit #5: Hook program inside an authorized writable root must be rejected on save.
+            assert!(
+                ctrl.save_enqueue_hooks_config(local(&writable_exe, vec![]))
+                    .await
+                    .is_err()
+            );
             for bad in ["fixed.exe", r"\\host\share\a.exe", "//host/share/a.exe", ""] {
                 assert!(validate_config(local(bad.as_ref(), vec![])).is_err());
             }
@@ -6563,7 +6598,7 @@ mod tests {
                 std::fs::write(&path, b"").unwrap();
                 assert!(validate_config(local(&path, vec![])).is_err());
             }
-            assert!(validate_config(local(&dir.join("../work/fixed.exe"), vec![])).is_err());
+            assert!(validate_config(local(&dir.join("../hook_bin/fixed.exe"), vec![])).is_err());
             let link = ctrl.profile.home.join("alias");
             #[cfg(windows)]
             let symlink = std::os::windows::fs::symlink_dir(&dir, &link);

@@ -3673,7 +3673,19 @@ async fn agent_task_reply(
         match req.action {
             AgentTaskReplyAction::EvaluateAdvice => return task_error_response(&state,&parts,Some(&task_id),
                 TaskError::Forbidden("evaluate_advice is restricted to human confirmation on desktop or /approval".into())),
-            AgentTaskReplyAction::Advise | AgentTaskReplyAction::Comment => {}
+            AgentTaskReplyAction::Advise => {}
+            AgentTaskReplyAction::Comment => {
+                if principal.agent_task_role == AgentTaskRole::AssistantOnly {
+                    return task_error_response(
+                        &state,
+                        &parts,
+                        Some(&task_id),
+                        TaskError::Forbidden(
+                            "token role is assistant_only; use advise instead of comment".to_owned(),
+                        ),
+                    );
+                }
+            }
             AgentTaskReplyAction::Answer | AgentTaskReplyAction::Requeue => {
                 if !principal.agent_task_role.allows_requeue_or_answer() {
                     return task_error_response(
@@ -10633,15 +10645,20 @@ mod tests {
             for suffix in ["", "/result", "/handoff?path=report.md"] {
                 e.http(a, &format!("/{id}{suffix}"), None, 404).await;
             }
-            for action in ["advise", "comment"] {
-                e.http(
-                    a,
-                    &format!("/{id}/reply"),
-                    Some(json!({"action":action,"message":"test"})),
-                    404,
-                )
-                .await;
-            }
+            e.http(
+                a,
+                &format!("/{id}/reply"),
+                Some(json!({"action": "advise", "message": "test"})),
+                404,
+            )
+            .await;
+            e.http(
+                a,
+                &format!("/{id}/reply"),
+                Some(json!({"action": "comment", "message": "test"})),
+                403,
+            )
+            .await;
         }
         let dependent = e.submit("p1-dep", json!([hidden_id])).await;
         let dep_id = dependent["task_id"].as_str().unwrap();
@@ -10692,7 +10709,7 @@ mod tests {
                     .iter()
                     .find(|t| t["task_id"] == id)
                     .unwrap();
-                assert_eq!(task["available_actions"], json!(["advise", "comment"]));
+                assert_eq!(task["available_actions"], json!(["advise"]));
                 assert!(text.contains(id) && text.contains(dep_id));
             }
             for private in [
@@ -10708,17 +10725,22 @@ mod tests {
                 assert!(!text.contains(private), "{path}: {text}");
             }
         }
-        for action in ["advise", "comment"] {
-            let resp = e
-                .http(
-                    a,
-                    &format!("/{dep_id}/reply"),
-                    Some(json!({"action":action,"message":"review"})),
-                    200,
-                )
-                .await;
-            assert_eq!(resp["depends_on"], json!([]));
-        }
+        let resp = e
+            .http(
+                a,
+                &format!("/{dep_id}/reply"),
+                Some(json!({"action": "advise", "message": "review"})),
+                200,
+            )
+            .await;
+        assert_eq!(resp["depends_on"], json!([]));
+        e.http(
+            a,
+            &format!("/{dep_id}/reply"),
+            Some(json!({"action": "comment", "message": "review"})),
+            403,
+        )
+        .await;
         e.http(
             &e.a.secret,
             &format!("/{hidden_id}/cancel"),
@@ -10856,7 +10878,7 @@ mod tests {
         let e = CollaborationEnv::new();
         let rt = e.env.state.agent_tasks().unwrap();
         for (role, lock, key) in [
-            (AgentTaskRole::DispatchOnly, false, "p1-dispatch"),
+            (AgentTaskRole::DispatchOnly, true, "p1-dispatch"),
             (AgentTaskRole::FullCollab, true, "p1-lock"),
         ] {
             let secret = e
@@ -12113,5 +12135,330 @@ mod tests {
             Err(resp) => assert_eq!(resp.status(), StatusCode::UNAUTHORIZED),
             Ok(view) => panic!("expected 401 when token revoked before wait, got {view:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn v080_audit_01_assistant_only_and_dispatch_only_invariants_enforced() {
+        use crate::core::agent_tokens::{
+            AgentTaskRole, AgentTokenDraft, AgentTokenScopes, AgentTokenUpdate,
+        };
+        let e = CollaborationEnv::new();
+        let access = e.env.state.access().unwrap().clone();
+
+        // AssistantOnly with write=true or exec=true must be rejected on create.
+        for (write, exec) in [(true, false), (false, true), (true, true)] {
+            let err = access
+                .create_agent_token(
+                    AgentTokenDraft {
+                        note: "bad-assistant".into(),
+                        scopes: AgentTokenScopes {
+                            search: true,
+                            read: true,
+                            write,
+                            exec,
+                            agent_tasks: true,
+                        },
+                        agent_task_role: AgentTaskRole::AssistantOnly,
+                        ..Default::default()
+                    },
+                    false,
+                    |_| {},
+                )
+                .unwrap_err();
+            assert!(!err.is_empty());
+        }
+
+        // DispatchOnly with require_task_approval=false must be rejected on create.
+        assert!(
+            access
+                .create_agent_token(
+                    AgentTokenDraft {
+                        note: "bad-dispatch".into(),
+                        scopes: AgentTokenScopes {
+                            search: true,
+                            read: true,
+                            write: true,
+                            exec: false,
+                            agent_tasks: true,
+                        },
+                        agent_task_role: AgentTaskRole::DispatchOnly,
+                        require_task_approval: false,
+                        ..Default::default()
+                    },
+                    false,
+                    |_| {},
+                )
+                .is_err()
+        );
+
+        // Valid AssistantOnly cannot be updated to enable write or exec.
+        let ok_assistant = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "good-assistant".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: false,
+                        exec: false,
+                        agent_tasks: true,
+                    },
+                    agent_task_role: AgentTaskRole::AssistantOnly,
+                    ..Default::default()
+                },
+                false,
+                |_| {},
+            )
+            .unwrap();
+        assert!(
+            access
+                .update_agent_token_and_reconcile(
+                    &ok_assistant.token.id,
+                    AgentTokenUpdate {
+                        note: "good-assistant".into(),
+                        enabled: true,
+                        scopes: AgentTokenScopes {
+                            search: true,
+                            read: true,
+                            write: true,
+                            exec: false,
+                            agent_tasks: true,
+                        },
+                        agent_task_role: AgentTaskRole::AssistantOnly,
+                        ..Default::default()
+                    },
+                    false,
+                    || {},
+                )
+                .is_err()
+        );
+
+        // Valid FullCollab cannot be updated to DispatchOnly with require_task_approval=false.
+        assert!(
+            access
+                .update_agent_token_and_reconcile(
+                    &e.a.token.id,
+                    AgentTokenUpdate {
+                        note: "downgraded".into(),
+                        enabled: true,
+                        scopes: e.a.token.scopes,
+                        agent_task_role: AgentTaskRole::DispatchOnly,
+                        require_task_approval: false,
+                        ..Default::default()
+                    },
+                    false,
+                    || {},
+                )
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn v080_audit_02_assistant_comment_forbidden_and_comment_never_extends_timeout() {
+        use crate::core::agent_tokens::{AgentTaskRole, AgentTokenDraft, AgentTokenScopes};
+        let e = CollaborationEnv::new();
+        let access = e.env.state.access().unwrap().clone();
+        let rt = e.env.state.agent_tasks().unwrap();
+
+        let assistant = access
+            .create_agent_token(
+                AgentTokenDraft {
+                    note: "Audit Assistant".into(),
+                    scopes: AgentTokenScopes {
+                        search: true,
+                        read: true,
+                        write: false,
+                        exec: false,
+                        agent_tasks: true,
+                    },
+                    agent_task_role: AgentTaskRole::AssistantOnly,
+                    ..Default::default()
+                },
+                false,
+                |_| {},
+            )
+            .unwrap();
+
+        let created = e
+            .http(
+                &e.a.secret,
+                "",
+                Some(p2_target_request("audit-02", "codex")),
+                202,
+            )
+            .await;
+        let task_id = created["task_id"].as_str().unwrap().to_owned();
+        if created["status"] == "awaiting_approval" {
+            rt.decide_approval(&task_id, true, "desktop", None).unwrap();
+        }
+
+        // 1. AssistantOnly calling comment must be rejected with 403.
+        e.http(
+            &assistant.secret,
+            &format!("/{task_id}/reply"),
+            Some(json!({"action": "comment", "message": "try steer"})),
+            403,
+        )
+        .await;
+
+        // 2. Owner/Muse comment while Queued must NOT advance updated_at (queued unclaimed timer).
+        let queued_before = rt.get_task_detail(&task_id).unwrap().updated_at;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        e.http(
+            &e.a.secret,
+            &format!("/{task_id}/reply"),
+            Some(json!({"action": "comment", "message": "queued ping"})),
+            200,
+        )
+        .await;
+        assert_eq!(
+            rt.get_task_detail(&task_id).unwrap().updated_at,
+            queued_before
+        );
+
+        // 3. Owner/Muse comment while Running must NOT extend execution timeout (updated_at unchanged).
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id": &task_id, "worker_kind": "codex", "worker_id": "w-audit02"}),
+            true,
+        )
+        .await;
+        let running_before = rt.get_task_detail(&task_id).unwrap().updated_at;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        e.http(
+            &e.a.secret,
+            &format!("/{task_id}/reply"),
+            Some(json!({"action": "comment", "message": "keepalive attempt"})),
+            200,
+        )
+        .await;
+        assert_eq!(
+            rt.get_task_detail(&task_id).unwrap().updated_at,
+            running_before
+        );
+    }
+
+    #[tokio::test]
+    async fn v080_audit_03_token_downgrade_blocks_inflight_auto_accept_and_subtask_inherits_lock() {
+        use crate::core::agent_tasks::{
+            ResultSubmitInput, SpacePolicy, WorkspaceMode,
+            model::{AcceptanceMode, AgentTaskStatus},
+        };
+        use crate::core::agent_tokens::{AgentTaskInboxMode, AgentTaskRole, AgentTokenUpdate};
+        let e = CollaborationEnv::new();
+        let access = e.env.state.access().unwrap().clone();
+        let rt = e.env.state.agent_tasks().unwrap();
+
+        let sp = rt.create_space("AutoCleanSpace".into(), None).unwrap();
+        rt.update_space_with_policy(
+            &sp.space_id,
+            None,
+            None,
+            Some(SpacePolicy {
+                acceptance_mode: Some(AcceptanceMode::AutoWhenClean),
+                workspace_mode: Some(WorkspaceMode::Inplace),
+                inbox_mode: Some(AgentTaskInboxMode::NotifyDirect),
+                ..Default::default()
+            }),
+            true,
+        )
+        .unwrap();
+
+        let mut req = p2_target_request("audit-03-parent", "codex");
+        req["space"] = json!(sp.space_id);
+        req["workspace_mode"] = json!("inplace");
+        req["require_plan_review"] = json!(false);
+        let created = e.http(&e.a.secret, "", Some(req), 202).await;
+        let task_id = created["task_id"].as_str().unwrap().to_owned();
+        if created["status"] == "awaiting_approval" {
+            rt.decide_approval(&task_id, true, "desktop", None).unwrap();
+        }
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id": &task_id, "worker_kind": "codex", "worker_id": "w-audit03"}),
+            true,
+        )
+        .await;
+
+        // Downgrade token while task is in flight: live check + retroactive tightening must block AutoWhenClean.
+        access
+            .update_agent_token_and_reconcile(
+                &e.a.token.id,
+                AgentTokenUpdate {
+                    note: e.a.token.note.clone(),
+                    enabled: true,
+                    scopes: e.a.token.scopes,
+                    agent_task_inbox_mode: e.a.token.agent_task_inbox_mode,
+                    agent_task_role: AgentTaskRole::DispatchOnly,
+                    require_task_approval: true,
+                    roots: e.a.token.roots.clone().map(|v| v.into_iter().collect()),
+                },
+                false,
+                || {
+                    assert_eq!(
+                        rt.enforce_token_human_confirmation(&e.a.token.id).unwrap(),
+                        1
+                    );
+                },
+            )
+            .unwrap();
+
+        let submitted = rt
+            .submit_result(
+                &task_id,
+                "w-audit03",
+                ResultSubmitInput {
+                    summary: "clean work".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(submitted.status, AgentTaskStatus::AwaitingReview);
+
+        // Subtask under a parent with require_human_confirmation=true must inherit the lock even if token is later upgraded.
+        access
+            .update_agent_token_and_reconcile(
+                &e.a.token.id,
+                AgentTokenUpdate {
+                    note: e.a.token.note.clone(),
+                    enabled: true,
+                    scopes: e.a.token.scopes,
+                    agent_task_inbox_mode: e.a.token.agent_task_inbox_mode,
+                    agent_task_role: AgentTaskRole::FullCollab,
+                    require_task_approval: false,
+                    roots: e.a.token.roots.clone().map(|v| v.into_iter().collect()),
+                },
+                false,
+                || {},
+            )
+            .unwrap();
+        let mut child_req = p2_target_request("audit-03-child", "codex");
+        child_req["space"] = json!(sp.space_id);
+        child_req["parent_task_id"] = json!(task_id);
+        child_req["workspace_mode"] = json!("inplace");
+        child_req["require_plan_review"] = json!(false);
+        let child = e.http(&e.a.secret, "", Some(child_req), 202).await;
+        let child_id = child["task_id"].as_str().unwrap().to_owned();
+        if child["status"] == "awaiting_approval" {
+            rt.decide_approval(&child_id, true, "desktop", None)
+                .unwrap();
+        }
+        e.rpc(
+            "muselink_claim_task",
+            json!({"task_id": &child_id, "worker_kind": "codex", "worker_id": "w-audit03-child"}),
+            true,
+        )
+        .await;
+        let child_submitted = rt
+            .submit_result(
+                &child_id,
+                "w-audit03-child",
+                ResultSubmitInput {
+                    summary: "clean child work".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(child_submitted.status, AgentTaskStatus::AwaitingReview);
     }
 }

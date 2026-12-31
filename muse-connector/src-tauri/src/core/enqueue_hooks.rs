@@ -659,6 +659,32 @@ impl HookRun {
         matches!(self.rule.action, EnqueueHookAction::LocalCommand { .. })
     }
 
+    pub fn local_command_program(&self) -> Option<&str> {
+        match &self.rule.action {
+            EnqueueHookAction::LocalCommand { program, .. } => Some(program.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn blocked_in_writable_root(&self) -> EnqueueHookRunView {
+        EnqueueHookRunView {
+            rule_id: self.rule.id.clone(),
+            rule_label: self.rule.label.clone(),
+            queued_seq: self.payload.queued_seq,
+            task_id: self.payload.task_id.clone(),
+            event: self.payload.event.into(),
+            status: "failed".into(),
+            duration_ms: 0,
+            detail: Some(msg(
+                "入队通知程序位于已授权可写目录内，已拒绝执行",
+                "Enqueue hook program is inside an authorized writable folder; execution blocked",
+                "キュー通知プログラムが書き込み許可フォルダー内にあるため実行を拒否しました",
+                "대기열 알림 프로그램이 쓰기 허용 폴더 안에 있어 실행을 차단했습니다",
+            )),
+            triggered_at: now_iso(),
+        }
+    }
+
     pub async fn execute(
         &mut self,
         still_queued: impl Fn() -> bool,

@@ -925,6 +925,44 @@ impl AccessRuntime {
         self.active.read().unwrap().cancel.clone()
     }
 
+    fn validate_token_role_invariants(
+        scopes: super::agent_tokens::AgentTokenScopes,
+        role: AgentTaskRole,
+        require_task_approval: bool,
+    ) -> Result<(), String> {
+        if role == AgentTaskRole::AssistantOnly && (scopes.write || scopes.exec) {
+            return Err(crate::profile::msg(
+                "只读协作令牌不可同时开启文件写入或命令执行权限",
+                "Read-only collaboration tokens cannot enable file write or command execution",
+                "読み取り専用協業トークンではファイル書き込みやコマンド実行を有効にできません",
+                "읽기 전용 협업 토큰에서는 파일 쓰기 또는 명령 실행 권한을 켤 수 없습니다",
+            ));
+        }
+        if role == AgentTaskRole::DispatchOnly && !require_task_approval {
+            return Err(crate::profile::msg(
+                "需人工确认的协作令牌必须保持审批与验收确认锁开启",
+                "Dispatch-only collaboration tokens must keep the human approval lock enabled",
+                "承認確認が必要な協業トークンでは承認・検収ロックをオンのままにする必要があります",
+                "수동 확인 협업 토큰은 승인 및 검수 잠금을 켜 두어야 합니다",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn token_requires_human_confirmation(&self, token_id: &str) -> bool {
+        let active = self.active.read().unwrap();
+        match active.tokens.iter().find(|t| t.record.id == token_id) {
+            Some(entry) => {
+                !entry.record.enabled
+                    || entry.record.require_task_approval
+                    || !entry.record.agent_task_role.allows_decisions()
+            }
+            // Fall back to the task's persisted snapshot when the token is absent
+            // (revoked real tokens already have their tasks cancelled by revoke_token_tasks).
+            None => false,
+        }
+    }
+
     pub(crate) fn create_agent_token(
         &self,
         draft: AgentTokenDraft,
@@ -941,6 +979,11 @@ impl AccessRuntime {
                 "토큰 권한을 하나 이상 선택하세요",
             ));
         }
+        Self::validate_token_role_invariants(
+            draft.scopes,
+            draft.agent_task_role,
+            draft.require_task_approval,
+        )?;
         let _requests = self.legacy_requests.write().unwrap();
         let mut active = self.active.write().unwrap();
         if !active.policy.as_ref().is_some_and(has_agent_grant) {
@@ -1025,6 +1068,11 @@ impl AccessRuntime {
                 "토큰 권한을 하나 이상 선택하세요",
             ));
         }
+        Self::validate_token_role_invariants(
+            update.scopes,
+            update.agent_task_role,
+            update.require_task_approval,
+        )?;
         let _requests = self.legacy_requests.write().unwrap();
         let view = {
             let mut active = self.active.write().unwrap();
@@ -2018,6 +2066,31 @@ impl AccessRuntime {
 
     pub(crate) fn apply_hook_write_protection(&self, paths: Vec<PathBuf>) {
         self.dynamic_write_protected.write().unwrap().enqueue_hooks = paths;
+    }
+
+    pub(crate) fn is_inside_writable_root(&self, path: &Path) -> bool {
+        let active = self.active.read().unwrap();
+        let Some(policy) = active.policy.as_ref() else {
+            return false;
+        };
+        let mut writable_roots: Vec<PathBuf> = Vec::new();
+        for (_, root) in policy
+            .roots_for(Operation::Write, &fixed_local_roots())
+            .unwrap_or_default()
+        {
+            if let Ok(canon) = std::fs::canonicalize(&root) {
+                writable_roots.push(canon);
+            }
+            writable_roots.push(root);
+        }
+        if writable_roots.is_empty() {
+            return false;
+        }
+        if protected_path(path, &writable_roots) {
+            return true;
+        }
+        std::fs::canonicalize(path)
+            .is_ok_and(|canonical| protected_path(&canonical, &writable_roots))
     }
 
     pub(crate) fn apply_cli_write_protection(&self, paths: Vec<PathBuf>) {

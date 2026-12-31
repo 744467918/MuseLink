@@ -35,7 +35,7 @@ pub enum AgentTaskInboxMode {
 }
 
 /// 令牌级协作角色边界（Bots 四级授权思路的后端硬执行层）：
-/// - `AssistantOnly`：零写权项目助理，只读盯盘、对账与非否决 `advise`/`comment`，不可派单/审批/验收/取消；
+/// - `AssistantOnly`：零写权项目助理，只读盯盘、对账与非否决 `advise`，不可写文件、执行命令、发 `comment` 转向或派单/审批/验收/取消；
 /// - `DispatchOnly`：受控协作者，可派单、答复澄清、换人与取消，但方案批准/打回与验收拍板强制归主人桌面端；
 /// - `FullCollab`：完整协作（兼容存量令牌默认行为）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,10 +189,16 @@ impl AgentPrincipal {
     }
 
     pub(crate) fn allows_operation(&self, op: Operation) -> bool {
+        if op == Operation::Write && self.agent_task_role == AgentTaskRole::AssistantOnly {
+            return false;
+        }
         self.scopes.permits(op)
     }
 
     pub(crate) fn allows_exec(&self) -> bool {
+        if self.agent_task_role == AgentTaskRole::AssistantOnly {
+            return false;
+        }
         self.scopes.exec
     }
 

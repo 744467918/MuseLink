@@ -255,7 +255,20 @@ impl AgentTaskRuntime {
             "message_posted"
         };
         self.push_event(t, event, label, None, None);
-        t.updated_at = now_iso();
+        let now = now_iso();
+        // Only worker activity refreshes updated_at during timed active/queued states;
+        // controller/Muse comments must not extend execution timeout or reset queued unclaimed alerts.
+        let preserve_timer = role != MessageSenderRole::Agent
+            && matches!(
+                t.status,
+                AgentTaskStatus::Queued
+                    | AgentTaskStatus::Claimed
+                    | AgentTaskStatus::Planning
+                    | AgentTaskStatus::Running
+            );
+        if !preserve_timer {
+            t.updated_at = now.clone();
+        }
         t.messages.push(TaskMessage {
             id: format!("msg_{}", short_id()),
             seq: t.event_seq,
@@ -263,7 +276,7 @@ impl AgentTaskRuntime {
             sender_label: label.to_owned(),
             kind,
             body,
-            created_at: t.updated_at.clone(),
+            created_at: now,
         });
         let excess = t.messages.len().saturating_sub(100);
         t.messages.drain(..excess);

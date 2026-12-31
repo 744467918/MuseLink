@@ -435,6 +435,20 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ConsumedOccurrence {
+    start_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_date: Option<String>,
+}
+
+const MAX_CONSUMED_OCCURRENCES: usize = 64;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduledGrantView {
@@ -444,6 +458,8 @@ pub struct ScheduledGrantView {
     pub tier: TimedGrantTier,
     pub pattern: SchedulePattern,
     pub status: ScheduleRuleStatus,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub paused_remotely: bool,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub rule_revision: u64,
     #[serde(default)]
@@ -469,9 +485,58 @@ struct Rule {
     expected_scope_fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     skip_next_local_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    consumed_occurrences: Vec<ConsumedOccurrence>,
 }
 
 impl Rule {
+    fn has_consumed(&self, start: i64) -> bool {
+        if self.view.last_activated_at_ms == Some(start) {
+            return true;
+        }
+        let recurring_date = matches!(self.view.pattern, SchedulePattern::Recurring { .. })
+            .then(|| local_date_of(start, &Local))
+            .flatten()
+            .filter(|d| self.view.pattern.start_on_local_date(d, &Local) == Some(start));
+        self.consumed_occurrences.iter().any(|entry| {
+            entry.start_at_ms == start
+                || (recurring_date.is_some()
+                    && entry.local_date.as_deref() == recurring_date.as_deref())
+        })
+    }
+
+    fn record_consumed(&mut self, start: i64) {
+        if self.has_consumed(start) {
+            return;
+        }
+        let local_date = matches!(self.view.pattern, SchedulePattern::Recurring { .. })
+            .then(|| local_date_of(start, &Local))
+            .flatten()
+            .filter(|d| self.view.pattern.start_on_local_date(d, &Local) == Some(start));
+        self.consumed_occurrences.push(ConsumedOccurrence {
+            start_at_ms: start,
+            local_date,
+        });
+        let excess = self
+            .consumed_occurrences
+            .len()
+            .saturating_sub(MAX_CONSUMED_OCCURRENCES);
+        if excess > 0 {
+            self.consumed_occurrences.drain(..excess);
+        }
+    }
+
+    fn next_unconsumed(&self, after: i64) -> Option<i64> {
+        let mut cursor = after;
+        for _ in 0..128 {
+            let candidate = self.view.pattern.next(cursor)?;
+            if !self.has_consumed(candidate) {
+                return Some(candidate);
+            }
+            cursor = candidate;
+        }
+        None
+    }
     // An anchor identifies the chosen calendar date even when another occurrence
     // comes first. Never transfer a legacy Full skip to a different occurrence.
     fn reconcile_recurring_skip(
@@ -501,6 +566,7 @@ impl Rule {
             // locally (up to 26 hours between UTC-12 and UTC+14).
             if skipped > now || now.saturating_sub(skipped) <= 26 * 3_600_000 {
                 v.status = ScheduleRuleStatus::PausedUser;
+                v.paused_remotely = false;
                 v.last_skipped_reason = Some("tz_skip_uncertain".into());
             }
             None
@@ -1021,7 +1087,22 @@ impl ScheduledGrantRuntime {
         id: String,
         enabled: bool,
     ) -> std::result::Result<ScheduledGrantView, String> {
-        self.request(move |e, rt| e.status(rt, &id, enabled)).await
+        self.request(move |e, rt| e.status(rt, &id, enabled, false))
+            .await
+    }
+    pub(crate) async fn pause_remote(
+        &self,
+        id: String,
+    ) -> std::result::Result<ScheduledGrantView, String> {
+        self.request(move |e, rt| e.status(rt, &id, false, true))
+            .await
+    }
+    pub(crate) fn rule_tier(&self, id: &str) -> Option<TimedGrantTier> {
+        self.snapshot()
+            .rules
+            .into_iter()
+            .find(|r| r.id == id)
+            .map(|r| r.tier)
     }
     pub(crate) async fn resume_user_paused(
         &self,
@@ -1038,25 +1119,24 @@ impl ScheduledGrantRuntime {
         self.request(move |e, rt| {
             let mut rules = e.editable()?;
             let rule = find(&mut rules, &id)?;
-            let v = &mut rule.view;
             let now = now_ms();
-            if v.status != ScheduleRuleStatus::Enabled {
+            if rule.view.status != ScheduleRuleStatus::Enabled {
                 return Err("schedule_paused");
             }
-            let start = v.pattern.next(now).ok_or("schedule_no_future")?;
+            let start = rule.next_unconsumed(now).ok_or("schedule_no_future")?;
             if let Some(expected) = expected_start_at_ms
                 && (expected <= now || start != expected)
             {
                 return Err("schedule_window_started");
             }
-            v.skip_next_start_ms = Some(start);
-            rule.skip_next_local_date = matches!(v.pattern, SchedulePattern::Recurring { .. })
-                .then(|| local_date_of(start, &Local))
-                .flatten();
-            v.updated_at_ms = now;
-            v.rule_revision = v.rule_revision.saturating_add(1);
-            let new_rev = v.rule_revision;
-            let view = v.clone();
+            let is_recurring = matches!(rule.view.pattern, SchedulePattern::Recurring { .. });
+            rule.view.skip_next_start_ms = Some(start);
+            rule.skip_next_local_date =
+                is_recurring.then(|| local_date_of(start, &Local)).flatten();
+            rule.view.updated_at_ms = now;
+            rule.view.rule_revision = rule.view.rule_revision.saturating_add(1);
+            let new_rev = rule.view.rule_revision;
+            let view = rule.view.clone();
             e.commit(rt, rules, false)?;
             if let Some(entry) = e.live_window_gen.get_mut(&id) {
                 entry.1 = new_rev;
@@ -1093,8 +1173,11 @@ impl ScheduledGrantRuntime {
             let mut rules = e.editable()?;
             let mut changed = false;
             for rule in &mut rules {
-                if rule.view.status == ScheduleRuleStatus::Enabled {
-                    rule.view.status = ScheduleRuleStatus::PausedUser;
+                if rule.view.status == ScheduleRuleStatus::Enabled || rule.view.paused_remotely {
+                    if rule.view.status == ScheduleRuleStatus::Enabled {
+                        rule.view.status = ScheduleRuleStatus::PausedUser;
+                    }
+                    rule.view.paused_remotely = false;
                     rule.view.updated_at_ms = now_ms();
                     rule.view.rule_revision = rule.view.rule_revision.saturating_add(1);
                     e.live_window_gen.remove(&rule.view.id);
@@ -1199,7 +1282,7 @@ impl Engine {
                 }
                 for r in &engine.rules {
                     if r.view.status == ScheduleRuleStatus::Enabled
-                        && let Some(start) = r.view.pattern.next(now)
+                        && let Some(start) = r.next_unconsumed(now)
                     {
                         engine.next.insert(r.view.id.clone(), start);
                     }
@@ -1327,15 +1410,17 @@ impl Engine {
             if pattern_or_token_changed {
                 existing.view.skip_next_start_ms = None;
                 existing.skip_next_local_date = None;
+                existing.consumed_occurrences.clear();
             }
+            existing.view.paused_remotely = false;
             // Never implicitly re-enable paused or completed rules on edit; user must explicitly enable.
-            let view = existing.view.clone();
-            validate(&rules)?;
             let next_start = if was_enabled {
-                Some(view.pattern.next(now).ok_or("schedule_no_future")?)
+                Some(existing.next_unconsumed(now).ok_or("schedule_no_future")?)
             } else {
                 None
             };
+            let view = existing.view.clone();
+            validate(&rules)?;
             // Invalidate any live-window settlement token so queued finish callbacks from the
             // old pattern/window can never settle or complete the edited rule (N-P1-01).
             self.live_window_gen.remove(&view.id);
@@ -1366,6 +1451,7 @@ impl Engine {
             tier: input.tier,
             pattern: input.pattern,
             status: ScheduleRuleStatus::Enabled,
+            paused_remotely: false,
             skip_next_start_ms: None,
             mute_pre_alert: input.mute_pre_alert,
             idle_windows_count: 0,
@@ -1377,6 +1463,7 @@ impl Engine {
             view: view.clone(),
             expected_scope_fingerprint,
             skip_next_local_date: None,
+            consumed_occurrences: Vec::new(),
         });
         validate(&rules)?;
         let start = view.pattern.next(now).ok_or("schedule_no_future")?;
@@ -1389,43 +1476,54 @@ impl Engine {
         rt: &ScheduledGrantRuntime,
         id: &str,
         enabled: bool,
+        remote: bool,
     ) -> Result<ScheduledGrantView> {
         let mut rules = self.editable()?;
         let rule = find(&mut rules, id)?;
-        let v = &mut rule.view;
         let now = now_ms();
-        if enabled {
-            if v.status == ScheduleRuleStatus::Enabled {
-                return Ok(v.clone());
+        let next_start = if enabled {
+            if rule.view.status == ScheduleRuleStatus::Enabled {
+                return Ok(rule.view.clone());
             }
             rule.expected_scope_fingerprint = rt
                 .exec
-                .schedule_scope(&v.token_id)
+                .schedule_scope(&rule.view.token_id)
                 .ok_or("schedule_scope_unavailable")?;
-            v.status = ScheduleRuleStatus::Enabled;
-            v.idle_windows_count = 0;
-            v.idle_since_ms = None;
-            v.skip_next_start_ms = None;
+            rule.view.status = ScheduleRuleStatus::Enabled;
+            rule.view.paused_remotely = false;
+            rule.view.idle_windows_count = 0;
+            rule.view.idle_since_ms = None;
+            rule.view.skip_next_start_ms = None;
             rule.skip_next_local_date = None;
+            Some(rule.next_unconsumed(now).ok_or("schedule_no_future")?)
         } else {
             rt.exec.revoke_scheduled(Some(id), false);
-            if v.status != ScheduleRuleStatus::Enabled {
-                return Ok(v.clone());
+            if rule.view.status != ScheduleRuleStatus::Enabled {
+                if !remote && rule.view.paused_remotely {
+                    rule.view.paused_remotely = false;
+                    rule.view.updated_at_ms = now;
+                    rule.view.rule_revision = rule.view.rule_revision.saturating_add(1);
+                    let view = rule.view.clone();
+                    self.commit(rt, rules, false)?;
+                    return Ok(view);
+                }
+                return Ok(rule.view.clone());
             }
-            v.status = ScheduleRuleStatus::PausedUser;
+            rule.view.status = ScheduleRuleStatus::PausedUser;
+            rule.view.paused_remotely = remote;
             self.live_window_gen.remove(id);
-        }
-        v.updated_at_ms = now;
-        v.rule_revision = v.rule_revision.saturating_add(1);
-        let view = v.clone();
+            None
+        };
+        rule.view.updated_at_ms = now;
+        rule.view.rule_revision = rule.view.rule_revision.saturating_add(1);
+        let view = rule.view.clone();
         if enabled {
             validate(&rules)?;
-            self.next.insert(
-                id.to_owned(),
-                view.pattern.next(now).ok_or("schedule_no_future")?,
-            );
         }
         self.commit(rt, rules, false)?;
+        if let Some(start) = next_start {
+            self.next.insert(id.to_owned(), start);
+        }
         Ok(view)
     }
     fn resume_user_paused(
@@ -1438,7 +1536,7 @@ impl Engine {
         if rule.view.status == ScheduleRuleStatus::Enabled {
             return Ok(rule.view.clone());
         }
-        if rule.view.status != ScheduleRuleStatus::PausedUser {
+        if rule.view.status != ScheduleRuleStatus::PausedUser || !rule.view.paused_remotely {
             return Err("schedule_resume_requires_desktop");
         }
         let current_scope = rt
@@ -1449,8 +1547,9 @@ impl Engine {
             return Err("schedule_scope_changed");
         }
         let now = now_ms();
-        let next = rule.view.pattern.next(now).ok_or("schedule_no_future")?;
+        let next = rule.next_unconsumed(now).ok_or("schedule_no_future")?;
         rule.view.status = ScheduleRuleStatus::Enabled;
+        rule.view.paused_remotely = false;
         rule.view.skip_next_start_ms = None;
         rule.skip_next_local_date = None;
         rule.view.updated_at_ms = now;
@@ -1534,7 +1633,7 @@ impl Engine {
             {
                 continue;
             }
-            let next = r.view.pattern.next(now);
+            let next = r.next_unconsumed(now);
             if r.reconcile_recurring_skip(now, next, &Local) {
                 changed = true;
                 r.view.updated_at_ms = now;
@@ -1578,79 +1677,147 @@ impl Engine {
             let mut rules = self.rules.clone();
             self.full_usage_history
                 .retain(|s| s.end_at_ms > now - DAY * 2 && s.end_at_ms > s.start_at_ms);
+            struct PendingActivation {
+                id: String,
+                token_id: String,
+                tier: TimedGrantTier,
+                duration_sec: u64,
+                expected_scope: String,
+                start: i64,
+                rev: u64,
+            }
+            let mut to_activate = Vec::new();
+            let mut next_updates = Vec::new();
             for r in &mut rules {
-                let v = &mut r.view;
-                let Some(start) = self.next.get(&v.id).copied().filter(|s| *s <= now) else {
+                let Some(start) = self.next.get(&r.view.id).copied().filter(|s| *s <= now) else {
                     continue;
                 };
-                self.next.remove(&v.id);
-                let skipped = v.skip_next_start_ms == Some(start);
-                if v.skip_next_start_ms.is_some_and(|s| s <= now) {
-                    v.skip_next_start_ms = None;
+                self.next.remove(&r.view.id);
+                let skipped = r.view.skip_next_start_ms == Some(start);
+                if r.view.skip_next_start_ms.is_some_and(|s| s <= now) {
+                    r.view.skip_next_start_ms = None;
                     r.skip_next_local_date = None;
                 }
-                let result = if jumped {
-                    Err("clock_jump")
+                let pre_err = if jumped {
+                    Some("clock_jump")
                 } else if now - start > ACTIVATION_GRACE_SECS * 1000 {
-                    Err("late")
+                    Some("late")
                 } else if !rt.allows(start) || !rt.exec.is_enabled() {
-                    Err("offline")
+                    Some("offline")
                 } else if skipped {
-                    Err("skip_next")
-                } else if v.tier == TimedGrantTier::Full
+                    Some("skip_next")
+                } else if r.has_consumed(start) {
+                    Some("already_consumed")
+                } else if r.view.tier == TimedGrantTier::Full
                     && exceeds_full_daily_limit_for_candidate(
                         &self.full_usage_history,
                         start,
-                        v.pattern.duration(),
+                        r.view.pattern.duration(),
                     )
                 {
-                    Err("full_daily_limit")
+                    Some("full_daily_limit")
+                } else if rt.exec.schedule_scope(&r.view.token_id).as_deref()
+                    != Some(r.expected_scope_fingerprint.as_str())
+                {
+                    Some("scope_changed")
                 } else {
-                    rt.exec.activate_scheduled_grant(
-                        &v.id,
-                        &v.token_id,
-                        v.tier,
-                        v.pattern.duration(),
-                        &r.expected_scope_fingerprint,
-                        start,
-                    )
+                    None
                 };
-                v.updated_at_ms = now;
-                v.rule_revision = v.rule_revision.saturating_add(1);
-                match result {
-                    Ok(()) => {
-                        v.last_activated_at_ms = Some(start);
-                        v.last_skipped_reason = None;
-                        self.live_window_gen
-                            .insert(v.id.clone(), (start, v.rule_revision));
-                        if v.tier == TimedGrantTier::Full {
-                            self.full_usage_history.push(FullUsageSpan {
-                                rule_id: v.id.clone(),
-                                start_at_ms: start,
-                                end_at_ms: start + v.pattern.duration() as i64 * 1000,
-                            });
-                        }
-                        rt.exec
-                            .schedule_audit(&format!("activated {}", v.id), false);
+                r.view.updated_at_ms = now;
+                r.view.rule_revision = r.view.rule_revision.saturating_add(1);
+                if let Some(reason) = pre_err {
+                    if reason == "skip_next" {
+                        r.record_consumed(start);
                     }
-                    Err(reason) => {
-                        v.last_skipped_reason = Some(reason.into());
-                        rt.exec
-                            .schedule_audit(&format!("skipped {} {reason}", v.id), true);
-                        if reason == "scope_changed" {
-                            v.status = ScheduleRuleStatus::PausedGrantChanged;
-                        } else if matches!(v.pattern, SchedulePattern::Once { .. }) {
-                            v.status = ScheduleRuleStatus::CompletedOnce;
-                        }
+                    r.view.last_skipped_reason = Some(reason.into());
+                    rt.exec
+                        .schedule_audit(&format!("skipped {} {reason}", r.view.id), true);
+                    if reason == "scope_changed" {
+                        r.view.status = ScheduleRuleStatus::PausedGrantChanged;
+                        r.view.paused_remotely = false;
+                    } else if matches!(r.view.pattern, SchedulePattern::Once { .. }) {
+                        r.view.status = ScheduleRuleStatus::CompletedOnce;
+                        r.view.paused_remotely = false;
                     }
+                } else {
+                    r.record_consumed(start);
+                    r.view.last_activated_at_ms = Some(start);
+                    r.view.last_skipped_reason = None;
+                    if r.view.tier == TimedGrantTier::Full {
+                        self.full_usage_history.push(FullUsageSpan {
+                            rule_id: r.view.id.clone(),
+                            start_at_ms: start,
+                            end_at_ms: start + r.view.pattern.duration() as i64 * 1000,
+                        });
+                    }
+                    to_activate.push(PendingActivation {
+                        id: r.view.id.clone(),
+                        token_id: r.view.token_id.clone(),
+                        tier: r.view.tier,
+                        duration_sec: r.view.pattern.duration(),
+                        expected_scope: r.expected_scope_fingerprint.clone(),
+                        start,
+                        rev: r.view.rule_revision,
+                    });
                 }
-                if v.status == ScheduleRuleStatus::Enabled
-                    && let Some(next) = v.pattern.next(now)
+                if r.view.status == ScheduleRuleStatus::Enabled
+                    && let Some(next) = r.next_unconsumed(now)
                 {
-                    self.next.insert(v.id.clone(), next);
+                    next_updates.push((r.view.id.clone(), next));
                 }
             }
-            let _ = self.commit(rt, rules, false);
+            // Persist consumed occurrences & Full-tier usage BEFORE activating any live grant.
+            // If persistence fails, self.commit calls self.disable and NO live grant is activated.
+            if self.commit(rt, rules, false).is_ok() {
+                for (id, next) in next_updates {
+                    self.next.insert(id, next);
+                }
+                let mut post_rollback = Vec::new();
+                for act in to_activate {
+                    match rt.exec.activate_scheduled_grant(
+                        &act.id,
+                        &act.token_id,
+                        act.tier,
+                        act.duration_sec,
+                        &act.expected_scope,
+                        act.start,
+                    ) {
+                        Ok(()) => {
+                            self.live_window_gen
+                                .insert(act.id.clone(), (act.start, act.rev));
+                            rt.exec
+                                .schedule_audit(&format!("activated {}", act.id), false);
+                        }
+                        Err(reason) => {
+                            post_rollback.push((act.id, act.start, reason));
+                        }
+                    }
+                }
+                if !post_rollback.is_empty() {
+                    let mut rules = self.rules.clone();
+                    for (id, start, reason) in post_rollback {
+                        self.full_usage_history
+                            .retain(|s| !(s.rule_id == id && s.start_at_ms == start));
+                        if let Ok(r) = find(&mut rules, &id) {
+                            r.view.last_skipped_reason = Some(reason.into());
+                            r.view.updated_at_ms = now;
+                            r.view.rule_revision = r.view.rule_revision.saturating_add(1);
+                            rt.exec
+                                .schedule_audit(&format!("skipped {} {reason}", r.view.id), true);
+                            if reason == "scope_changed" {
+                                r.view.status = ScheduleRuleStatus::PausedGrantChanged;
+                                r.view.paused_remotely = false;
+                                self.next.remove(&id);
+                            } else if matches!(r.view.pattern, SchedulePattern::Once { .. }) {
+                                r.view.status = ScheduleRuleStatus::CompletedOnce;
+                                r.view.paused_remotely = false;
+                                self.next.remove(&id);
+                            }
+                        }
+                    }
+                    let _ = self.commit(rt, rules, false);
+                }
+            }
         }
         self.publish(rt, now);
     }
@@ -2281,7 +2448,7 @@ mod tests {
         );
         state.attach_access(f.access.clone());
         state.attach_exec(f.rt.exec.clone());
-        state.attach_remote_approval(remote);
+        state.attach_remote_approval(remote.clone());
         let app = router(state);
         let v = f.add(Full, once(now_ms() + 240000, 600)).await;
         let send = |method: &str, path: &str, invalid: u8| {
@@ -2381,7 +2548,12 @@ mod tests {
             }
         }
         assert_eq!(f.rt.snapshot().rules[0].status, PausedUser);
-        // Resume with PIN configured requires valid PIN and rejects unknown fields / missing PIN.
+        assert!(f.rt.snapshot().rules[0].paused_remotely);
+        // Desktop-paused rule must NOT be remotely resumable.
+        f.rt.status(v.id.clone(), true).await.unwrap();
+        f.rt.status(v.id.clone(), false).await.unwrap();
+        assert_eq!(f.rt.snapshot().rules[0].status, PausedUser);
+        assert!(!f.rt.snapshot().rules[0].paused_remotely);
         let send_body = |method: &str, path: &str, body_str: &str| {
             let req = Request::builder()
                 .method(method)
@@ -2394,6 +2566,22 @@ mod tests {
                 .unwrap();
             app.clone().oneshot(req)
         };
+        let resp = send_body("POST", &format!("{base}/resume"), r#"{"pin":"246810"}"#)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let resp_body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp_body).contains("schedule_resume_requires_desktop"));
+        // Re-enable on desktop, then pause remotely -> paused_remotely=true -> PIN checks + resume work.
+        f.rt.status(v.id.clone(), true).await.unwrap();
+        assert_eq!(
+            send("POST", &format!("{base}/pause"), 0)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert!(f.rt.snapshot().rules[0].paused_remotely);
         assert_eq!(
             send_body("POST", &format!("{base}/resume"), "{}")
                 .await
@@ -2416,6 +2604,7 @@ mod tests {
             StatusCode::OK
         );
         assert_eq!(f.rt.snapshot().rules[0].status, Enabled);
+        assert!(!f.rt.snapshot().rules[0].paused_remotely);
         // Remote resume must reject exec_disabled (403), scope-changed while PausedUser (409),
         // and PausedGrantChanged (409), and must never overwrite scope fingerprint.
         assert_eq!(
@@ -2426,6 +2615,7 @@ mod tests {
             StatusCode::OK
         );
         assert_eq!(f.rt.snapshot().rules[0].status, PausedUser);
+        assert!(f.rt.snapshot().rules[0].paused_remotely);
         f.rt.exec.set_enabled(false);
         assert_eq!(
             send_body("POST", &format!("{base}/resume"), r#"{"pin":"246810"}"#)
@@ -2470,7 +2660,7 @@ mod tests {
         let resp_body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
         assert!(String::from_utf8_lossy(&resp_body).contains("schedule_resume_requires_desktop"));
         // Desktop re-enables (re-binding fingerprint), then fire and test emergency-stop.
-        f.rt.status(v.id, true).await.unwrap();
+        f.rt.status(v.id.clone(), true).await.unwrap();
         f.due(0, 0).await;
         assert_eq!(f.rt.exec.active_timed_grants().len(), 1);
         assert_eq!(
@@ -2481,7 +2671,32 @@ mod tests {
             StatusCode::OK
         );
         assert_eq!(f.rt.snapshot().rules[0].status, PausedUser);
+        assert!(!f.rt.snapshot().rules[0].paused_remotely);
         assert!(f.rt.exec.active_timed_grants().is_empty());
+        // Emergency-stopped rule must NOT be remotely resumable.
+        let resp = send_body("POST", &format!("{base}/resume"), r#"{"pin":"246810"}"#)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let resp_body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp_body).contains("schedule_resume_requires_desktop"));
+        // Full-tier remote resume must fail closed (403 pin_not_configured) if desktop PIN is cleared.
+        f.rt.status(v.id, true).await.unwrap();
+        assert_eq!(
+            send("POST", &format!("{base}/pause"), 0)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        remote.clear_pin().unwrap();
+        assert_eq!(
+            send_body("POST", &format!("{base}/resume"), "{}")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
         // Verify local audit log recorded remote resume and failed PIN attempt.
         let audit_text = fs::read_to_string(home.join("remote.log")).unwrap();
         assert!(audit_text.contains(&format!("{base}/resume")));
@@ -3038,6 +3253,7 @@ mod tests {
             },
             expected_scope_fingerprint: f.rt.exec.schedule_scope(&f.id).unwrap(),
             skip_next_local_date: None,
+            consumed_occurrences: Vec::new(),
         };
         let mut signed = SignedScheduleStore {
             version: 1,
@@ -3161,7 +3377,9 @@ mod tests {
                 let mut rules = e.rules.clone();
                 rules[0].view.skip_next_start_ms = Some(next - 3_600_000);
                 rules[0].view.updated_at_ms = next - updated_offset;
+                rules[0].view.last_activated_at_ms = None;
                 rules[0].skip_next_local_date = Some(target_date);
+                rules[0].consumed_occurrences.clear();
                 e.commit(rt, rules, false)?;
                 store.keys = e.store.keys.clone();
                 let mut loaded = Engine::load(store, rt);
@@ -3202,7 +3420,9 @@ mod tests {
         f.rt.request(move |e, rt| {
             let mut rules = e.rules.clone();
             rules[0].view.skip_next_start_ms = Some(next - DAY);
+            rules[0].view.last_activated_at_ms = None;
             rules[0].skip_next_local_date = Some(yesterday_date);
+            rules[0].consumed_occurrences.clear();
             e.commit(rt, rules, false)?;
             store.keys = e.store.keys.clone();
             *e = Engine::load(store, rt);
@@ -3507,5 +3727,90 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn v080_audit_04_clock_rollback_restart_dedups_activation_and_skip() {
+        let f = Fixture::new();
+        let rec = f
+            .add(Full, recurring(&[1, 2, 3, 4, 5, 6, 7], 540, 3600))
+            .await;
+        let skip_rule = f
+            .add(Sandbox, recurring(&[1, 2, 3, 4, 5, 6, 7], 600, 3600))
+            .await;
+        let rec_id = rec.id.clone();
+        let skip_id = skip_rule.id.clone();
+        let (rec_start, skip_start, store) =
+            f.rt.request(move |e, rt| {
+                let rec_start = e.next[&rec_id];
+                let skip_start = e.next[&skip_id];
+                // Consume skip on skip_rule, and activate rec at its exact scheduled start.
+                e.rules
+                    .iter_mut()
+                    .find(|r| r.view.id == skip_id)
+                    .unwrap()
+                    .view
+                    .skip_next_start_ms = Some(skip_start);
+                rt.online_since
+                    .store(rec_start.min(skip_start) - 120_000, Ordering::Release);
+                rt.exec_since
+                    .store(rec_start.min(skip_start) - 120_000, Ordering::Release);
+                let inst = Instant::now();
+                e.last = (inst, rec_start);
+                e.tick(rt, rec_start, inst);
+                e.last = (inst, skip_start);
+                e.tick(rt, skip_start, inst);
+                assert_eq!(
+                    e.rules
+                        .iter()
+                        .find(|r| r.view.id == rec_id)
+                        .unwrap()
+                        .view
+                        .last_activated_at_ms,
+                    Some(rec_start)
+                );
+                assert_eq!(
+                    e.rules
+                        .iter()
+                        .find(|r| r.view.id == skip_id)
+                        .unwrap()
+                        .view
+                        .last_skipped_reason
+                        .as_deref(),
+                    Some("skip_next")
+                );
+                Ok((
+                    rec_start,
+                    skip_start,
+                    Store {
+                        keys: e.store.keys.clone(),
+                        home: e.store.home.clone(),
+                        revision: e.store.revision,
+                        key: None,
+                        backend: "unused",
+                        anchor: Box::new(|_| true),
+                    },
+                ))
+            })
+            .await
+            .unwrap();
+        // Simulate clock rollback before rec_start / skip_start and reload from signed store:
+        // neither occurrence may be scheduled again.
+        let reloaded = Engine::load(store, &f.rt);
+        let rolled_back_rec = reloaded.rules.iter().find(|r| r.view.id == rec.id).unwrap();
+        let rolled_back_skip = reloaded
+            .rules
+            .iter()
+            .find(|r| r.view.id == skip_rule.id)
+            .unwrap();
+        assert!(rolled_back_rec.has_consumed(rec_start));
+        assert!(rolled_back_skip.has_consumed(skip_start));
+        assert!(rolled_back_rec.next_unconsumed(rec_start - 60_000).unwrap() > rec_start);
+        assert!(
+            rolled_back_skip
+                .next_unconsumed(skip_start - 60_000)
+                .unwrap()
+                > skip_start
+        );
     }
 }

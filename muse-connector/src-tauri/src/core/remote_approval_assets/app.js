@@ -223,7 +223,7 @@
       errScheduleResumeDesktop: "该规则因权限变更、闲置或已完成而停止，请回到电脑端核对后再启用。",
       errScheduleScopeChanged: "该预约绑定的令牌或目录权限已变化，请回到电脑端核对后再启用。",
       schedTitle: "定时预约放行",
-      schedSub: "可查看状态并随时跳过、暂停、急停，或恢复手动暂停的规则（新建与编辑请在电脑端操作）。",
+      schedSub: "可查看状态并免 PIN 跳过、暂停或急停；仅可恢复从此处手动暂停且权限未变的规则（完全放行需已设 PIN；急停或电脑端暂停需回电脑恢复）。",
       schedHostTzHint: "（电脑时区 {0}）",
       schedEmpty: "当前未配置定时预约规则。",
       schedEmergencyBtn: "紧急停止全部",
@@ -519,7 +519,7 @@
       errScheduleResumeDesktop: "This rule stopped due to scope changes, idle pause, or completion. Review and re-enable it on desktop.",
       errScheduleScopeChanged: "The token or folder scope bound to this rule changed. Review and re-enable it on desktop.",
       schedTitle: "Scheduled Auto-Approve",
-      schedSub: "View status, skip/pause/stop anytime, or resume manually paused rules (create or edit on desktop).",
+      schedSub: "View status and skip/pause/stop PIN-free; only rules paused here with unchanged scope can be resumed remotely (Full tier requires a desktop PIN; emergency-stopped or desktop-paused rules require desktop).",
       schedHostTzHint: " (Host {0})",
       schedEmpty: "No scheduled rules configured.",
       schedEmergencyBtn: "Emergency Stop All",
@@ -815,7 +815,7 @@
       errScheduleResumeDesktop: "権限変更・未使用・完了により停止したルールです。PC で確認してから再開してください。",
       errScheduleScopeChanged: "このルールに紐づくトークンまたはフォルダー権限が変更されました。PC で確認してから再開してください。",
       schedTitle: "予約自動許可",
-      schedSub: "状態の確認とスキップ・一時停止・緊急停止、手動一時停止ルールの再開に対応（作成・編集はデスクトップで行ってください）。",
+      schedSub: "状態の確認と PIN 不要のスキップ・一時停止・緊急停止に対応。ここで一時停止し権限未変更のルールのみ再開できます（完全許可は PIN 必須・緊急停止や PC 側停止はデスクトップで再開）。",
       schedHostTzHint: "（PC タイムゾーン {0}）",
       schedEmpty: "予約ルールは設定されていません。",
       schedEmergencyBtn: "すべて緊急停止",
@@ -1111,7 +1111,7 @@
       errScheduleResumeDesktop: "권한 변경·미사용·완료로 중지된 규칙입니다. PC에서 확인한 뒤 다시 활성화해 주세요.",
       errScheduleScopeChanged: "이 규칙에 연결된 토큰이나 폴더 권한이 변경되었습니다. PC에서 확인한 뒤 다시 활성화해 주세요.",
       schedTitle: "예약 자동 허용",
-      schedSub: "상태 조회, 건너뛰기/일시 중지/긴급 중지 및 수동 중지 규칙 재개를 지원합니다(생성·편집은 PC에서 진행).",
+      schedSub: "상태 조회 및 PIN 없는 건너뛰기/일시 중지/긴급 중지를 지원합니다. 여기서 일시 중지했고 권한이 변하지 않은 규칙만 원격 재개할 수 있습니다(전체 허용은 PIN 필수·긴급 중지나 PC 중지는 PC에서 재개).",
       schedHostTzHint: " (대상 PC 시간대 {0})",
       schedEmpty: "설정된 예약 규칙이 없습니다.",
       schedEmergencyBtn: "전체 긴급 중지",
@@ -1978,9 +1978,10 @@
         pauseBtn.addEventListener("click", () => void handleScheduleAction(rule.id, "pause", pauseBtn));
         actions.append(pauseBtn);
         row.append(actions);
-      } else if (rule.status === "paused_user") {
+      } else if (rule.status === "paused_user" && rule.paused_remotely) {
         const actions = document.createElement("div");
         actions.className = "schedule-alert-actions";
+        const needsConfiguredPin = rule.tier === "full" && !(appState && appState.has_pin);
         let pinInput = null;
         if (appState && appState.has_pin) {
           pinInput = document.createElement("input");
@@ -1999,6 +2000,10 @@
         resumeBtn.type = "button";
         resumeBtn.className = "btn btn-outline btn-sm";
         resumeBtn.textContent = d.schedBtnResume;
+        if (needsConfiguredPin) {
+          resumeBtn.disabled = true;
+          resumeBtn.title = d.errPinMissing || "";
+        }
         const doResume = () =>
           void handleScheduleAction(rule.id, "resume", resumeBtn, undefined, pinInput ? pinInput.value : undefined);
         resumeBtn.addEventListener("click", doResume);

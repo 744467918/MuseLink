@@ -3607,13 +3607,14 @@ test("phase5f saved permission removal requires fresh opt-in for decisions after
 });
 
 test("remote approval console allows resuming paused_user schedules with PIN and blocks non-user-paused rules", async t => {
-  const mkRule = (id, label, status) => ({
+  const mkRule = (id, label, status, paused_remotely = false) => ({
     id,
     label,
     token_id: "A",
     tier: "sandbox",
     pattern: { kind: "recurring", weekdays: [1, 2, 3, 4, 5], start_minute_of_day: 60, duration_sec: 3600 },
     status,
+    paused_remotely,
     rule_revision: 1,
     skip_next_start_ms: null,
     mute_pre_alert: false,
@@ -3628,20 +3629,21 @@ test("remote approval console allows resuming paused_user schedules with PIN and
     language: "zh-CN",
     has_pin: true,
     scheduled_grants: [
-      mkRule("sch_paused_user", "手动暂停规则", "paused_user"),
-      mkRule("sch_grant_changed", "权限变更暂停规则", "paused_grant_changed"),
-      mkRule("sch_idle", "闲置暂停规则", "paused_idle"),
+      mkRule("sch_paused_remote", "远程手动暂停规则", "paused_user", true),
+      mkRule("sch_paused_desktop", "桌面或急停暂停规则", "paused_user", false),
+      mkRule("sch_grant_changed", "权限变更暂停规则", "paused_grant_changed", false),
+      mkRule("sch_idle", "闲置暂停规则", "paused_idle", false),
     ],
   });
-  await page.locator("#scheduled-list").getByText("手动暂停规则").waitFor();
+  await page.locator("#scheduled-list").getByText("远程手动暂停规则").waitFor();
   const list = page.locator("#scheduled-list");
-  // Only paused_user gets a Resume button and PIN box.
+  // Only paused_user with paused_remotely=true gets a Resume button and PIN box.
   const resumeButtons = list.getByRole("button", { name: "恢复", exact: true });
   assert.equal(await resumeButtons.count(), 1);
-  const pinInput = list.locator('input[data-schedule-pin-id="sch_paused_user"]');
+  const pinInput = list.locator('input[data-schedule-pin-id="sch_paused_remote"]');
   await pinInput.fill("246810");
   await resumeButtons.first().click();
-  await page.waitForFunction(() => window.calls.some(c => c.command.includes("/scheduled-grants/sch_paused_user/resume")));
-  const req = (await calls()).find(c => c.command.includes("/scheduled-grants/sch_paused_user/resume"));
+  await page.waitForFunction(() => window.calls.some(c => c.command.includes("/scheduled-grants/sch_paused_remote/resume")));
+  const req = (await calls()).find(c => c.command.includes("/scheduled-grants/sch_paused_remote/resume"));
   assert.deepEqual(req.args, { pin: "246810" });
 });

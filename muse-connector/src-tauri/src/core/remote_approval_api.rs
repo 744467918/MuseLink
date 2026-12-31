@@ -1210,7 +1210,13 @@ async fn api_schedule_resume(
     };
     let remote = state.remote_approval().unwrap();
     let actor_label = format!("remote_web:{}:{}", device.device_id, device.label);
-    if let Err(err) = remote.verify_pin_if_configured(payload.pin.as_deref()) {
+    let mandatory_pin = rt.rule_tier(&id) == Some(TimedGrantTier::Full);
+    let pin_verification = if mandatory_pin && !remote.has_pin() {
+        Err(PinVerifyError::Missing)
+    } else {
+        remote.verify_pin_if_configured(payload.pin.as_deref())
+    };
+    if let Err(err) = pin_verification {
         record_audit(
             &state,
             "POST",
@@ -1281,7 +1287,7 @@ async fn schedule_stop(state: ApiState, req: Request, action: ScheduleStop) -> R
                 .map(|v| json!({"ok":true,"rule":v}))
         }
         ScheduleStop::Pause(id) => rt
-            .status(id, false)
+            .pause_remote(id)
             .await
             .map(|v| json!({"ok":true,"rule":v})),
         ScheduleStop::All => {

@@ -3053,13 +3053,14 @@ impl AgentTaskRuntime {
                 parent.max_handoffs,
                 parent.workspace_mode,
                 inherited_out_of_scope,
+                parent.require_human_confirmation,
             ))
         } else {
             None
         };
 
         // Resolve or auto-create target space (explicitly targeting an archived space is rejected).
-        let space_id = if let Some((ref parent_space_id, _, _, _, _, _)) = parent_caps {
+        let space_id = if let Some((ref parent_space_id, _, _, _, _, _, _)) = parent_caps {
             parent_space_id.clone()
         } else {
             self.resolve_or_create_space_locked(&mut st, &spec)?
@@ -3088,6 +3089,7 @@ impl AgentTaskRuntime {
             .unwrap_or(DEFAULT_MAX_HANDOFFS);
         let mut workspace_mode = spec.workspace_mode.unwrap_or(effective.workspace_mode);
         let mut inherited_out_of_scope = Vec::new();
+        let mut parent_require_human_confirmation = false;
         if let Some((
             _,
             parent_timeout,
@@ -3095,6 +3097,7 @@ impl AgentTaskRuntime {
             parent_handoffs,
             parent_mode,
             parent_out,
+            parent_human_confirm,
         )) = parent_caps
         {
             spec.timeout_sec = spec.timeout_sec.min(parent_timeout);
@@ -3103,6 +3106,7 @@ impl AgentTaskRuntime {
             if parent_mode == WorkspaceMode::ManagedWorktree {
                 workspace_mode = WorkspaceMode::ManagedWorktree;
             }
+            parent_require_human_confirmation = parent_human_confirm;
             inherited_out_of_scope = parent_out;
         }
         let spec_hash = spec.compute_hash();
@@ -3200,7 +3204,9 @@ impl AgentTaskRuntime {
             terminal_reason,
             archived: false,
             archived_at: None,
-            require_human_confirmation: principal.require_task_approval,
+            require_human_confirmation: principal.require_task_approval
+                || !principal.agent_task_role.allows_decisions()
+                || parent_require_human_confirmation,
             active_review_seq: 0,
             queued_seq: 0,
             unclaimed_alerted_at: None,
@@ -3484,14 +3490,9 @@ impl AgentTaskRuntime {
         let viewer = token_id.map(|id| self.visibility_for(id));
         let mut st = self.current_state();
         if let Some(v) = &viewer {
-            if v.assistant
-                && !matches!(
-                    req.action,
-                    AgentTaskReplyAction::Advise | AgentTaskReplyAction::Comment
-                )
-            {
+            if v.assistant && req.action != AgentTaskReplyAction::Advise {
                 return Err(TaskError::Forbidden(
-                    "assistant_only cannot modify task workflow".into(),
+                    "assistant_only can only submit advise recommendations".into(),
                 ));
             }
             if !st.tasks.get(task_id).is_some_and(|t| v.allows(t)) {
@@ -3669,10 +3670,13 @@ impl AgentTaskRuntime {
                 if excess > 0 {
                     record.assistant_advices.drain(..excess);
                 }
-                // 仅在非执行计时状态更新 updated_at，避免助理非否决建言无意延长卡死任务的执行超时。
+                // 仅在非计时状态更新 updated_at，避免助理非否决建言无意延长卡死任务的执行超时或重置排队超时。
                 if !matches!(
                     record.status,
-                    AgentTaskStatus::Claimed | AgentTaskStatus::Planning | AgentTaskStatus::Running
+                    AgentTaskStatus::Queued
+                        | AgentTaskStatus::Claimed
+                        | AgentTaskStatus::Planning
+                        | AgentTaskStatus::Running
                 ) {
                     record.updated_at = now;
                 }
@@ -4104,6 +4108,35 @@ impl AgentTaskRuntime {
     /// 供跨重启与解锁后精确补偿，同时显式返回 `Err`。
     pub fn revoke_token_tasks(&self, token_id: &str, reason: &str) -> Result<usize, TaskError> {
         self.revoke_matching(Some(token_id), None, reason)
+    }
+
+    /// 令牌降级为受控确认时，同步收紧该令牌全部在途任务的 `require_human_confirmation` 快照。
+    pub fn enforce_token_human_confirmation(&self, token_id: &str) -> Result<usize, TaskError> {
+        let mut st = self.current_state();
+        let mut updated_ids = Vec::new();
+        for (id, task) in st.tasks.iter_mut() {
+            if task.token_id == token_id
+                && task.direction == TaskDirection::MuseToAgent
+                && !task.status.is_terminal()
+                && !task.require_human_confirmation
+            {
+                task.require_human_confirmation = true;
+                updated_ids.push(id.clone());
+            }
+        }
+        if updated_ids.is_empty() {
+            return Ok(0);
+        }
+        for id in &updated_ids {
+            if let Some(task) = st.tasks.get(id) {
+                self.store
+                    .save_task_meta(task)
+                    .map_err(TaskError::Internal)?;
+            }
+        }
+        let count = updated_ids.len();
+        self.finish(st)?;
+        Ok(count)
     }
 
     /// 令牌轮换时仅撤销旧代次（`token_rotation_epoch < new_rotation_epoch`）活跃任务，
@@ -6400,7 +6433,10 @@ impl AgentTaskRuntime {
 
         let wants_auto = record.direction == TaskDirection::MuseToAgent
             && policy.acceptance_mode == AcceptanceMode::AutoWhenClean;
-        let auto = wants_auto && !record.require_human_confirmation;
+        let live_requires_human = self
+            .access
+            .token_requires_human_confirmation(&record.token_id);
+        let auto = wants_auto && !record.require_human_confirmation && !live_requires_human;
         check_plan(record, &policy)?;
         if git_evidence.server_finalized_commit {
             self.push_event(
