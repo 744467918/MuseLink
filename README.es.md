@@ -215,7 +215,7 @@ Sí. Desactiva **Write & create folders** manteniendo activado **Agent collabora
 
 ### ¿Cómo puedo programar comandos por la noche sin dejar la aprobación automática encendida siempre?
 
-Crea ventanas estilo alarma en **Permissions → Scheduled grants** con hora de inicio y fin. El nivel de sandbox permite reglas recurrentes de ≤24 h para varios tokens, mientras que el acceso completo impone ≤12 h por ventana, descansos de ≥12 h en cualquier periodo móvil de 24 h y pausa automática por inactividad. Las ventanas activas solo viven en memoria, las perdidas durante reinicios o pausas no se ejecutan después, hay un aviso discreto 5 minutos antes y puedes omitir, pausar o detener reglas sin PIN desde `/approval` (consulta [Límites de acceso y conexión](#límites-de-acceso-y-conexión)).
+Crea ventanas estilo alarma en **Permissions → Scheduled grants** con hora de inicio y fin. El nivel de sandbox permite reglas recurrentes de ≤24 h para varios tokens, mientras que el acceso completo impone ≤12 h por ventana, descansos de ≥12 h en cualquier periodo móvil de 24 h y pausa automática por inactividad. Las ventanas activas solo viven en memoria, las perdidas durante reinicios o pausas no se ejecutan después, hay un aviso discreto 5 minutos antes y puedes omitir, pausar o detener reglas sin PIN desde `/approval`, así como reanudar reglas pausadas manualmente si los permisos no cambiaron (con registro local de auditoría; consulta [Límites de acceso y conexión](#límites-de-acceso-y-conexión)).
 
 ### ¿Cómo pueden los agentes externos de IDE o escritorio (Cursor, DeepSeek Harness, WorkBuddy) tomar tareas automáticamente?
 

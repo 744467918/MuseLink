@@ -1023,6 +1023,13 @@ impl ScheduledGrantRuntime {
     ) -> std::result::Result<ScheduledGrantView, String> {
         self.request(move |e, rt| e.status(rt, &id, enabled)).await
     }
+    pub(crate) async fn resume_user_paused(
+        &self,
+        id: String,
+    ) -> std::result::Result<ScheduledGrantView, String> {
+        self.request(move |e, rt| e.resume_user_paused(rt, &id))
+            .await
+    }
     pub(crate) async fn skip_next(
         &self,
         id: String,
@@ -1419,6 +1426,40 @@ impl Engine {
             );
         }
         self.commit(rt, rules, false)?;
+        Ok(view)
+    }
+    fn resume_user_paused(
+        &mut self,
+        rt: &ScheduledGrantRuntime,
+        id: &str,
+    ) -> Result<ScheduledGrantView> {
+        let mut rules = self.editable()?;
+        let rule = find(&mut rules, id)?;
+        if rule.view.status == ScheduleRuleStatus::Enabled {
+            return Ok(rule.view.clone());
+        }
+        if rule.view.status != ScheduleRuleStatus::PausedUser {
+            return Err("schedule_resume_requires_desktop");
+        }
+        let current_scope = rt
+            .exec
+            .schedule_scope(&rule.view.token_id)
+            .ok_or("schedule_scope_unavailable")?;
+        if current_scope != rule.expected_scope_fingerprint {
+            return Err("schedule_scope_changed");
+        }
+        let now = now_ms();
+        let next = rule.view.pattern.next(now).ok_or("schedule_no_future")?;
+        rule.view.status = ScheduleRuleStatus::Enabled;
+        rule.view.skip_next_start_ms = None;
+        rule.skip_next_local_date = None;
+        rule.view.updated_at_ms = now;
+        rule.view.rule_revision = rule.view.rule_revision.saturating_add(1);
+        let view = rule.view.clone();
+        validate(&rules)?;
+        self.commit(rt, rules, false)?;
+        self.next.insert(id.to_owned(), next);
+        rt.exec.schedule_audit("schedule_resumed_remote", false);
         Ok(view)
     }
 
@@ -2292,7 +2333,6 @@ mod tests {
             "/api/scheduled-grants/reset",
             "/api/scheduled-grants/create",
             &base,
-            &format!("{base}/resume"),
             &format!("{base}/edit"),
             &format!("{base}/enable"),
         ] {
@@ -2303,9 +2343,25 @@ mod tests {
                 );
             }
         }
+        for method in ["PUT", "PATCH", "DELETE"] {
+            assert_eq!(
+                send(method, &format!("{base}/resume"), 0)
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
         for invalid in 1..=3 {
             assert!(matches!(
                 send("POST", &format!("{base}/pause"), invalid)
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
+            ));
+            assert!(matches!(
+                send("POST", &format!("{base}/resume"), invalid)
                     .await
                     .unwrap()
                     .status(),
@@ -2325,6 +2381,95 @@ mod tests {
             }
         }
         assert_eq!(f.rt.snapshot().rules[0].status, PausedUser);
+        // Resume with PIN configured requires valid PIN and rejects unknown fields / missing PIN.
+        let send_body = |method: &str, path: &str, body_str: &str| {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, "localhost")
+                .header(header::ORIGIN, "https://localhost")
+                .header(header::COOKIE, format!("{APPROVAL_COOKIE_NAME}={cookie}"))
+                .header(APPROVAL_CSRF_HEADER, &device.csrf_token)
+                .body(Body::from(body_str.to_owned()))
+                .unwrap();
+            app.clone().oneshot(req)
+        };
+        assert_eq!(
+            send_body("POST", &format!("{base}/resume"), "{}")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send_body("POST", &format!("{base}/resume"), r#"{"pin":"000000"}"#)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send_body("POST", &format!("{base}/resume"), r#"{"pin":"246810"}"#)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(f.rt.snapshot().rules[0].status, Enabled);
+        // Remote resume must reject exec_disabled (403), scope-changed while PausedUser (409),
+        // and PausedGrantChanged (409), and must never overwrite scope fingerprint.
+        assert_eq!(
+            send("POST", &format!("{base}/pause"), 0)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(f.rt.snapshot().rules[0].status, PausedUser);
+        f.rt.exec.set_enabled(false);
+        assert_eq!(
+            send_body("POST", &format!("{base}/resume"), r#"{"pin":"246810"}"#)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        f.rt.exec.set_enabled(true);
+        let alt_root = f.profile.home.join("alt_scope");
+        fs::create_dir(&alt_root).unwrap();
+        f.access
+            .save_and_reconcile(policy(&alt_root), true, || {})
+            .unwrap();
+        let resp = send_body("POST", &format!("{base}/resume"), r#"{"pin":"246810"}"#)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let resp_body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp_body).contains("schedule_scope_changed"));
+        assert_eq!(f.rt.snapshot().rules[0].status, PausedUser);
+        // Restore original scope so fingerprint matches again, then resume remotely.
+        f.access
+            .save_and_reconcile(policy(&f.profile.home), true, || {})
+            .unwrap();
+        assert_eq!(
+            send_body("POST", &format!("{base}/resume"), r#"{"pin":"246810"}"#)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(f.rt.snapshot().rules[0].status, Enabled);
+        // Trigger PausedGrantChanged via token rotation, then confirm remote resume refuses it.
+        f.access.rotate_agent_token(&f.id, true, |_| {}).unwrap();
+        f.due(0, 0).await;
+        assert_eq!(f.rt.snapshot().rules[0].status, PausedGrantChanged);
+        let resp = send_body("POST", &format!("{base}/resume"), r#"{"pin":"246810"}"#)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let resp_body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp_body).contains("schedule_resume_requires_desktop"));
+        // Desktop re-enables (re-binding fingerprint), then fire and test emergency-stop.
         f.rt.status(v.id, true).await.unwrap();
         f.due(0, 0).await;
         assert_eq!(f.rt.exec.active_timed_grants().len(), 1);
@@ -2337,6 +2482,11 @@ mod tests {
         );
         assert_eq!(f.rt.snapshot().rules[0].status, PausedUser);
         assert!(f.rt.exec.active_timed_grants().is_empty());
+        // Verify local audit log recorded remote resume and failed PIN attempt.
+        let audit_text = fs::read_to_string(home.join("remote.log")).unwrap();
+        assert!(audit_text.contains(&format!("{base}/resume")));
+        assert!(audit_text.contains("pin_failed:schedule_resume"));
+        assert!(audit_text.contains("remote_web:"));
     }
 
     #[test]

@@ -65,6 +65,10 @@ pub(crate) fn router(state: ApiState) -> Router {
         )
         .route("/api/scheduled-grants/{id}/pause", post(api_schedule_pause))
         .route(
+            "/api/scheduled-grants/{id}/resume",
+            post(api_schedule_resume),
+        )
+        .route(
             "/api/scheduled-grants/emergency-stop",
             post(api_schedule_stop),
         )
@@ -1162,6 +1166,80 @@ async fn api_schedule_pause(
     req: Request,
 ) -> Response {
     schedule_stop(state, req, ScheduleStop::Pause(id)).await
+}
+async fn api_schedule_resume(
+    State(state): State<ApiState>,
+    AxumPath(id): AxumPath<String>,
+    req: Request,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let device = match authenticate_mutation(&state, &parts.headers) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    #[derive(Default, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ResumePayload {
+        #[serde(default)]
+        pin: Option<String>,
+    }
+    let Ok(bytes) = to_bytes(body, MAX_JSON_BODY).await else {
+        return json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({"error": "payload_too_large"}),
+        );
+    };
+    let payload = if bytes.is_empty() {
+        ResumePayload::default()
+    } else if let Ok(p) = serde_json::from_slice::<ResumePayload>(&bytes) {
+        p
+    } else {
+        return json_response(StatusCode::BAD_REQUEST, json!({"error": "invalid_json"}));
+    };
+    let Some(exec) = state.exec() else {
+        return json_response(StatusCode::FORBIDDEN, json!({"error": "exec_disabled"}));
+    };
+    if !exec.is_enabled() {
+        return json_response(StatusCode::FORBIDDEN, json!({"error": "exec_disabled"}));
+    }
+    let Some(rt) = exec.scheduled_grants() else {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "schedule_unavailable"}),
+        );
+    };
+    let remote = state.remote_approval().unwrap();
+    let actor_label = format!("remote_web:{}:{}", device.device_id, device.label);
+    if let Err(err) = remote.verify_pin_if_configured(payload.pin.as_deref()) {
+        record_audit(
+            &state,
+            "POST",
+            "/approval/api/scheduled-grants",
+            true,
+            Some("pin_failed:schedule_resume".into()),
+            if err == PinVerifyError::Locked {
+                429
+            } else {
+                403
+            },
+            Some(actor_label),
+        );
+        return pin_error_response(err);
+    }
+    let (status, response) = match rt.resume_user_paused(id).await {
+        Ok(v) => (StatusCode::OK, json!({"ok": true, "rule": v})),
+        Err(reason) => (StatusCode::CONFLICT, json!({"error": reason})),
+    };
+    record_audit(
+        &state,
+        "POST",
+        "/approval/api/scheduled-grants",
+        true,
+        Some(parts.uri.path().to_owned()),
+        status.as_u16(),
+        Some(actor_label),
+    );
+    json_response(status, response)
 }
 async fn api_schedule_stop(State(state): State<ApiState>, req: Request) -> Response {
     schedule_stop(state, req, ScheduleStop::All).await

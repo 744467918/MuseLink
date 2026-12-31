@@ -3605,3 +3605,43 @@ test("phase5f saved permission removal requires fresh opt-in for decisions after
     assert.equal(optedIn.require_task_approval, false);
   }
 });
+
+test("remote approval console allows resuming paused_user schedules with PIN and blocks non-user-paused rules", async t => {
+  const mkRule = (id, label, status) => ({
+    id,
+    label,
+    token_id: "A",
+    tier: "sandbox",
+    pattern: { kind: "recurring", weekdays: [1, 2, 3, 4, 5], start_minute_of_day: 60, duration_sec: 3600 },
+    status,
+    rule_revision: 1,
+    skip_next_start_ms: null,
+    mute_pre_alert: false,
+    idle_windows_count: 0,
+    idle_since_ms: null,
+    last_activated_at_ms: null,
+    last_skipped_reason: null,
+    created_at_ms: 1700000000000,
+    updated_at_ms: 1700000000000,
+  });
+  const { page, calls } = await setup(t, true, {
+    language: "zh-CN",
+    has_pin: true,
+    scheduled_grants: [
+      mkRule("sch_paused_user", "手动暂停规则", "paused_user"),
+      mkRule("sch_grant_changed", "权限变更暂停规则", "paused_grant_changed"),
+      mkRule("sch_idle", "闲置暂停规则", "paused_idle"),
+    ],
+  });
+  await page.locator("#scheduled-list").getByText("手动暂停规则").waitFor();
+  const list = page.locator("#scheduled-list");
+  // Only paused_user gets a Resume button and PIN box.
+  const resumeButtons = list.getByRole("button", { name: "恢复", exact: true });
+  assert.equal(await resumeButtons.count(), 1);
+  const pinInput = list.locator('input[data-schedule-pin-id="sch_paused_user"]');
+  await pinInput.fill("246810");
+  await resumeButtons.first().click();
+  await page.waitForFunction(() => window.calls.some(c => c.command.includes("/scheduled-grants/sch_paused_user/resume")));
+  const req = (await calls()).find(c => c.command.includes("/scheduled-grants/sch_paused_user/resume"));
+  assert.deepEqual(req.args, { pin: "246810" });
+});

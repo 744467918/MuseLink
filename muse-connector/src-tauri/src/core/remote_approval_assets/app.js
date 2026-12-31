@@ -220,13 +220,16 @@
       taskReviewToastDone: "已同步决策到电脑端。",
       errReviewVersionChanged: "方案或结果已更新，请先核对最新提交后再决定。",
       errScheduleWindowStarted: "该预约窗口已开始生效，无法再跳过本次，请直接暂停或紧急停止。",
+      errScheduleResumeDesktop: "该规则因权限变更、闲置或已完成而停止，请回到电脑端核对后再启用。",
+      errScheduleScopeChanged: "该预约绑定的令牌或目录权限已变化，请回到电脑端核对后再启用。",
       schedTitle: "定时预约放行",
-      schedSub: "仅查看状态并可随时跳过或急停（新建或启用请在电脑端操作）。",
+      schedSub: "可查看状态并随时跳过、暂停、急停，或恢复手动暂停的规则（新建与编辑请在电脑端操作）。",
       schedHostTzHint: "（电脑时区 {0}）",
       schedEmpty: "当前未配置定时预约规则。",
       schedEmergencyBtn: "紧急停止全部",
       schedBtnSkip: "跳过下次",
       schedBtnPause: "暂停",
+      schedBtnResume: "恢复",
       schedBannerLead: "即将按预约自动放行 · {0}",
       schedBannerMore: "另有 {0} 项",
       schedBannerSkip: "跳过本次",
@@ -245,6 +248,7 @@
       schedMinsUnit: "{0} 分钟",
       schedToastSkipped: "已跳过下一次预约窗口。",
       schedToastPaused: "已暂停该预约规则。",
+      schedToastResumed: "已恢复该预约规则。",
       schedToastStopped: "已紧急停止全部预约规则并收回预约授权。",
       taskPlanFirst: "先审方案",
       taskCriteriaCount: "验收 {0} 条",
@@ -512,13 +516,16 @@
       taskReviewToastDone: "Decision synced to desktop.",
       errReviewVersionChanged: "This plan or result was updated. Refresh and inspect the latest submission first.",
       errScheduleWindowStarted: "This scheduled window already started. Pause or emergency-stop instead.",
+      errScheduleResumeDesktop: "This rule stopped due to scope changes, idle pause, or completion. Review and re-enable it on desktop.",
+      errScheduleScopeChanged: "The token or folder scope bound to this rule changed. Review and re-enable it on desktop.",
       schedTitle: "Scheduled Auto-Approve",
-      schedSub: "Read-only status with instant skip or emergency stop (create or re-enable on desktop).",
+      schedSub: "View status, skip/pause/stop anytime, or resume manually paused rules (create or edit on desktop).",
       schedHostTzHint: " (Host {0})",
       schedEmpty: "No scheduled rules configured.",
       schedEmergencyBtn: "Emergency Stop All",
       schedBtnSkip: "Skip Next",
       schedBtnPause: "Pause",
+      schedBtnResume: "Resume",
       schedBannerLead: "Scheduled grant starting soon · {0}",
       schedBannerMore: "+{0} more",
       schedBannerSkip: "Skip Once",
@@ -537,6 +544,7 @@
       schedMinsUnit: "{0}m",
       schedToastSkipped: "Skipped the next scheduled window.",
       schedToastPaused: "Scheduled rule paused.",
+      schedToastResumed: "Scheduled rule resumed.",
       schedToastStopped: "Paused all schedules and revoked scheduled grants.",
       taskPlanFirst: "Plan First",
       taskCriteriaCount: "{0} criteria",
@@ -804,13 +812,16 @@
       taskReviewToastDone: "判断をデスクトップへ同期しました。",
       errReviewVersionChanged: "計画または成果物が更新されました。最新の提出内容を確認してから再度決定してください。",
       errScheduleWindowStarted: "この予約ウィンドウはすでに開始しています。一時停止または緊急停止してください。",
+      errScheduleResumeDesktop: "権限変更・未使用・完了により停止したルールです。PC で確認してから再開してください。",
+      errScheduleScopeChanged: "このルールに紐づくトークンまたはフォルダー権限が変更されました。PC で確認してから再開してください。",
       schedTitle: "予約自動許可",
-      schedSub: "状態の閲覧とスキップ・緊急停止のみ対応（作成や再開はデスクトップで行ってください）。",
+      schedSub: "状態の確認とスキップ・一時停止・緊急停止、手動一時停止ルールの再開に対応（作成・編集はデスクトップで行ってください）。",
       schedHostTzHint: "（PC タイムゾーン {0}）",
       schedEmpty: "予約ルールは設定されていません。",
       schedEmergencyBtn: "すべて緊急停止",
       schedBtnSkip: "次回スキップ",
       schedBtnPause: "一時停止",
+      schedBtnResume: "再開",
       schedBannerLead: "まもなく予約許可が開始 · {0}",
       schedBannerMore: "ほか {0} 件",
       schedBannerSkip: "今回をスキップ",
@@ -829,6 +840,7 @@
       schedMinsUnit: "{0} 分",
       schedToastSkipped: "次回の予約ウィンドウをスキップしました。",
       schedToastPaused: "予約ルールを一時停止しました。",
+      schedToastResumed: "予約ルールを再開しました。",
       schedToastStopped: "全予約を一時停止し、予約許可を取り消しました。",
       taskPlanFirst: "方針レビューあり",
       taskCriteriaCount: "検収 {0} 件",
@@ -1096,13 +1108,16 @@
       taskReviewToastDone: "결정이 데스크톱에 동기화되었습니다.",
       errReviewVersionChanged: "계획이나 결과가 새로 제출되었습니다. 최신 내용을 확인한 뒤 다시 결정하세요.",
       errScheduleWindowStarted: "해당 예약 창이 이미 시작되었습니다. 일시 중지하거나 긴급 중지해 주세요.",
+      errScheduleResumeDesktop: "권한 변경·미사용·완료로 중지된 규칙입니다. PC에서 확인한 뒤 다시 활성화해 주세요.",
+      errScheduleScopeChanged: "이 규칙에 연결된 토큰이나 폴더 권한이 변경되었습니다. PC에서 확인한 뒤 다시 활성화해 주세요.",
       schedTitle: "예약 자동 허용",
-      schedSub: "상태 조회 및 건너뛰기/긴급 중지만 지원합니다(생성·재개는 PC에서 진행).",
+      schedSub: "상태 조회, 건너뛰기/일시 중지/긴급 중지 및 수동 중지 규칙 재개를 지원합니다(생성·편집은 PC에서 진행).",
       schedHostTzHint: " (대상 PC 시간대 {0})",
       schedEmpty: "설정된 예약 규칙이 없습니다.",
       schedEmergencyBtn: "전체 긴급 중지",
       schedBtnSkip: "다음 건너뛰기",
       schedBtnPause: "일시 중지",
+      schedBtnResume: "재개",
       schedBannerLead: "예약 자동 허용 곧 시작 · {0}",
       schedBannerMore: "외 {0}건",
       schedBannerSkip: "이번 건너뛰기",
@@ -1121,6 +1136,7 @@
       schedMinsUnit: "{0}분",
       schedToastSkipped: "다음 예약 창을 건너뛰었습니다.",
       schedToastPaused: "예약 규칙을 일시 중지했습니다.",
+      schedToastResumed: "예약 규칙을 재개했습니다.",
       schedToastStopped: "모든 예약을 중지하고 예약 허용을 회수했습니다.",
       taskPlanFirst: "계획 먼저 검토",
       taskCriteriaCount: "검수 {0}개",
@@ -1505,7 +1521,12 @@
       case "review version changed; refresh to inspect the latest submission":
         return d.errReviewVersionChanged;
       case "schedule_window_started":
+      case "schedule_no_future":
         return d.errScheduleWindowStarted;
+      case "schedule_resume_requires_desktop":
+        return d.errScheduleResumeDesktop;
+      case "schedule_scope_changed":
+        return d.errScheduleScopeChanged;
       case "forbidden":
         return d.errForbidden;
       default:
@@ -1868,6 +1889,15 @@
     }
 
     const container = $("scheduled-list");
+    const preservedPins = new Map();
+    const activeEl = document.activeElement;
+    const focusedPinId =
+      activeEl && container.contains(activeEl) && activeEl.dataset && activeEl.dataset.schedulePinId
+        ? activeEl.dataset.schedulePinId
+        : null;
+    for (const input of container.querySelectorAll("input[data-schedule-pin-id]")) {
+      if (input.value) preservedPins.set(input.dataset.schedulePinId, input.value);
+    }
     container.textContent = "";
     if (rules.length === 0) {
       const empty = document.createElement("div");
@@ -1948,20 +1978,72 @@
         pauseBtn.addEventListener("click", () => void handleScheduleAction(rule.id, "pause", pauseBtn));
         actions.append(pauseBtn);
         row.append(actions);
+      } else if (rule.status === "paused_user") {
+        const actions = document.createElement("div");
+        actions.className = "schedule-alert-actions";
+        let pinInput = null;
+        if (appState && appState.has_pin) {
+          pinInput = document.createElement("input");
+          pinInput.type = "password";
+          pinInput.className = "input";
+          pinInput.style.width = "136px";
+          pinInput.style.height = "30px";
+          pinInput.style.fontSize = "12px";
+          pinInput.placeholder = d.pinPlaceholder;
+          pinInput.autocomplete = "off";
+          pinInput.dataset.schedulePinId = rule.id;
+          if (preservedPins.has(rule.id)) pinInput.value = preservedPins.get(rule.id);
+          actions.append(pinInput);
+        }
+        const resumeBtn = document.createElement("button");
+        resumeBtn.type = "button";
+        resumeBtn.className = "btn btn-outline btn-sm";
+        resumeBtn.textContent = d.schedBtnResume;
+        const doResume = () =>
+          void handleScheduleAction(rule.id, "resume", resumeBtn, undefined, pinInput ? pinInput.value : undefined);
+        resumeBtn.addEventListener("click", doResume);
+        if (pinInput) {
+          pinInput.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter") {
+              ev.preventDefault();
+              doResume();
+            }
+          });
+        }
+        actions.append(resumeBtn);
+        row.append(actions);
       }
       container.append(row);
     }
+    if (focusedPinId) {
+      for (const input of container.querySelectorAll("input[data-schedule-pin-id]")) {
+        if (input.dataset.schedulePinId === focusedPinId) {
+          input.focus();
+          break;
+        }
+      }
+    }
   }
 
-  async function handleScheduleAction(ruleId, action, btn, expectedStartAtMs) {
+  async function handleScheduleAction(ruleId, action, btn, expectedStartAtMs, pin) {
     if (btn) btn.disabled = true;
     try {
-      const body = action === "skip-next" && typeof expectedStartAtMs === "number"
-        ? { expected_start_at_ms: expectedStartAtMs }
-        : {};
+      let body = {};
+      if (action === "skip-next" && typeof expectedStartAtMs === "number") {
+        body = { expected_start_at_ms: expectedStartAtMs };
+      } else if (action === "resume" && pin) {
+        body = { pin: pin };
+      }
       await apiPost(`/approval/api/scheduled-grants/${encodeURIComponent(ruleId)}/${action}`, body);
       await refreshStateNow();
-      showToast(action === "skip-next" ? t().schedToastSkipped : t().schedToastPaused);
+      const d = t();
+      showToast(
+        action === "skip-next"
+          ? d.schedToastSkipped
+          : action === "resume"
+            ? d.schedToastResumed
+            : d.schedToastPaused,
+      );
     } catch (err) {
       if (btn) btn.disabled = false;
       showToast(errorMessage(err && err.code));
