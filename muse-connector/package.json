@@ -1,7 +1,7 @@
 {
   "name": "muse-connector",
   "private": true,
-  "version": "0.7.5",
+  "version": "0.8.0",
   "description": "MuseLink extends what Muse can do on Windows, Linux, and macOS via Muse's official custom connector (no Muse account credentials) — dispatch tasks to local coding Agents (Claude Code, Codex, Antigravity, Cursor, DeepSeek Harness, and other MCP Agents) with pre-review advice, isolated Git worktrees, DAG dependencies, and Git-evidence verification, run or schedule sandboxed commands, stream large raw files, and govern multiple devices with per-Muse tokens and mobile remote approval.",
   "license": "MIT",
   "homepage": "https://github.com/Aenvo/MuseLink",

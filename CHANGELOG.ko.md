@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [v0.8.0] - 2026-12-31
+
 ### 추가됨
 - **대용량 파일 청크 `raw` 바이너리 스트리밍 업로드, 이어받기, 선택적 SHA-256 검증 및 원자적 저장 추가** ([#85](https://github.com/Aenvo/MuseLink/issues/85)): 읽기 측 `raw=1`과 대칭되도록 `/agent/v1`에서 `/agent/v1/write/uploads` 청크 바이너리 업로드 세션을 지원합니다(기본 청크당 `16 MiB`·파일당 `1 GiB`). `application/octet-stream` 원시 바이트 스트리밍으로 Base64 팽창과 전체 메모리 버퍼링을 제거하며, 기록된 `offset` 조회 및 이어받기, 전체 파일 SHA-256을 반환하는 원자적 교체(생성 또는 커밋 시 `expected_sha256`을 제공한 경우에만 비교)를 지원합니다(전송 중단이나 해시 불일치 시 기존 파일을 절대 건드리지 않음).
   - OS 핸들 스테이징 및 수명 주기 회수: `core/handle/{mod,windows,unix}.rs`·`core/raw_uploads.rs`·`core/api.rs`·`service.rs`에서 크로스 플랫폼 `StagedWrite`를 구현(검증된 디렉터리 핸들을 고정해 배타적 임시 파일에 기록하고 원자적 교체 전후 디렉터리·대상 파일 식별자를 재검증하며 `if_version` 조건부 쓰기, Linux `renameat2(RENAME_NOREPLACE)` / macOS `renameatx_np(RENAME_EXCL)` 및 미지원 마운트 검증 폴백 지원). 동시 4개 세션·전체 스테이징 `2 GiB`·30분 유휴 자동 회수로 제한하며 토큰 교체/비활성화/폐기, 디렉터리 쓰기 권한 축소, 연결 일시 중지, 업데이트 대기 또는 종료 시 미확정 임시 파일을 즉시 정리하고 `GET /agent/v1/roots`의 `write_capabilities`와 4개 언어 `agent-setup.ts` 연결 안내를 갱신했습니다.
@@ -33,7 +35,6 @@
   - `core/api.rs`의 생성·응답 역직렬화를 권한 검증 뒤로 이동하고 최대 16건의 마스킹 진단기(누락·타입/배열 인덱스·허용 열거값·중복 별칭·`<redacted>` 미정의 키)와 컴파일 타임 스키마 동기화 가드를 추가했으며, 4개 언어 `agent-setup.ts`에 `/roots` 요약 필드와 `POST /agent/v1/agent-tasks`·`/reply` 최소 JSON 예시를 보강했습니다.
 - **어시스턴트 의견 흐름 간소화 및 Windows 관리형 Worktree 미커밋 전달 마무리 개선**([#78](https://github.com/Aenvo/MuseLink/issues/78)): 어시스턴트 의견 카드의 오해 소지 있는 선택지 버튼을 제거하고 「실행 Agent에게 확인 요청」(`MAX_ADVICE_EVALS = 6`, 재작업 한도 미차감)으로 단순화했으며 직접 승인·검수를 막지 않도록 했습니다. 관리형 Worktree에서 완전성·민감/범위 이탈·드리프트 검사를 통과한 미커밋 변경분은 작업 브랜치에 한해 서버 측 로컬 커밋(자동 merge/push 없음)을 수행하고 커밋/미커밋 상태를 표시합니다.
   - 사용자 확인 기반 관리형 CLI 자동 이어받기 상한을 `MAX_AUTO_CONTINUES = 10`으로 완화하고 `dispatch_only` / `require_task_approval`이 데스크톱과 페어링된 `/approval` 모두를 허용함을 명확히 했습니다.
-
 - **`/agent/v1/exec` 승인 연계 개선: 단일 요청 승인 대기, 구조화 폴링 안내 및 승인 대기 자동 중복 제거**: 비종료 HTTP `202` 응답에 `poll_url`과 `next_action: "poll_until_terminal"`을 포함해 호출자가 턴을 끊지 않고 이어서 폴링하도록 안내하며, 한 번의 요청으로 승인과 실행 완료까지 대기할 수 있는 선택 필드 `wait_for_approval: true`(기본 `false`로 하위 호환 유지)를 추가했습니다. 동일 토큰에서 승인 대기 중인 같은 명령을 다시 제출해도 기존 `job_id`와 승인 요청을 자동 재사용해 중복 팝업을 방지합니다.
   - `core/exec_policy.rs`·`core/exec_runtime.rs`·`core/api.rs`·`service.rs`에 `ExecRequest.wait_for_approval`, `ExecJobView.{poll_url,next_action}`, 토큰 단위 `AwaitingApproval` 중복 제거(`awaiting_approval_dedup` 감사 기록·TTL 미연장) 및 공통 락 외부 대기(`wait_exec_job_view`)를 구현하고 4개 언어 `agent-setup.ts` 폴링·래퍼 가이드를 갱신했습니다.
 

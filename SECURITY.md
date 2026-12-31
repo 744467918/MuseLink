@@ -8,8 +8,8 @@ Security updates are provided for the latest released version.
 
 | 版本 / Version | 是否支持 / Supported |
 | --- | --- |
-| `0.7.x`（最新 / Latest） | ✅ |
-| `< 0.7.0` | ❌ |
+| `0.8.x`（最新 / Latest） | ✅ |
+| `< 0.8.0` | ❌ |
 
 ## 安全架构摘要 / Security Architecture Summary
 

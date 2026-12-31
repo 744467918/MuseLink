@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [v0.8.0] - 2026-12-31
+
 ### 新增功能
 - **新增大文件分块 `raw` 二进制流式上传、断点续传、可选 SHA-256 校验与原子落盘**（[#85](https://github.com/Aenvo/MuseLink/issues/85)）：与读取侧 `raw=1` 对称，`/agent/v1` 现支持通过 `/agent/v1/write/uploads` 创建分块二进制上传会话（默认单块上限 `16 MiB`、单文件上限 `1 GiB`），以 `application/octet-stream` 逐块直传消除 Base64 膨胀与整包内存驻留，支持按已落盘 `offset` 查询与断点续传，提交时原子替换目标文件并返回整文件 SHA-256，仅在创建或提交时提供 `expected_sha256` 才进行比对（中断或校验失败绝不破坏原文件）。
   - 句柄暂存与全生命周期回收：`core/handle/{mod,windows,unix}.rs`、`core/raw_uploads.rs`、`core/api.rs` 与 `service.rs` 抽出跨平台 `StagedWrite`（钉住已验证目录句柄并创建独占临时文件，重命名前后复核目录与目标身份防篡改，支持 `if_version` 条件写；Linux `renameat2(RENAME_NOREPLACE)` / macOS `renameatx_np(RENAME_EXCL)` 排他新建并在网络/FUSE/WebDAV 不支持时复核回退），限制全局并发 4 会话、未提交暂存配额 `2 GiB` 与 30 分钟空闲自动回收，在令牌轮换/停用/撤销、收紧目录写授权、暂停连接、自动更新挂起或退出时即时清理未提交临时文件，并在 `GET /agent/v1/roots` 新增 `write_capabilities` 能力声明与四语 `agent-setup.ts` 接入说明。
@@ -33,7 +35,6 @@
   - 在 `core/api.rs` 中将协作建单与回复反序列化置于令牌和协作权限校验之后，新增上限 16 条的脱敏字段诊断器（覆盖缺失、类型不符含数组下标、枚举非法、重复别名与 `<redacted>` 脱敏未知键）及编译期字段同步守卫；四语 `agent-setup.ts` 同步补充 `/roots` 摘要字段与 `POST /agent/v1/agent-tasks` 及 `/reply` 各动作的最小 JSON 示例。
 - **收敛助理评审流并完善 Windows 托管 Worktree 未提交交付闭环**（[#78](https://github.com/Aenvo/MuseLink/issues/78)）：任务详情移除易误导的助理建议快捷按钮，改为「转交执行 Agent 核实」（独立上限 `MAX_ADVICE_EVALS = 6`，不扣减返工配额）且不阻断主人直接批准/验收；托管 Worktree 中提交未提交改动且通过完整性、敏感路径、越界与漂移校验时，可在任务分支执行窄范围服务端本地提交（不自动 merge/push）并显式标注提交/未提交状态。
   - 同步将人工确认驱动的托管 CLI 续跑上限放宽至 `MAX_AUTO_CONTINUES = 10`，并明确 `dispatch_only` / `require_task_approval` 均允许主人通过桌面端或已配对 `/approval` 确认。
-
 - **优化 `/agent/v1/exec` 审批衔接：支持单次等待审批、结构化轮询提示与待审自动去重**：非终态 `202` 响应现附带 `poll_url` 与 `next_action: "poll_until_terminal"` 提示调用方持续轮询不中断对话；新增可选字段 `wait_for_approval: true` 允许在单次请求中等待审批与执行结果（默认 `false` 保持既有兼容），且同一令牌在原审批未过期前重复提交相同命令会自动复用原 `job_id` 与审批请求，避免反复弹窗。
   - 在 `core/exec_policy.rs`、`core/exec_runtime.rs`、`core/api.rs` 与 `service.rs` 中新增 `ExecRequest.wait_for_approval`、`ExecJobView.{poll_url,next_action}`、按令牌与完整命令负载匹配的 `AwaitingApproval` 去重（审计事件 `awaiting_approval_dedup`，不延长审批有效期），以及 `wait_exec_job_view` 共享锁外等待链路；同步更新四语 `agent-setup.ts` 轮询与封装脚本指引。
 

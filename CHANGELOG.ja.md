@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [v0.8.0] - 2026-12-31
+
 ### 新機能
 - **大容量ファイルのチャンク `raw` バイナリ送信・中断位置からの再開・任意の SHA-256 検証に対応したアトミック保存を追加**（[#85](https://github.com/Aenvo/MuseLink/issues/85)）：読み取り側の `raw=1` と対称的に、`/agent/v1` で `/agent/v1/write/uploads` によるチャンク生バイナリアップロードセッションに対応しました（既定で 1 チャンク最大 `16 MiB`・1 ファイル最大 `1 GiB`）。`application/octet-stream` の生バイト転送により Base64 膨張と一括メモリ保持を解消し、書込済み `offset` の照会と断点再開、ファイル全体の SHA-256 を返すアトミック置換（作成時または確定時に `expected_sha256` を指定した場合のみ照合）をサポートします（中断やハッシュ不一致時は既存ファイルを一切変更しません）。
   - OS ハンドル一時保存とライフサイクル回収：`core/handle/{mod,windows,unix}.rs`・`core/raw_uploads.rs`・`core/api.rs`・`service.rs` でクロスプラットフォーム `StagedWrite` を実装（検証済みディレクトリハンドルを保持して排他一時ファイルへ書き込み、アトミック置換前後にディレクトリと対象ファイルの同一性を再検証、`if_version` 条件付き書込に対応、Linux `renameat2(RENAME_NOREPLACE)` / macOS `renameatx_np(RENAME_EXCL)` と非対応マウント時の検証付きフォールバックを併用）。同時 4 セッション・ステージング総枠 `2 GiB`・30 分アイドル自動回収で制限し、トークンのローテーション／無効化／取り消し、フォルダー書込権限の縮小、接続一時停止、自動更新待機や終了時に未確定一時ファイルを即時回収するとともに、`GET /agent/v1/roots` の `write_capabilities` と 4 言語 `agent-setup.ts` 接続案内を更新しました。
@@ -33,7 +35,6 @@
   - `core/api.rs` の起票・返信デシリアライズを権限検証の後ろへ移し、上限 16 件のマスク済み診断（欠落・型／配列添字・列挙値・重複エイリアス・`<redacted>` 未知キー）とコンパイル時スキーマ同期ガードを実装；4 言語の `agent-setup.ts` に `/roots` 要約項目と `POST /agent/v1/agent-tasks`・`/reply` の最小 JSON 例を追記。
 - **アシスタント助言フローの整理と Windows 管理下 Worktree 未コミット成果の反映改善**（[#78](https://github.com/Aenvo/MuseLink/issues/78)）：助言カードの誤解を招く選択肢ボタンを廃し「実行 Agent に確認を依頼」（`MAX_ADVICE_EVALS = 6`、差し戻し回数を消費しない）へ統一し、直接の承認・検収を妨げないようにしました。管理下 Worktree で完全性・機密／範囲外・ドリフト検査を通過した未コミット変更は、タスクブランチ限定でサーバー側ローカルコミット（自動 merge/push なし）を行いコミット／未コミット状態を表示します。
   - ユーザー確認駆動の管理下 CLI 自動続行上限を `MAX_AUTO_CONTINUES = 10` へ引き上げ、`dispatch_only` / `require_task_approval` がデスクトップとペアリング済み `/approval` の双方を許可することを明確化。
-
 - **`/agent/v1/exec` の承認待ち連携を改善：1 回の呼び出し待機、ポーリング指針の明示、承認待ち重複抑止を追加**：非終端の HTTP `202` 応答に `poll_url` と `next_action: "poll_until_terminal"` を含めて途中終了を防ぎ、1 回のリクエスト内で承認と実行完了を待てる任意の `wait_for_approval: true`（既定 `false` で後方互換を維持）を追加しました。同一トークンで承認待ち中の同一コマンドを再送した場合も既存の `job_id` と承認要求を自動再利用し、重複ポップアップを抑止します。
   - `core/exec_policy.rs`・`core/exec_runtime.rs`・`core/api.rs`・`service.rs` に `ExecRequest.wait_for_approval`、`ExecJobView.{poll_url,next_action}`、トークン単位の `AwaitingApproval` 重複抑止（`awaiting_approval_dedup` 監査・TTL 非延長）、共通のロック外待機 `wait_exec_job_view` を実装し、4 言語の `agent-setup.ts` ポーリング・ラッパー案内を更新しました。
 
