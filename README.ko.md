@@ -43,13 +43,13 @@ MuseLink는 계정 안전을 희생하지 않고 Muse의 능력을 확장합니�
 
 ## 주요 특징
 
-- **로컬 Agent 협업(Beta)**: Muse가 제어된 로컬 대기함과 루프백 전용 MCP를 통해 PC에 이미 설치된 코딩 Agent(Claude Code, Codex, Antigravity, Cursor, WorkBuddy, CodeBuddy, DeepSeek Harness 등)에 작업을 전달하며, 작업별 및 스페이스 정책 기반 실행 도구 지정과 다른 Agent의 오수령 방지를 지원합니다. 데스크톱/IDE Agent가 능동적으로 수락(또는 정상 종료 유계 「검증 중」 핸드셰이크를 갖춘 로컬 CLI 원클릭 실행)해 격리된 Git Worktree에서 작업하며, 스페이스별 협업 정책(기본 도구·수신/작업 공간/계획 검토 필수·이상 없을 때 자동 검수 fail-closed 게이트), 일괄 검수, 재시작 후에도 유지되는 `pending-results` / `result-ack` 결과 수령 확인, 대화형 DAG 의존성 캔버스와 연쇄 차단, 계획 검토·확인 질문, 진행 중 Agent 인계, 최대 10 MiB 이미지/파일 양방향 인계를 지원합니다. 완료 후에는 객관적 Diff와 Git 증거로 검토하며 역방향 인계는 사용자가 승인하기 전까지 Muse에 보이지 않습니다. Worker 신원은 클라이언트 자가 보고·미검증 상태이므로 검수는 독립 수집한 Git 증거를 기준으로 이루어집니다.
+- **로컬 Agent 협업(Beta)**: Muse가 제어된 로컬 대기함과 루프백 전용 MCP를 통해 PC에 이미 설치된 코딩 Agent(Claude Code, Codex, Antigravity, Cursor, WorkBuddy, CodeBuddy, DeepSeek Harness 등)에 작업을 전달하며, 작업/스페이스별 도구 지정, 외부 수령 전용 풀, 오수령 방지를 지원합니다. 데스크톱/IDE Agent가 능동적으로 수락(또는 통제된 대기열 알림 Hook으로 호출, 관리형 CLI는 정상 종료 「검증 중」 핸드셰이크와 함께 실행)해 격리된 Git Worktree에서 작업하며, 읽기 전용 사전검토 토큰 및 새 토큰 기본 수동 승인 잠금, 비차단 구조화 사전 의견(`advise`), 하위 작업 권한 상한, 관리형 CLI 최대 10회 유계 자동 이어받기, 자동 인계 초안 및 작업 트리/참조 드리프트 감지, 스페이스별 협업 정책(이상 없을 때 자동 검수 fail-closed 게이트), 일괄 검수, 재시작 복구형 `pending-results` / `result-ack` 수령 확인, DAG 의존성 캔버스와 연쇄 차단, 계획 검토·확인 질문, 진행 중 Agent 인계, 최대 10 MiB 이미지/파일 양방향 인계를 지원합니다. 알 수 없는 로컬 MCP 클라이언트는 명시적으로 공개할 때까지 숨겨지며, 검수는 독립 수집한 Git 증거를 기준으로 합니다.
 
 - **어디서나 원격 연결, 노출 범위로 선택**: 고정 공인 IP나 포트 포워딩 없이 세 가지 암호화 HTTPS 엔드포인트를 제공합니다——Tailscale Funnel(기본값, 공개 인터넷에서 접근 가능, 토큰 인증), Tailscale Serve(Tailnet 전용, 엔드포인트가 공개망에 노출되지 않음), 본인 도메인 기반 Cloudflare 네임드 터널(공개 인터넷에서 접근 가능, 토큰 인증). 엔드포인트를 공개 인터넷에 노출하고 싶지 않다면 Serve를 선택하세요. 두 Tailscale 방식은 실수로 서로 전환되지 않습니다: Serve 모드는 이미 켜진 공개 Funnel을 인수하지 않고, Funnel 모드는 기존 Serve 설정을 자동으로 공개로 승격하지 않습니다.
 - **멀티 디바이스 협업**: 집 데스크톱, 업무용 노트북, Mac, Linux 호스트에 동시에 배포할 수 있습니다. 각 컴퓨터는 고유한 기기 이름과 커넥터를 가지므로 기기 이름으로 대상을 정확히 지정해 기기 간 혼동을 방지할 수 있으며, 이름 변경 시 동기화 확인도 지원합니다.
 - **멀티 Muse 전용 토큰 및 폴더 트리 권한 범위**: 한 대의 호스트에서 여러 Muse를 위해 개별 토큰을 발급할 수 있으며(디스크에는 SHA-256 해시만 저장), 토큰별로 허용 작업과 승인된 폴더/하위 폴더 트리를 지정할 수 있습니다. 개별 활성화/교체/폐기, Muse 이름 자동 동기화, 그리고 로그 및 승인 대화상자에서 호출자 신원을 검증할 수 있는 AI 수정 불가 Muse 메모를 지원합니다.
-- **세밀한 파일 권한 제어 및 고속 전송**: 선택한 폴더 또는 로컬 고정 드라이브 단위로 권한을 부여하며, 자격 증명 및 시스템 경로 기본 보호, 경로 탈출 방지를 위한 OS 핸들 검증, 고속 인덱스 검색, 대용량 파일 청크 읽기, 원본 바이너리 스트리밍을 제공합니다.
-- **샌드박스 명령 실행·크로스 디바이스 원격 승인·대역 외 제로 트러스트 격리(Windows / Linux / macOS)**: 기본값은 비활성화이며, 활성화하면 쓰기 제한 샌드박스(Windows 작업 공간별 SID, Linux `bubblewrap` 우선 및 커널 Landlock LSM 자동 폴백, macOS 내장 Seatbelt / `sandbox-exec`)에서 프로젝트 명령을 실행하고, 대역 외로 완전 격리된 원격 승인 콘솔(`/approval`, 기본 404)을 켜 휴대폰이나 다른 PC 브라우저에서 실시간 승인, 독립 고위험 확인 PIN, 메모리 전용 단계별 시간 제한 자동 승인, L1 토큰 긴급 비활성화를 수행할 수 있습니다. Muse 토큰과 승인 세션은 엄격히 분리되어 AI가 프롬프트 인젝션을 당해도 스스로 승인하거나 허용 폴더를 확장할 수 없습니다.
+- **세밀한 파일 권한 제어 및 고속 전송**: 선택한 폴더 또는 로컬 고정 드라이브 단위로 권한을 부여하며, 자격 증명 및 시스템 경로 기본 보호, OS 핸들 검증, 고속 인덱스 검색, 대용량 파일 청크 읽기, `raw=1` 원본 바이너리 스트리밍, 그리고 대칭적인 청크 `raw` 바이너리 업로드(기본 파일당 `1 GiB`, `offset` 이어받기, 선택적 SHA-256 검증 및 원자적 저장)를 제공합니다.
+- **샌드박스 명령 실행·예약 자동 승인·크로스 디바이스 원격 승인(Windows / Linux / macOS)**: 기본값은 비활성화이며, 활성화하면 쓰기 제한 샌드박스(Windows 작업 공간별 SID, Linux `bubblewrap` 우선 및 커널 Landlock LSM 자동 폴백, macOS 내장 Seatbelt / `sandbox-exec`)에서 프로젝트 명령을 실행하고 알람형 예약 자동 승인 창(OS 자격 증명 보호 HMAC 서명 규칙, 실행 중 창 메모리 전용·재시작 후 미소급·시작 5분 전 조용한 알림)을 지원합니다. 대역 외 격리된 `/approval`(기본 404)에서 휴대폰이나 다른 PC로 계획 검토·최종 검수 승인, 독립 PIN 명령 승인, 예약 PIN 없는 건너뛰기/일시 중지, L1 긴급 토큰 비활성화를 수행할 수 있으며 **연결** 페이지에서 Tailscale 읽기 전용 메시 자가 점검도 제공합니다.
 - **4개 언어 네이티브 지원 (简体中文 · English · 日本語 · 한국어)**: 데스크톱 앱, 크로스 디바이스 원격 승인 콘솔, 트레이·시스템 알림, 문서 모두 4개 언어를 기본 지원합니다. 첫 실행 시 시스템 언어를 자동 감지하며(그 외 환경은 영어 기본), 설정에서 언제든 전환할 수 있으며 커뮤니티가 유지 관리하는 스페인어 README도 함께 제공합니다.
 
 ## 화면 미리보기
@@ -59,37 +59,37 @@ MuseLink는 계정 안전을 희생하지 않고 Muse의 능력을 확장합니�
 <table>
   <tr>
     <td width="33%" align="center">
-      <a href="assets/readme/ko/collab-canvas.png"><img src="assets/readme/ko/collab-canvas.png" alt="협업 페이지의 대화형 DAG 의존성 캔버스와 너비 조절 가능한 상세 드로어. 의존 관계, Git Diff 검토 및 역방향 인계 표시"></a><br>
-      <sub>협업 캔버스 · DAG 의존성, 객관적 Diff 및 역방향 인계</sub>
+      <a href="assets/readme/ko/collab-canvas.png"><img src="assets/readme/ko/collab-canvas.png" alt="협업 페이지의 DAG 의존성 캔버스와 상세 드로어. 의존 관계, 라운드 인식 사전검토 의견 카드 및 객관적 Git Diff 검토 표시"></a><br>
+      <sub>협업 캔버스 · DAG 의존성, 사전 의견 및 Diff</sub>
     </td>
     <td width="33%" align="center">
-      <a href="assets/readme/ko/connect-agent.png"><img src="assets/readme/ko/connect-agent.png" alt="Agent 연결 페이지. 루프백 전용 로컬 MCP 스위치, 연결된 Agent 목록 및 원클릭 설정 표시"></a><br>
-      <sub>Agent 연결 · 루프백 MCP 및 원클릭 설정</sub>
+      <a href="assets/readme/ko/connect-agent.png"><img src="assets/readme/ko/connect-agent.png" alt="Agent 연결 페이지. 루프백 전용 MCP, 연결된 Agent, 선택 공개 및 통제된 대기열 알림 Hook 표시"></a><br>
+      <sub>Agent 연결 · MCP, 선택 공개 및 대기열 알림</sub>
     </td>
     <td width="33%" align="center">
-      <a href="assets/readme/ko/setup-guide.png"><img src="assets/readme/ko/setup-guide.png" alt="노출 범위에 따라 선택하는 연결 페이지. Tailscale Serve 사설망 모드와 다중 Muse 토큰 관리 표시"></a><br>
-      <sub>연결 방식 · Tailnet 전용 Serve / Funnel 및 멀티 토큰</sub>
+      <a href="assets/readme/ko/setup-guide.png"><img src="assets/readme/ko/setup-guide.png" alt="연결 페이지. 노출 범위별 엔드포인트, Tailscale 읽기 전용 메시 점검 및 멀티 Muse 토큰 관리 표시"></a><br>
+      <sub>연결 방식 · 노출 범위, 읽기 전용 점검 및 토큰</sub>
     </td>
   </tr>
   <tr>
     <td width="33%" align="center">
-      <a href="assets/readme/ko/token-editor.png"><img src="assets/readme/ko/token-editor.png" alt="협업 스위치, 작업 범위 스위치 및 폴더 트리 체크박스가 표시된 Muse 토큰 편집 모달"></a><br>
-      <sub>권한 범위 지정 · 협업, 작업 및 폴더 트리</sub>
+      <a href="assets/readme/ko/token-editor.png"><img src="assets/readme/ko/token-editor.png" alt="Muse 토큰 편집 모달. 2×3 권한 그리드, 승인 및 검수 확인 잠금 및 폴더 트리 범위 표시"></a><br>
+      <sub>권한 범위 지정 · 2×3 그리드, 확인 잠금 및 트리</sub>
     </td>
     <td width="33%" align="center">
-      <a href="assets/readme/ko/file-access.png"><img src="assets/readme/ko/file-access.png" alt="권한 페이지의 폴더 권한, 명령 샌드박스 및 크로스 디바이스 원격 승인 설정 표시"></a><br>
-      <sub>권한 및 크로스 디바이스 · 샌드박스, 라우팅 및 PIN</sub>
+      <a href="assets/readme/ko/file-access.png"><img src="assets/readme/ko/file-access.png" alt="권한 페이지. 폴더 권한, 쓰기 제한 명령 샌드박스 및 예약 자동 승인 규칙 목록 표시"></a><br>
+      <sub>권한 및 예약 · 샌드박스와 반복 예약 규칙</sub>
     </td>
     <td width="33%" align="center">
-      <a href="assets/readme/ko/timed-grant-dialog.png"><img src="assets/readme/ko/timed-grant-dialog.png" alt="단계별 시간 제한 자동 승인 확인 모달. 여러 Muse 토큰 다중 선택, 샌드박스 자동/전체 허용 전환, 일수 지정 및 구조화된 위험 안내 표시"></a><br>
-      <sub>시간 제한 자동 승인 · 다중 Muse 선택 및 단계별 위험 확인</sub>
+      <a href="assets/readme/ko/timed-grant-dialog.png"><img src="assets/readme/ko/timed-grant-dialog.png" alt="새 예약 자동 승인 모달. 빠른 템플릿, 여러 Muse 샌드박스 선택, 단계별 전환 및 시작/종료 시간 창 표시"></a><br>
+      <sub>예약 자동 승인 · 템플릿 및 단계별 시간 창</sub>
     </td>
   </tr>
 </table>
 
 ### 크로스 디바이스 원격 승인 콘솔(독립 웹 페이지)
 
-휴대폰이나 다른 PC에 별도 앱을 설치할 필요 없이 브라우저로 대상 PC의 `/approval` 주소를 열고 3분 일회용 페어링 코드로 연결하면 협업 작업, 역방향 인계 및 명령의 실시간 승인, 시간 제한 자동 승인, L1 긴급 비활성화를 바로 사용할 수 있습니다(원격 명령 실행이 꺼져 있어도 단독 활성화 가능).
+휴대폰이나 다른 PC에 별도 앱을 설치할 필요 없이 브라우저로 대상 PC의 `/approval` 주소를 열고 3분 일회용 페어링 코드로 연결하면 협업 작업, **계획 검토 및 최종 검수**, 명령의 실시간 승인, **예약 PIN 없는 건너뛰기/일시 중지**, L1 긴급 비활성화를 바로 사용할 수 있습니다(원격 명령 실행이 꺼져 있어도 단독 활성화 가능).
 
 <table>
   <tr>
@@ -98,25 +98,25 @@ MuseLink는 계정 안전을 희생하지 않고 Muse의 능력을 확장합니�
       <sub>페어링 로그인 · 3분 일회용 코드 및 대역 외 격리 안내</sub>
     </td>
     <td width="50%" align="center">
-      <a href="assets/readme/ko/web-approval-console.png"><img src="assets/readme/ko/web-approval-console.png" alt="대기 중인 협업 작업 및 고위험 명령 PIN 확인, 자동 실행 스위치, L1 토큰 긴급 비활성화 및 페이지네이션 기록이 표시된 원격 승인 콘솔"></a><br>
-      <sub>실시간 승인 콘솔 · PIN 잠금, L1 긴급 중지 및 페이지네이션 기록</sub>
+      <a href="assets/readme/ko/web-approval-console.png"><img src="assets/readme/ko/web-approval-console.png" alt="계획/검수 검토 카드, 고위험 명령 PIN 확인, 예약 PIN 없는 건너뛰기·일시 중지 및 L1 긴급 중지가 표시된 원격 승인 콘솔"></a><br>
+      <sub>실시간 승인 콘솔 · 계획/검수, PIN 및 예약 중지</sub>
     </td>
   </tr>
 </table>
 
-위 스크린샷은 모두 MuseLink `v0.7.0` 화면에서 가상의 기기 이름, 폴더, 주소, 토큰, 작업 및 활동 통계를 사용해 촬영했으며 실제 환경 정보는 포함되지 않았습니다.
+위 스크린샷은 모두 MuseLink `v0.8.0` 화면에서 가상의 기기 이름, 폴더, 주소, 토큰, 작업 및 활동 통계를 사용해 촬영했으며 실제 환경 정보는 포함되지 않았습니다.
 
 ## 주요 기능
 
 | 기능 | 설명 |
 | --- | --- |
-| 로컬 Agent 협업(Beta) | `127.0.0.1` 전용 로컬 MCP와 제어된 대기함을 통해 Muse가 로컬 Claude Code, Codex, Antigravity, Cursor, WorkBuddy, CodeBuddy, DeepSeek Harness 등에 비동기 작업을 전달합니다(도구별·스페이스별 대상 지정 및 오수령 방지 지원). 작업 공간 및 스페이스별 협업 정책(이상 없을 때 자동 검수·일괄 검수 포함), 재시작 복구형 결과 수령 확인, 연쇄 차단 기능의 DAG 의존성 캔버스, 관리형 Git Worktree 격리 및 객관적 Diff 검토, 계획 승인·확인 질문, 진행 중 Agent 인계, ≤10 MiB 이미지/파일 양방향 인계, 로컬 CLI 실행(정상 종료 검증 핸드셰이크 포함) 및 병합 충돌 가이드를 제공합니다. |
-| 원격 보안 연결 | 고정 공인 IP나 포트 포워딩 없이 기본 Tailscale Funnel을 사용하며, Tailscale Serve(Tailnet 전용, 외부 비공개)와 본인 도메인의 Cloudflare 네임드 터널도 지원하여 암호화된 Muse 연결을 제공합니다. |
+| 로컬 Agent 협업(Beta) | `127.0.0.1` 전용 로컬 MCP와 제어된 대기함을 통해 Muse가 로컬 Claude Code, Codex, Antigravity, Cursor, WorkBuddy, CodeBuddy, DeepSeek Harness 등에 비동기 작업을 전달합니다(도구/스페이스 지정, 외부 수령 전용 풀, 통제된 대기열 알림 Hook 및 오수령 방지 지원). 읽기 전용 사전 의견(`advise`), 하위 작업 권한 상한, 스페이스별 협업 정책(이상 없을 때 자동 검수·일괄 검수 포함), 재시작 복구형 결과 수령 확인, 자동 인계 초안 및 드리프트 감지, DAG 의존성 캔버스와 연쇄 차단, 관리형 Git Worktree 격리 및 객관적 Diff 검토, 계획 승인·확인 질문, 진행 중 Agent 인계, ≤10 MiB 이미지/파일 양방향 인계, 관리형 CLI 유계 자동 이어받기(정상 종료 검증 핸드셰이크 포함) 및 병합 충돌 가이드를 제공합니다. |
+| 원격 보안 연결 | 고정 공인 IP나 포트 포워딩 없이 기본 Tailscale Funnel을 사용하며, Tailscale Serve(Tailnet 전용, 외부 비공개), 본인 도메인의 Cloudflare 네임드 터널 및 읽기 전용 Tailscale 메시 자가 점검 대화 상자를 지원합니다. |
 | 멀티 디바이스 협업 | 여러 대의 Windows, Linux, macOS 컴퓨터를 동시에 연결할 수 있습니다. 각 기기마다 고유한 이름, 커넥터, 전용 토큰을 부여해 Muse에서 기기 이름으로 정확히 지정할 수 있으며, 온라인 이름 변경 및 확인 동기화를 지원합니다. |
 | 파일 권한 | 선택한 폴더와 그 하위 폴더 또는 로컬 고정 드라이브를 승인 범위로 지정할 수 있으며, 자격 증명과 민감한 시스템 경로를 기본으로 보호합니다. |
 | 원격 파일 도구 | Muse가 파일 이름으로 빠르게 검색하고 폴더 목록 조회, 파일 읽기·쓰기, 폴더 생성을 수행할 수 있으며, 대용량 파일 청크 읽기·`raw=1` 원본 바이너리 스트리밍 읽기와 대칭되는 청크 `raw` 바이너리 업로드(`offset` 이어받기 및 선택적 전체 파일 SHA-256 검증과 원자적 저장)를 지원합니다. |
-| 제어된 명령 실행 | 기본값은 비활성화입니다. 활성화하면 Windows / Linux / macOS 쓰기 제한 샌드박스와 3단계 승인 아래에서 개발 도구 및 제어된 셸(Windows: PowerShell/cmd, Linux: sh/bash, macOS: zsh/bash/sh)을 원격 실행할 수 있으며, 크로스 디바이스 원격 승인 콘솔과 단계별 시간 제한 자동 승인도 선택할 수 있습니다. |
-| 전용 토큰 | **연결**에서 여러 Muse를 위한 개별 토큰을 발급할 수 있으며(SHA-256 해시만 저장, 평문은 1회만 표시), 토큰별 작업과 폴더 범위를 제한하고 맞춤형 설정 안내 복사, 개별 활성화/교체/폐기, Muse 이름 자동 동기화, 토큰 자동 마스킹 기반 호출자 감사를 지원합니다. |
+| 제어된 명령 실행 | 기본값은 비활성화입니다. 활성화하면 Windows / Linux / macOS 쓰기 제한 샌드박스와 3단계 승인 아래에서 개발 도구 및 제어된 셸(Windows: PowerShell/cmd, Linux: sh/bash, macOS: zsh/bash/sh)을 원격 실행할 수 있으며, 알람형 예약 자동 승인, 단계별 시간 제한 자동 승인 및 계획/검수 승인과 예약 PIN 없는 중지를 지원하는 원격 승인 콘솔을 제공합니다. |
+| 전용 토큰 | **연결**에서 여러 Muse를 위한 개별 토큰을 발급할 수 있으며(SHA-256 해시만 저장, 평문은 1회만 표시), 토큰별 작업과 폴더 범위를 제한(읽기 전용 협업 모드 및 새 토큰 기본 수동 승인 잠금 포함), 맞춤형 설정 안내 복사, 개별 활성화/교체/폐기, Muse 이름 자동 동기화, 토큰 자동 마스킹 기반 호출자 감사를 지원합니다. |
 | 데스크톱 제어 | 접근 로그와 런타임 로그를 합친 기본 **모든 유형** 타임라인에서 시간 범위, 결과, 유형(모든 유형 / 파일 작업 / 명령 실행 / 승인 기록 / 접근 로그 / 런타임 로그), 키워드로 필터링하고 연속 상태 확인 로그를 기본 접기할 수 있으며, **설정 → 데이터**에서 디스크 사용량 확인, 로그 삭제·내보내기(`JSONL`/`CSV`), 로컬 파일 인덱스 관리를 수행할 수 있습니다. 백그라운드 자동 업데이트 확인, Windows / macOS / Linux 네이티브 데스크톱 새 버전 알림(설정에서 전환 가능), 트레이 메뉴의 새 버전 바로가기, 동기화된 앱 내 변경 로그/릴리스 노트 모달, 시작 시 백그라운드 자동 실행, 닫기 시 시스템 트레이로 최소화 설정, 종료 시 하위 프로세스 깔끔한 정리, 그리고 简体中文 / English / 日本語 / 한국어 UI를 지원합니다. |
 
 ## 다운로드 및 설치
@@ -206,7 +206,19 @@ MuseLink는 계정 안전을 희생하지 않고 Muse의 능력을 확장합니�
 
 ### 원격 명령 실행을 끈 상태에서도 휴대폰으로 협업 작업만 원격 승인할 수 있나요?
 
-네. 크로스 디바이스 원격 승인 콘솔(`/approval`)은 원격 명령 실행 스위치와 분리되어 있습니다. 원격 셸 명령은 완전히 꺼 둔 채 **권한**에서 `/approval`만 켜고 휴대폰이나 다른 PC 브라우저에서 Muse 협업 작업과 역방향 인계를 실시간으로 승인할 수 있습니다(자세한 내용은 [권한 및 연결 경계](#권한-및-연결-경계) 참고).
+네. 크로스 디바이스 원격 승인 콘솔(`/approval`)은 원격 명령 실행 스위치와 분리되어 있습니다. 원격 셸 명령은 완전히 꺼 둔 채 **권한**에서 `/approval`만 켜고 휴대폰이나 다른 PC 브라우저에서 Muse 협업 작업, 계획 검토, 최종 검수 및 역방향 인계를 실시간으로 승인할 수 있습니다(자세한 내용은 [권한 및 연결 경계](#권한-및-연결-경계) 참고).
+
+### 다른 Muse가 계획과 Diff를 사전 검토만 하고 승인이나 파일 수정은 못 하게 할 수 있나요?
+
+네. **연결**에서 해당 Muse의 **쓰기 및 폴더 생성**을 끄고 **Agent 협업**만 켜면 쓰기 권한이 없는 읽기 전용 사전검토 모드가 되며, 승인된 범위의 작업에 대해 `advise`로 구조화된 참고 의견만 남길 수 있습니다(작업 상태 변경 불가). 또한 새로 만든 쓰기 가능 협업 토큰도 기본적으로 계획 승인과 최종 검수를 데스크톱이나 `/approval`에서 사람이 직접 확인합니다(자세한 내용은 [권한 및 연결 경계](#권한-및-연결-경계) 참고).
+
+### 새벽 배치 명령을 예약 실행하면서 자동 승인을 계속 켜 두지 않으려면 어떻게 하나요?
+
+**권한 → 예약 자동 승인**에서 시작·종료 시각이 지정된 알람형 창을 만들 수 있습니다. 샌드박스 단계는 다중 토큰과 최대 24시간 반복 창을 지원하며, 전체 허용 단계는 단일 창 ≤12시간, 임의의 24시간 내 ≥12시간 공백 및 장기 미사용 자동 일시 중지가 적용됩니다. 활성 창은 메모리에만 존재하며 재시작·일시 중지 중 놓친 창은 소급 실행되지 않고, 시작 5분 전 조용한 알림을 표시하며 `/approval`에서 PIN 없이 건너뛰기/일시 중지/중지할 수 있습니다(자세한 내용은 [권한 및 연결 경계](#권한-및-연결-경계) 참고).
+
+### Cursor, DeepSeek Harness, WorkBuddy 같은 외부 IDE/데스크톱 Agent가 작업을 자동 수령하게 하려면?
+
+작업 스페이스의 실행 정책을 **외부 수령만 대기(CLI 자동 실행 안 함)**로 설정하고, 필요 시 **Agent 연결**에서 기본 꺼짐·데스크톱 전용 **대기열 알림(Hook)**을 켜세요. 승인된 작업이 대기열에 들어가면 엄격한 루프백 Webhook(`http://127.0.0.1:<port>` / `http://[::1]:<port>`) 또는 셸 없는 고정 인수 로컬 프로그램으로 마스킹된 메타데이터만 전송해 외부 도구를 깨울 수 있으며, 고위험 승인 단계에서는 실행되지 않습니다(자세한 내용은 [권한 및 연결 경계](#권한-및-연결-경계) 참고).
 
 ### 고정 공인 IP나 공유기 포트 포워딩이 필요한가요?
 

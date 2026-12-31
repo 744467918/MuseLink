@@ -43,13 +43,13 @@ MuseLink extends Muse's reach without putting your account at stake: everything 
 
 ## Key highlights
 
-- **Local Agent Collaboration (Beta)**: Muse dispatches structured tasks through a controlled local inbox and loopback-only MCP to the coding Agents already on your machine (Claude Code, Codex, Antigravity, Cursor, WorkBuddy, CodeBuddy, DeepSeek Harness, and more), with per-task and per-space Agent targeting and anti-misclaim protection. Desktop/IDE Agents claim tasks (or launch via one-click local CLI with a bounded normal-exit `verifying` handshake) and execute inside isolated Git worktrees with space-level collaboration policies (default worker, inbox/workspace/plan-review rules, and fail-closed clean auto-accept), batch acceptance, restart-safe `pending-results` / `result-ack` receipt tracking, an interactive DAG dependency canvas, cascade circuit-breaking, plan review & clarification replies, mid-task Agent handoff, and up to 10 MiB bidirectional image/file handoffs. Results return with objective diffs and Git evidence for review, and reverse handoffs remain strictly invisible to Muse until you approve. Worker identity is self-reported and unverified, so reviews rely on independently collected Git evidence.
+- **Local Agent Collaboration (Beta)**: Muse dispatches structured tasks through a controlled local inbox and loopback-only MCP to the coding Agents already on your machine (Claude Code, Codex, Antigravity, Cursor, WorkBuddy, CodeBuddy, DeepSeek Harness, and more), with per-task/per-space targeting, claim-only task pools, and anti-misclaim protection. Desktop/IDE Agents claim tasks (optionally awakened by controlled local enqueue hooks, or launched via managed local CLI with a bounded normal-exit `verifying` handshake) and execute inside isolated Git worktrees. Includes read-only pre-review tokens with human-approval-by-default locks on new writable tokens, non-blocking structured pre-review advice (`advise`), subtask privilege caps, bounded auto-continuation (up to 10 rounds), auto-drafted handoffs and drift/stale-reference detection, space-level collaboration policies (with fail-closed clean auto-accept), batch acceptance, restart-safe `pending-results` / `result-ack` receipt tracking, an interactive DAG dependency canvas, cascade circuit-breaking, plan review & clarification replies, mid-task Agent handoff, and up to 10 MiB bidirectional image/file handoffs. Unknown local MCP clients stay hidden until explicitly shared. Results return with objective diffs and Git evidence for review, and reverse handoffs remain strictly invisible to Muse until you approve. Worker identity is self-reported and unverified, so reviews rely on independently collected Git evidence.
 
 - **Remote access from anywhere, choose by exposure**: No static public IP or port forwarding needed—three encrypted HTTPS endpoints: Tailscale Funnel (default; publicly reachable, token-authenticated), Tailscale Serve (Tailnet-only; the endpoint never leaves your tailnet), or a Cloudflare named tunnel on your own domain (publicly reachable, token-authenticated). If you don't want the endpoint exposed to the public internet, choose Serve. The two Tailscale modes never cross over by accident: Serve mode refuses to take over an active public Funnel, and Funnel mode refuses to auto-upgrade an existing Serve mapping to public.
 - **Multi-device orchestration**: Deploy on your home desktop, work laptop, Mac, and Linux hosts at the same time. Each computer gets its own device name and connector so you can target a specific device by name without cross-device mix-ups, with synced rename confirmation.
 - **Multi-Muse tokens & folder-tree scoping**: Issue separate tokens for multiple Muses on one host (stored on disk as SHA-256 hashes only), scope per-token operations and authorized folder/subfolder trees, toggle/rotate/revoke individually, sync Muse names automatically, and verify caller identity with AI-immutable Muse notes in logs and approvals.
-- **Scoped file access & fast transfer**: Authorize selected folders or local fixed drives with built-in credential and system-path protection, OS handle verification against path escape, fast indexed search, chunked large-file reads, and raw binary streaming.
-- **Sandboxed commands, cross-device remote approval & out-of-band isolation (Windows / Linux / macOS)**: Off by default; when enabled, Muse runs project commands inside a write-restricted sandbox (per-workspace SID on Windows; `bubblewrap` with automatic kernel Landlock LSM fallback on Linux; built-in Seatbelt / `sandbox-exec` on macOS) and you can optionally enable an out-of-band Remote Approval Console (`/approval`, 404 by default) from another computer or phone browser with an independent high-risk PIN, memory-only tiered timed auto-approve, and L1 emergency token disable—Muse tokens and approval sessions are strictly isolated so even a prompt-injected AI cannot self-approve or expand authorized folders.
+- **Scoped file access & fast transfer**: Authorize selected folders or local fixed drives with built-in credential and system-path protection, OS handle verification against path escape, fast indexed search, chunked large-file reads, `raw=1` binary streaming, and symmetric chunked `raw` binary uploads (default `1 GiB` per file, `offset` resume, optional whole-file SHA-256 verification, and atomic handle commit).
+- **Sandboxed commands, scheduled windows & cross-device remote approval (Windows / Linux / macOS)**: Off by default; when enabled, Muse runs project commands inside a write-restricted sandbox (per-workspace SID on Windows; `bubblewrap` with automatic kernel Landlock LSM fallback on Linux; built-in Seatbelt / `sandbox-exec` on macOS) and supports alarm-style scheduled auto-approve windows (OS-protected HMAC-signed schedules, memory-only active windows, no backfill after restarts, and a quiet 5-minute alert bar). The optional out-of-band Remote Approval Console (`/approval`, 404 by default) lets you approve collaboration plans and final acceptances, approve commands with an independent PIN, skip/pause scheduled rules PIN-free, or trigger L1 emergency token disable from any phone or browser—plus a read-only Tailscale mesh self-check dialog on **Connection**.
 - **Native 4-language experience (简体中文 · English · 日本語 · 한국어)**: The desktop app, cross-device Remote Approval Console, tray & native notifications, and documentation are all natively localized; first launch automatically matches your system locale (defaulting to English otherwise) and can be switched anytime in Settings, plus a community-maintained Spanish README.
 
 ## App preview
@@ -59,37 +59,37 @@ The redesigned left-rail workbench unifies **Overview**, **Collab**, **Connectio
 <table>
   <tr>
     <td width="33%" align="center">
-      <a href="assets/readme/en/collab-canvas.png"><img src="assets/readme/en/collab-canvas.png" alt="Interactive DAG dependency canvas with resizable inspector drawer showing task links, Git diff review, and reverse handoff"></a><br>
-      <sub>Collab canvas · DAG dependencies, objective diffs &amp; handoffs</sub>
+      <a href="assets/readme/en/collab-canvas.png"><img src="assets/readme/en/collab-canvas.png" alt="Interactive DAG dependency canvas with inspector drawer showing task links, round-aware pre-review advice, and objective Git diff review"></a><br>
+      <sub>Collab canvas · DAG dependencies, pre-review advice &amp; diffs</sub>
     </td>
     <td width="33%" align="center">
-      <a href="assets/readme/en/connect-agent.png"><img src="assets/readme/en/connect-agent.png" alt="Connect Agent page showing loopback-only local MCP toggle, connected Agents, and one-click setup snippets"></a><br>
-      <sub>Connect Agent · Loopback MCP &amp; one-click setup</sub>
+      <a href="assets/readme/en/connect-agent.png"><img src="assets/readme/en/connect-agent.png" alt="Connect Agent page showing loopback-only local MCP, connected Agents, opt-in client sharing, and controlled enqueue hooks"></a><br>
+      <sub>Connect Agent · Loopback MCP, sharing &amp; enqueue hooks</sub>
     </td>
     <td width="33%" align="center">
-      <a href="assets/readme/en/setup-guide.png"><img src="assets/readme/en/setup-guide.png" alt="Connection page choosing endpoints by exposure with Tailscale Serve Tailnet-only mode and multi-Muse tokens"></a><br>
-      <sub>Connection mode · Tailnet-only Serve / Funnel &amp; tokens</sub>
+      <a href="assets/readme/en/setup-guide.png"><img src="assets/readme/en/setup-guide.png" alt="Connection page choosing endpoints by exposure with Tailscale read-only mesh audit and multi-Muse tokens"></a><br>
+      <sub>Connection mode · Exposure, mesh audit &amp; multi-Muse tokens</sub>
     </td>
   </tr>
   <tr>
     <td width="33%" align="center">
-      <a href="assets/readme/en/token-editor.png"><img src="assets/readme/en/token-editor.png" alt="Edit Muse token modal showing collaboration toggle, scoped operation switches, and folder-tree checkboxes"></a><br>
-      <sub>Scoped permissions · Collaboration, operations &amp; folder tree</sub>
+      <a href="assets/readme/en/token-editor.png"><img src="assets/readme/en/token-editor.png" alt="Edit Muse token modal showing the 2x3 permission grid, approval-and-acceptance confirmation lock, and folder-tree scope"></a><br>
+      <sub>Scoped permissions · 2×3 grid, decision lock &amp; folder tree</sub>
     </td>
     <td width="33%" align="center">
-      <a href="assets/readme/en/file-access.png"><img src="assets/readme/en/file-access.png" alt="Permissions page showing folder authorization, native command sandbox, and cross-device remote approval settings"></a><br>
-      <sub>Permissions &amp; cross-device · Sandbox, routing &amp; PIN</sub>
+      <a href="assets/readme/en/file-access.png"><img src="assets/readme/en/file-access.png" alt="Permissions page showing authorized folders, write-restricted command sandbox, and scheduled auto-approve rules"></a><br>
+      <sub>Permissions &amp; schedules · Sandbox &amp; recurring rules</sub>
     </td>
     <td width="33%" align="center">
-      <a href="assets/readme/en/timed-grant-dialog.png"><img src="assets/readme/en/timed-grant-dialog.png" alt="Tiered timed auto-approve confirmation modal showing multi-Muse token selection, Sandbox Auto vs. Full Access tiers, custom days, and structured risk breakdown"></a><br>
-      <sub>Timed auto-approve · Multi-Muse &amp; tiered risk</sub>
+      <a href="assets/readme/en/timed-grant-dialog.png"><img src="assets/readme/en/timed-grant-dialog.png" alt="New scheduled grant modal showing quick templates, multi-Muse sandbox selection, Sandbox vs. Full tiers, and start/end time windows"></a><br>
+      <sub>Scheduled grants · Templates &amp; tiered time windows</sub>
     </td>
   </tr>
 </table>
 
 ### Cross-Device Remote Approval Console (Web)
 
-No client app is needed on your phone or second computer—open the target host's `/approval` URL in any browser and pair with a 3-minute one-time code to approve collaboration tasks, reverse handoffs, and commands in real time, manage timed auto-approve, or trigger L1 emergency token disable (available even when remote command execution stays off):
+No client app is needed on your phone or second computer—open the target host's `/approval` URL in any browser and pair with a 3-minute one-time code to approve collaboration tasks, **plans and final acceptances**, and commands in real time, **skip or pause scheduled rules PIN-free**, or trigger L1 emergency token disable (available even when remote command execution stays off):
 
 <table>
   <tr>
@@ -98,25 +98,25 @@ No client app is needed on your phone or second computer—open the target host'
       <sub>Pairing login · 3-min one-time code &amp; out-of-band notice</sub>
     </td>
     <td width="50%" align="center">
-      <a href="assets/readme/en/web-approval-console.png"><img src="assets/readme/en/web-approval-console.png" alt="Remote Approval Console live view showing pending tasks and high-risk commands with PIN verification, timed auto-approve toggle, L1 emergency token disable, and paginated recent executions"></a><br>
-      <sub>Live console · Real-time approval, PIN, L1 kill switch &amp; pagination</sub>
+      <a href="assets/readme/en/web-approval-console.png"><img src="assets/readme/en/web-approval-console.png" alt="Remote Approval Console live view showing pending plan/result reviews, command PIN verification, PIN-free schedule skip/pause, and L1 emergency token disable"></a><br>
+      <sub>Live console · Plan/review approval, PIN &amp; schedule stop</sub>
     </td>
   </tr>
 </table>
 
-All screenshots above are captured from MuseLink `v0.7.0` using synthetic demo device names, folders, URLs, tokens, tasks, and activity stats—no real environment data is included.
+All screenshots above are captured from MuseLink `v0.8.0` using synthetic demo device names, folders, URLs, tokens, tasks, and activity stats—no real environment data is included.
 
 ## Features
 
 | Feature | What it does |
 | --- | --- |
-| Local Agent collaboration (Beta) | Dispatch asynchronous tasks from Muse to local coding Agents (Claude Code, Codex, Antigravity, Cursor, WorkBuddy, CodeBuddy, DeepSeek Harness, etc., with per-tool/per-space targeting and anti-misclaim protection) via a `127.0.0.1`-only local MCP and controlled inbox, featuring task spaces with per-space collaboration policies (including fail-closed clean auto-accept and batch acceptance), restart-safe result receipt tracking, an interactive DAG canvas with cascade circuit-breaking, managed Git worktree isolation and objective diff review, plan review & clarification Q&A, mid-task Agent handoff, ≤10 MiB bidirectional image/file handoffs, optional local CLI execution (with normal-exit verifying handshake), and merge conflict guidance. |
-| Remote secure connection | No static public IP or port forwarding required—uses Tailscale Funnel by default, and also supports Tailscale Serve (Tailnet-only, not exposed publicly) and Cloudflare named tunnels on your own domain for encrypted Muse access. |
+| Local Agent collaboration (Beta) | Dispatch asynchronous tasks from Muse to local coding Agents (Claude Code, Codex, Antigravity, Cursor, WorkBuddy, CodeBuddy, DeepSeek Harness, etc., with per-tool/per-space targeting, claim-only pools, controlled local enqueue hooks, and anti-misclaim protection) via a `127.0.0.1`-only local MCP and controlled inbox, featuring read-only pre-review advice (`advise`), subtask privilege caps, task spaces with per-space policies (including fail-closed clean auto-accept and batch acceptance), restart-safe result receipt tracking, auto-drafted handoffs and drift/stale-reference detection, an interactive DAG canvas with cascade circuit-breaking, managed Git worktree isolation and objective diff review, plan review & clarification Q&A, mid-task Agent handoff, ≤10 MiB bidirectional image/file handoffs, bounded managed CLI auto-continuation (with normal-exit verifying handshake), and merge conflict guidance. |
+| Remote secure connection | No static public IP or port forwarding required—uses Tailscale Funnel by default, and also supports Tailscale Serve (Tailnet-only, not exposed publicly) and Cloudflare named tunnels on your own domain, plus a strictly read-only Tailscale mesh self-check dialog. |
 | Multi-device collaboration | Connect multiple Windows, Linux, and macOS computers at once; each device has its own name, connector, and dedicated token so you can address it by name in Muse without mix-ups, with online rename and confirmation sync. |
 | File permissions | Authorize selected folders and their subfolders, or choose from local fixed drives, with built-in protection for credentials and sensitive system paths. |
 | Remote file tools | Let Muse search rapidly by file name, list folders, read and write files, and create folders, with chunked large-file reads, `raw=1` raw binary streaming reads, and symmetric chunked `raw` binary upload sessions (`offset` resume and atomic commit with optional whole-file SHA-256 verification). |
-| Controlled command execution | Off by default; when enabled, lets Muse remotely run developer tools and controlled shells (`powershell`/`cmd` on Windows, `sh`/`bash` on Linux, `zsh`/`bash`/`sh` on macOS) inside authorized project subfolders under a Windows / Linux / macOS write-restricted sandbox, 3-tier approvals, and optional cross-device remote approval & tiered timed auto-approve. |
-| Dedicated tokens | Issue separate tokens for multiple Muses under **Connection** (stored as SHA-256 hashes only with one-time reveal), scope per-token operations and folders, copy tailored setup instructions, toggle/rotate/revoke individually, sync Muse names automatically, and audit caller sources with automatic token redaction. |
+| Controlled command execution | Off by default; when enabled, lets Muse remotely run developer tools and controlled shells (`powershell`/`cmd` on Windows, `sh`/`bash` on Linux, `zsh`/`bash`/`sh` on macOS) inside authorized project subfolders under a Windows / Linux / macOS write-restricted sandbox and 3-tier approvals, with alarm-style scheduled windows, tiered timed auto-approve, and a cross-device Remote Approval Console supporting plan/acceptance review and PIN-free schedule stop. |
+| Dedicated tokens | Issue separate tokens for multiple Muses under **Connection** (stored as SHA-256 hashes only with one-time reveal), scope per-token operations and folders (including read-only collaboration mode and human-approval-by-default locks on new writable tokens), copy tailored setup instructions, toggle/rotate/revoke individually, sync Muse names automatically, and audit caller sources with automatic token redaction. |
 | Desktop controls | Unified **All types** log timeline merging access and runtime events with filter types (All types / File operations / Command execution / Approvals / Access logs / Runtime logs), keyword search, and default folding of repeated `health 200` probes; inspect disk usage, clear or export logs (`JSONL`/`CSV`), and manage the local file index under **Settings → Data**; supports background silent update checks, native desktop update notifications on Windows / macOS / Linux (toggleable in Settings), a tray-menu shortcut to the update dialog, synced in-app changelog/release-notes modals, silent launch at startup, configurable minimize-to-tray on close, clean child-process teardown on exit, and 简体中文 / English / 日本語 / 한국어 UI. |
 
 ## Download and install
@@ -206,7 +206,19 @@ Not by default. For Git repositories, MuseLink creates an isolated managed Git w
 
 ### Can I approve collaboration tasks from my phone while keeping remote command execution off?
 
-Yes. The cross-device Remote Approval Console (`/approval`) is decoupled from remote command execution: you can leave remote shell commands completely off and enable `/approval` under **Permissions** solely to approve Muse collaboration tasks and reverse handoffs from a phone or another browser (see [Access and connection boundaries](#access-and-connection-boundaries)).
+Yes. The cross-device Remote Approval Console (`/approval`) is decoupled from remote command execution: you can leave remote shell commands completely off and enable `/approval` under **Permissions** solely to approve Muse collaboration tasks, plans, final acceptances, and reverse handoffs from a phone or another browser (see [Access and connection boundaries](#access-and-connection-boundaries)).
+
+### Can a second Muse pre-review plans and diffs without approving tasks or editing files?
+
+Yes. Disable **Write & create folders** while keeping **Agent collaboration** on under **Connection** to place that token in zero-write read-only collaboration mode—it can inspect authorized tasks and post structured pre-review advice (`advise`) without altering task status or approving decisions. Newly created writable collaboration tokens also default to requiring human confirmation for plan approval and final acceptance on desktop or `/approval` (see [Access and connection boundaries](#access-and-connection-boundaries)).
+
+### How can I schedule overnight batch commands without leaving auto-approve on permanently?
+
+Create alarm-style windows under **Permissions → Scheduled grants** with explicit start and end times. Sandbox-tier rules allow recurring <= 24h windows across multiple tokens, while Full-access rules enforce <= 12h per window, >= 12h quiet gaps in any sliding 24h window, and idle auto-pause. Active windows stay strictly in memory, missed windows during restarts or pauses are never backfilled, a quiet 5-minute alert bar appears beforehand, and you can skip, pause, or stop rules PIN-free from `/approval` (see [Access and connection boundaries](#access-and-connection-boundaries)).
+
+### How can external IDE or desktop Agents (Cursor, DeepSeek Harness, WorkBuddy) pick up tasks automatically?
+
+Set the task space's execution policy to **Claim-only (never auto-launch CLI)**, then optionally enable desktop-only **Local enqueue notifications (Hooks)** under **Connect Agent**. When an approved task enters the queue, MuseLink sends sanitized metadata over a strict loopback webhook (`http://127.0.0.1:<port>` / `http://[::1]:<port>`) or a shell-free fixed-arg local program to wake your external tool—never firing on high-risk approval gates (see [Access and connection boundaries](#access-and-connection-boundaries)).
 
 ### Do I need a static public IP or router port forwarding?
 

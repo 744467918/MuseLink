@@ -43,13 +43,13 @@ MuseLink amplía el alcance de Muse sin poner tu cuenta en juego: todo pasa por 
 
 ## Aspectos destacados
 
-- **Colaboración con agentes locales (beta)**: Muse asigna tareas estructuradas, a través de una bandeja de entrada local controlada y de un MCP que solo escucha en loopback, a los agentes de programación que ya tienes en tu equipo (Claude Code, Codex, Antigravity, Cursor, WorkBuddy, CodeBuddy, DeepSeek Harness y más), con asignación dirigida por tarea o por política de espacio y protección contra reclamaciones indebidas. Los agentes de escritorio o de IDE reclaman las tareas (o se lanzan mediante la CLI local con un clic y un apretón de manos acotado de verificación tras salida normal) y las ejecutan dentro de worktrees de Git aislados, con políticas de colaboración por espacio (herramienta por defecto, reglas de recepción/espacio de trabajo/revisión obligatoria de plan y aceptación automática limpia con fallo cerrado), aceptación por lotes, acuse de recibo recuperable tras reinicios (`pending-results` / `result-ack`), un lienzo interactivo de dependencias en forma de DAG, corte en cascada ante fallos, revisión del plan y respuestas de aclaración, traspaso entre agentes a mitad de tarea y entregas bidireccionales de imágenes y archivos de hasta 10 MiB. Los resultados regresan con diffs objetivos y evidencia de Git para su revisión, y los traspasos inversos permanecen estrictamente invisibles para Muse hasta que tú los apruebas. La identidad del trabajador es autodeclarada y no verificada, de modo que las revisiones se apoyan en la evidencia de Git recopilada de forma independiente.
+- **Colaboración con agentes locales (beta)**: Muse asigna tareas estructuradas, mediante una bandeja local controlada y un MCP solo en loopback, a los agentes de programación de tu equipo (Claude Code, Codex, Antigravity, Cursor, WorkBuddy, CodeBuddy, DeepSeek Harness y más), con asignación por tarea o espacio, grupos de solo reclamación y protección contra reclamaciones indebidas. Los agentes reclaman tareas (opcionalmente activados por hooks locales controlados o lanzados mediante CLI gestionada con verificación tras salida normal) dentro de worktrees de Git aislados. Incluye tokens de revisión previa de solo lectura y bloqueo de aprobación humana por defecto en nuevos tokens, opiniones estructuradas no bloqueantes (`advise`), límites de privilegios para subtareas, continuación automática acotada (hasta 10 rondas), borradores automáticos de traspaso y detección de cambios/referencias obsoletas, políticas por espacio (aceptación automática limpia con fallo cerrado), aceptación por lotes, acuse recuperable (`pending-results` / `result-ack`), lienzo interactivo en DAG, revisión del plan, traspaso entre agentes y entregas bidireccionales de hasta 10 MiB. Los clientes MCP locales desconocidos permanecen ocultos hasta compartirse explícitamente, y la revisión se apoya en evidencia de Git independiente.
 
 - **Acceso remoto desde cualquier lugar, a elegir según la exposición**: no necesitas una IP pública estática ni redirección de puertos en el router: hay tres puntos de conexión HTTPS cifrados: Tailscale Funnel (por defecto; alcanzable públicamente y autenticado con token), Tailscale Serve (solo dentro de la Tailnet; el punto de conexión nunca sale de tu tailnet) o un túnel con nombre de Cloudflare en tu propio dominio (alcanzable públicamente y autenticado con token). Si no quieres que el punto de conexión quede expuesto a la internet pública, elige Serve. Los dos modos de Tailscale nunca se cruzan por accidente: el modo Serve se niega a tomar un Funnel público activo y el modo Funnel se niega a convertir automáticamente una asignación Serve existente en pública.
 - **Orquestación de varios dispositivos**: despliega MuseLink al mismo tiempo en tu computadora de casa, tu portátil del trabajo, tu Mac y tus equipos Linux. Cada computadora recibe su propio nombre de dispositivo y su propio conector, de modo que puedes dirigirte a un dispositivo concreto por su nombre sin confusiones entre dispositivos, con confirmación sincronizada de los cambios de nombre.
 - **Tokens para varios Muse y alcance por árbol de carpetas**: emite tokens separados para varios Muse en un mismo equipo (en disco se guardan solo como hashes SHA-256), acota por token las operaciones y los árboles de carpetas y subcarpetas autorizadas, actívalos, rótalos o revócalos de forma individual, sincroniza automáticamente los nombres de Muse y verifica la identidad de quien llama con notas de Muse inmutables para la IA en los registros y en las aprobaciones.
-- **Acceso a archivos acotado y transferencia rápida**: autoriza carpetas seleccionadas o unidades fijas locales con protección integrada de credenciales y de rutas del sistema, verificación mediante descriptores del sistema operativo contra escapes de ruta, búsqueda indexada rápida, lectura de archivos grandes por fragmentos y transmisión binaria en bruto.
-- **Comandos en sandbox, aprobación remota entre dispositivos y aislamiento fuera de banda (Windows / Linux / macOS)**: desactivado por defecto; cuando se activa, Muse ejecuta comandos del proyecto dentro de un sandbox con escritura restringida (SID por espacio de trabajo en Windows; `bubblewrap` con reserva automática al LSM Landlock del kernel en Linux; Seatbelt / `sandbox-exec` integrados en macOS) y puedes activar opcionalmente una consola de aprobación remota fuera de banda (`/approval`, que devuelve 404 por defecto) desde otra computadora o desde el navegador del teléfono, con un PIN independiente de alto riesgo, aprobación automática temporizada por niveles y solo en memoria, y desactivación de emergencia de tokens de nivel L1: los tokens de Muse y las sesiones de aprobación están estrictamente aislados, de modo que ni siquiera una IA sometida a inyección de prompts puede aprobarse a sí misma ni ampliar las carpetas autorizadas.
+- **Acceso a archivos acotado y transferencia rápida**: autoriza carpetas seleccionadas o unidades fijas locales con protección integrada de credenciales y rutas del sistema, verificación mediante descriptores del sistema operativo, búsqueda indexada rápida, lectura por fragmentos, `raw=1` en bruto y subidas binarias simétricas por bloques `raw` (límite por defecto de `1 GiB` por archivo, reanudación por `offset`, verificación opcional SHA-256 y confirmación atómica).
+- **Comandos en sandbox, ventanas programadas y aprobación remota (Windows / Linux / macOS)**: desactivado por defecto; cuando se activa, Muse ejecuta comandos del proyecto en un sandbox con escritura restringida (SID por espacio en Windows; `bubblewrap` con reserva Landlock LSM en Linux; Seatbelt / `sandbox-exec` en macOS) y admite ventanas programadas estilo alarma (firmadas con HMAC protegido por el sistema, ventanas activas solo en memoria, sin ejecución atrasada tras reinicios y aviso discreto 5 minutos antes). La consola fuera de banda `/approval` (404 por defecto) permite aprobar planes y aceptaciones finales, aprobar comandos con PIN, omitir o pausar reglas sin PIN y desactivar tokens L1 desde cualquier móvil o navegador, junto con una auditoría de malla Tailscale de solo lectura.
 - **Experiencia nativa en 4 idiomas (简体中文 · English · 日本語 · 한국어)**: la aplicación de escritorio, la consola de aprobación remota entre dispositivos, las notificaciones de la bandeja y las nativas, y la documentación están localizadas de forma nativa; el primer inicio se ajusta automáticamente a la configuración regional de tu sistema (con inglés por defecto en caso contrario) y puede cambiarse en cualquier momento en Ajustes, además de contar con un README en español mantenido por la comunidad.
 
 ## Vista previa de la aplicación
@@ -59,64 +59,64 @@ El banco de trabajo rediseñado, con barra lateral izquierda, unifica **Overview
 <table>
   <tr>
     <td width="33%" align="center">
-      <a href="assets/readme/en/collab-canvas.png"><img src="assets/readme/en/collab-canvas.png" alt="Lienzo interactivo de dependencias en DAG con panel inspector redimensionable que muestra los enlaces entre tareas, la revisión de diffs de Git y el traspaso inverso"></a><br>
-      <sub>Lienzo Collab · Dependencias en DAG, diffs objetivos y traspasos</sub>
+      <a href="assets/readme/en/collab-canvas.png"><img src="assets/readme/en/collab-canvas.png" alt="Lienzo interactivo de dependencias en DAG con panel inspector que muestra enlaces entre tareas, opinión previa por ronda y revisión objetiva de diffs de Git"></a><br>
+      <sub>Lienzo Collab · DAG, revisión previa y diffs</sub>
     </td>
     <td width="33%" align="center">
-      <a href="assets/readme/en/connect-agent.png"><img src="assets/readme/en/connect-agent.png" alt="Página Connect Agent que muestra el interruptor del MCP local solo en loopback, los agentes conectados y fragmentos de configuración con un clic"></a><br>
-      <sub>Connect Agent · MCP en loopback y configuración con un clic</sub>
+      <a href="assets/readme/en/connect-agent.png"><img src="assets/readme/en/connect-agent.png" alt="Página Connect Agent que muestra el MCP local solo en loopback, agentes conectados, compartición opcional y hooks de cola controlados"></a><br>
+      <sub>Connect Agent · MCP, compartición y hooks</sub>
     </td>
     <td width="33%" align="center">
-      <a href="assets/readme/en/setup-guide.png"><img src="assets/readme/en/setup-guide.png" alt="Página Connection que elige los puntos de conexión según la exposición, con el modo Tailscale Serve solo dentro de la Tailnet y tokens para varios Muse"></a><br>
-      <sub>Modo de conexión · Serve solo en Tailnet / Funnel y tokens</sub>
+      <a href="assets/readme/en/setup-guide.png"><img src="assets/readme/en/setup-guide.png" alt="Página Connection que elige puntos de conexión según exposición con auditoría Tailscale de solo lectura y tokens para varios Muse"></a><br>
+      <sub>Modo de conexión · Exposición, auditoría y tokens</sub>
     </td>
   </tr>
   <tr>
     <td width="33%" align="center">
-      <a href="assets/readme/en/token-editor.png"><img src="assets/readme/en/token-editor.png" alt="Ventana modal para editar el token de Muse que muestra el interruptor de colaboración, los interruptores de operaciones acotadas y las casillas del árbol de carpetas"></a><br>
-      <sub>Permisos acotados · Colaboración, operaciones y árbol de carpetas</sub>
+      <a href="assets/readme/en/token-editor.png"><img src="assets/readme/en/token-editor.png" alt="Ventana para editar token de Muse con cuadrícula de permisos 2x3, bloqueo de aprobación y aceptación y árbol de carpetas"></a><br>
+      <sub>Permisos acotados · Cuadrícula 2×3, bloqueo y árbol</sub>
     </td>
     <td width="33%" align="center">
-      <a href="assets/readme/en/file-access.png"><img src="assets/readme/en/file-access.png" alt="Página Permissions que muestra la autorización de carpetas, el sandbox nativo de comandos y los ajustes de aprobación remota entre dispositivos"></a><br>
-      <sub>Permisos y entre dispositivos · Sandbox, enrutamiento y PIN</sub>
+      <a href="assets/readme/en/file-access.png"><img src="assets/readme/en/file-access.png" alt="Página Permissions con autorización de carpetas, sandbox de comandos y reglas programadas"></a><br>
+      <sub>Permisos y programación · Sandbox y reglas</sub>
     </td>
     <td width="33%" align="center">
-      <a href="assets/readme/en/timed-grant-dialog.png"><img src="assets/readme/en/timed-grant-dialog.png" alt="Ventana modal de confirmación de la aprobación automática temporizada por niveles que muestra la selección de tokens de varios Muse, los niveles Sandbox Auto y Full Access, los días personalizados y el desglose estructurado del riesgo"></a><br>
-      <sub>Aprobación automática temporizada · Varios Muse y riesgo por niveles</sub>
+      <a href="assets/readme/en/timed-grant-dialog.png"><img src="assets/readme/en/timed-grant-dialog.png" alt="Ventana de nueva concesión programada con plantillas rápidas, selección de varios Muse en sandbox, niveles y horario de inicio/fin"></a><br>
+      <sub>Concesiones programadas · Plantillas y horarios</sub>
     </td>
   </tr>
 </table>
 
 ### Consola de aprobación remota entre dispositivos (web)
 
-No necesitas una aplicación cliente en tu teléfono ni en tu segunda computadora: abre la URL `/approval` del equipo de destino en cualquier navegador y empareja con un código de un solo uso válido durante 3 minutos para aprobar tareas de colaboración, traspasos inversos y comandos en tiempo real, gestionar la aprobación automática temporizada o activar la desactivación de emergencia de tokens de nivel L1 (disponible incluso cuando la ejecución remota de comandos permanece desactivada):
+No necesitas una aplicación cliente en tu teléfono ni en tu segunda computadora: abre la URL `/approval` del equipo de destino en cualquier navegador y empareja con un código de un solo uso válido durante 3 minutos para aprobar tareas de colaboración, **planes y aceptaciones finales** y comandos en tiempo real, **omitir o pausar reglas programadas sin PIN** o activar la desactivación de emergencia L1 (disponible incluso cuando los comandos remotos permanecen desactivados):
 
 <table>
   <tr>
     <td width="50%" align="center">
-      <a href="assets/readme/en/web-approval-login.png"><img src="assets/readme/en/web-approval-login.png" alt="Pantalla de inicio de emparejamiento de la consola de aprobación remota con la entrada del código de emparejamiento de un solo uso de 3 minutos, el nombre del dispositivo y el aviso de aislamiento fuera de banda"></a><br>
-      <sub>Inicio de emparejamiento · Código de un solo uso de 3 minutos y aviso fuera de banda</sub>
+      <a href="assets/readme/en/web-approval-login.png"><img src="assets/readme/en/web-approval-login.png" alt="Pantalla de inicio de emparejamiento de la consola de aprobación remota con la entrada del código de un solo uso de 3 minutos, el nombre del dispositivo y el aviso de aislamiento fuera de banda"></a><br>
+      <sub>Inicio de emparejamiento · Código de 3 minutos y aviso fuera de banda</sub>
     </td>
     <td width="50%" align="center">
-      <a href="assets/readme/en/web-approval-console.png"><img src="assets/readme/en/web-approval-console.png" alt="Vista en vivo de la consola de aprobación remota que muestra las tareas pendientes y los comandos de alto riesgo con verificación por PIN, el interruptor de aprobación automática temporizada, la desactivación de emergencia de tokens L1 y las ejecuciones recientes paginadas"></a><br>
-      <sub>Consola en vivo · Aprobación en tiempo real, PIN, interruptor de emergencia L1 y paginación</sub>
+      <a href="assets/readme/en/web-approval-console.png"><img src="assets/readme/en/web-approval-console.png" alt="Vista en vivo de la consola de aprobación remota con revisiones de plan/resultado pendientes, verificación PIN de comandos, omisión/pausa de reglas sin PIN y parada L1"></a><br>
+      <sub>Consola en vivo · Plan/revisión, PIN y parada programada</sub>
     </td>
   </tr>
 </table>
 
-Todas las capturas anteriores se tomaron de MuseLink `v0.7.0` usando nombres de dispositivos, carpetas, URL, tokens, tareas y estadísticas de actividad de demostración sintéticos: no se incluye ningún dato real del entorno.
+Todas las capturas anteriores se tomaron de MuseLink `v0.8.0` usando nombres de dispositivos, carpetas, URL, tokens, tareas y estadísticas de actividad de demostración sintéticos: no se incluye ningún dato real del entorno.
 
 ## Funciones
 
 | Función | Qué hace |
 | --- | --- |
-| Colaboración con agentes locales (beta) | Asigna tareas asíncronas desde Muse a agentes de programación locales (Claude Code, Codex, Antigravity, Cursor, WorkBuddy, CodeBuddy, DeepSeek Harness, etc., con asignación por herramienta o espacio y protección contra reclamaciones indebidas) mediante un MCP local solo en `127.0.0.1` y una bandeja de entrada controlada, con espacios de tareas y políticas por espacio (incluida la aceptación automática limpia con fallo cerrado y la aceptación por lotes), acuse de recibo de resultados recuperable tras reinicios, un lienzo interactivo en DAG con corte en cascada ante fallos, aislamiento gestionado en worktrees de Git y revisión objetiva de diffs, revisión del plan y preguntas y respuestas de aclaración, traspaso entre agentes a mitad de tarea, entregas bidireccionales de imágenes y archivos de ≤10 MiB, ejecución opcional mediante CLI local (con verificación tras salida normal) y orientación ante conflictos de fusión. |
-| Conexión remota segura | No requiere IP pública estática ni redirección de puertos: usa Tailscale Funnel por defecto y también admite Tailscale Serve (solo dentro de la Tailnet, sin exposición pública) y túneles con nombre de Cloudflare en tu propio dominio para el acceso cifrado de Muse. |
+| Colaboración con agentes locales (beta) | Asigna tareas asíncronas desde Muse a agentes locales (Claude Code, Codex, Antigravity, Cursor, WorkBuddy, CodeBuddy, DeepSeek Harness, etc., con asignación por herramienta o espacio, grupos de solo reclamación, hooks locales de cola y protección contra reclamaciones indebidas) mediante MCP solo en `127.0.0.1`, con opinión previa de solo lectura (`advise`), límites de subtareas, políticas por espacio (aceptación automática limpia y por lotes), acuse recuperable, borradores automáticos de traspaso y detección de cambios, lienzo DAG, worktrees de Git gestionados, revisión de diffs/plan, entregas de ≤10 MiB, continuación automática acotada y orientación ante conflictos. |
+| Conexión remota segura | No requiere IP pública estática ni redirección de puertos: usa Tailscale Funnel por defecto y también admite Tailscale Serve (solo Tailnet, sin exposición pública), túneles con nombre de Cloudflare y un diálogo de auditoría de malla Tailscale de solo lectura. |
 | Colaboración entre varios dispositivos | Conecta al mismo tiempo varias computadoras con Windows, Linux y macOS; cada dispositivo tiene su propio nombre, su conector y su token dedicado, de modo que puedes dirigirte a él por su nombre en Muse sin confusiones, con cambio de nombre en línea y sincronización de la confirmación. |
 | Permisos de archivos | Autoriza carpetas seleccionadas y sus subcarpetas, o elige entre las unidades fijas locales, con protección integrada para credenciales y rutas sensibles del sistema. |
-| Herramientas remotas de archivos | Permite que Muse busque rápidamente por nombre de archivo, liste carpetas, lea y escriba archivos y cree carpetas, con lectura de archivos grandes por fragmentos y transmisión binaria en bruto con `raw=1`. |
-| Ejecución controlada de comandos | Desactivada por defecto; cuando se activa, permite que Muse ejecute de forma remota herramientas de desarrollo y shells controladas (`powershell`/`cmd` en Windows, `sh`/`bash` en Linux, `zsh`/`bash`/`sh` en macOS) dentro de subcarpetas de proyecto autorizadas, bajo un sandbox con escritura restringida en Windows / Linux / macOS, aprobaciones de 3 niveles y aprobación remota opcional entre dispositivos con aprobación automática temporizada por niveles. |
-| Tokens dedicados | Emite tokens separados para varios Muse en **Connection** (guardados solo como hashes SHA-256, con revelación de una sola vez), acota por token las operaciones y las carpetas, copia instrucciones de configuración a medida, actívalos, rótalos o revócalos de forma individual, sincroniza automáticamente los nombres de Muse y audita las fuentes de las llamadas con enmascaramiento automático de tokens. |
+| Herramientas remotas de archivos | Permite que Muse busque rápidamente por nombre de archivo, liste carpetas, lea y escriba archivos y cree carpetas, con lectura de archivos grandes por fragmentos, transmisión binaria `raw=1` y subidas binarias simétricas por bloques `raw` (con reanudación `offset`, verificación opcional SHA-256 y confirmación atómica). |
+| Ejecución controlada de comandos | Desactivada por defecto; cuando se activa, permite ejecutar herramientas de desarrollo y shells controladas (`powershell`/`cmd` en Windows, `sh`/`bash` en Linux, `zsh`/`bash`/`sh` en macOS) dentro de un sandbox con escritura restringida y aprobaciones de 3 niveles, con ventanas programadas estilo alarma, aprobación temporizada y consola remota con revisión de plan/aceptación y parada de reglas sin PIN. |
+| Tokens dedicados | Emite tokens separados para varios Muse en **Connection** (guardados solo como hashes SHA-256, con revelación de una sola vez), acota por token las operaciones y carpetas (incluido modo de colaboración de solo lectura y aprobación humana por defecto para nuevos tokens escribibles), copia instrucciones a medida, actívalos, rótalos o revócalos individualmente y audita las fuentes con enmascaramiento automático. |
 | Controles de escritorio | Línea de tiempo unificada de registros **All types** que fusiona los eventos de acceso y de ejecución con tipos de filtro (All types / File operations / Command execution / Approvals / Access logs / Runtime logs), búsqueda por palabras clave y plegado por defecto de las sondas repetidas `health 200`; inspecciona el uso de disco, limpia o exporta registros (`JSONL`/`CSV`) y gestiona el índice local de archivos en **Settings → Data**; admite comprobaciones silenciosas de actualizaciones en segundo plano, notificaciones nativas de actualización en el escritorio en Windows / macOS / Linux (activables en Settings), un acceso directo en el menú de la bandeja al diálogo de actualización, ventanas modales sincronizadas del registro de cambios y de las notas de versión dentro de la aplicación, inicio silencioso al arrancar el sistema, minimización configurable a la bandeja al cerrar, cierre limpio de los procesos hijos al salir e interfaz en 简体中文 / English / 日本語 / 한국어. |
 
 ## Descargar e instalar
@@ -207,7 +207,19 @@ No por defecto. Para los repositorios Git, MuseLink crea un worktree de Git gest
 
 ### ¿Puedo aprobar tareas de colaboración desde mi teléfono manteniendo desactivada la ejecución remota de comandos?
 
-Sí. La consola de aprobación remota entre dispositivos (`/approval`) está desacoplada de la ejecución remota de comandos: puedes dejar los comandos remotos de shell completamente desactivados y activar `/approval` en **Permissions** únicamente para aprobar tareas de colaboración de Muse y traspasos inversos desde un teléfono u otro navegador (consulta [Límites de acceso y conexión](#límites-de-acceso-y-conexión)).
+Sí. La consola de aprobación remota entre dispositivos (`/approval`) está desacoplada de la ejecución remota de comandos: puedes dejar los comandos remotos de shell completamente desactivados y activar `/approval` en **Permissions** únicamente para aprobar tareas de colaboración de Muse, planes, aceptaciones finales y traspasos inversos desde un teléfono u otro navegador (consulta [Límites de acceso y conexión](#límites-de-acceso-y-conexión)).
+
+### ¿Puede un segundo Muse hacer una revisión previa de planes y diffs sin aprobar tareas ni editar archivos?
+
+Sí. Desactiva **Write & create folders** manteniendo activado **Agent collaboration** en **Connection** para poner ese token en modo de colaboración de solo lectura: podrá inspeccionar las tareas autorizadas y publicar opiniones estructuradas (`advise`) sin cambiar el estado ni aprobar decisiones. Además, los nuevos tokens con permiso de escritura exigen por defecto confirmación humana en el escritorio o en `/approval` (consulta [Límites de acceso y conexión](#límites-de-acceso-y-conexión)).
+
+### ¿Cómo puedo programar comandos por la noche sin dejar la aprobación automática encendida siempre?
+
+Crea ventanas estilo alarma en **Permissions → Scheduled grants** con hora de inicio y fin. El nivel de sandbox permite reglas recurrentes de ≤24 h para varios tokens, mientras que el acceso completo impone ≤12 h por ventana, descansos de ≥12 h en cualquier periodo móvil de 24 h y pausa automática por inactividad. Las ventanas activas solo viven en memoria, las perdidas durante reinicios o pausas no se ejecutan después, hay un aviso discreto 5 minutos antes y puedes omitir, pausar o detener reglas sin PIN desde `/approval` (consulta [Límites de acceso y conexión](#límites-de-acceso-y-conexión)).
+
+### ¿Cómo pueden los agentes externos de IDE o escritorio (Cursor, DeepSeek Harness, WorkBuddy) tomar tareas automáticamente?
+
+Configura la política del espacio como **Claim-only (never auto-launch CLI)** y activa opcionalmente **Local enqueue notifications (Hooks)** desde **Connect Agent**. Cuando una tarea aprobada entra en la cola, MuseLink envía metadatos depurados mediante un webhook estrictamente en loopback (`http://127.0.0.1:<port>` / `http://[::1]:<port>`) o un programa local sin shell y con argumentos fijos para despertar la herramienta externa, sin dispararse nunca en aprobaciones de alto riesgo (consulta [Límites de acceso y conexión](#límites-de-acceso-y-conexión)).
 
 ### ¿Necesito una IP pública estática o redirección de puertos en el router?
 
