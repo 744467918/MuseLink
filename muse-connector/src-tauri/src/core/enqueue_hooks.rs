@@ -383,13 +383,57 @@ pub(crate) fn validate_config(
     Ok(config)
 }
 
+pub(crate) fn referenced_paths(program: &str, args: &[String]) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    let push_candidate = |cand: &str, out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>| {
+        let trimmed = cand.trim().trim_matches('"').trim_matches('\'').trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return;
+        }
+        let p = PathBuf::from(trimmed);
+        if p.is_absolute() {
+            if seen.insert(p.clone()) {
+                out.push(p);
+            }
+            return;
+        }
+        if trimmed.contains('/') || trimmed.contains('\\') {
+            if let Some(parent) = Path::new(program.trim()).parent() {
+                let joined = parent.join(trimmed);
+                if seen.insert(joined.clone()) {
+                    out.push(joined);
+                }
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                let joined = cwd.join(trimmed);
+                if seen.insert(joined.clone()) {
+                    out.push(joined);
+                }
+            }
+        }
+    };
+    push_candidate(program, &mut paths, &mut seen);
+    for arg in args {
+        push_candidate(arg, &mut paths, &mut seen);
+        if let Some((_, val)) = arg.split_once('=') {
+            push_candidate(val, &mut paths, &mut seen);
+        }
+    }
+    paths
+}
+
 impl EnqueueHooksConfig {
     pub fn protected_paths(&self) -> Vec<PathBuf> {
         let mut paths = Vec::new();
         let mut seen = HashSet::new();
         for rule in &self.rules {
-            if let EnqueueHookAction::LocalCommand { program, .. } = &rule.action {
-                super::cli_runner::push_protected_cli_path(program, &mut paths, &mut seen);
+            if let EnqueueHookAction::LocalCommand { program, args } = &rule.action {
+                for p in referenced_paths(program, args) {
+                    if let Some(s) = p.to_str() {
+                        super::cli_runner::push_protected_cli_path(s, &mut paths, &mut seen);
+                    }
+                }
             }
         }
         paths
@@ -659,10 +703,10 @@ impl HookRun {
         matches!(self.rule.action, EnqueueHookAction::LocalCommand { .. })
     }
 
-    pub fn local_command_program(&self) -> Option<&str> {
+    pub fn local_command_paths(&self) -> Vec<PathBuf> {
         match &self.rule.action {
-            EnqueueHookAction::LocalCommand { program, .. } => Some(program.as_str()),
-            _ => None,
+            EnqueueHookAction::LocalCommand { program, args } => referenced_paths(program, args),
+            _ => Vec::new(),
         }
     }
 

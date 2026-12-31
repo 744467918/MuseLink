@@ -1548,10 +1548,14 @@ impl Engine {
         }
         let now = now_ms();
         let next = rule.next_unconsumed(now).ok_or("schedule_no_future")?;
+        if rule.view.skip_next_start_ms.is_some_and(|s| s <= now) {
+            rule.view.skip_next_start_ms = None;
+            rule.skip_next_local_date = None;
+        } else if matches!(rule.view.pattern, SchedulePattern::Recurring { .. }) {
+            rule.reconcile_recurring_skip(now, Some(next), &Local);
+        }
         rule.view.status = ScheduleRuleStatus::Enabled;
         rule.view.paused_remotely = false;
-        rule.view.skip_next_start_ms = None;
-        rule.skip_next_local_date = None;
         rule.view.updated_at_ms = now;
         rule.view.rule_revision = rule.view.rule_revision.saturating_add(1);
         let view = rule.view.clone();
@@ -1726,7 +1730,7 @@ impl Engine {
                 r.view.updated_at_ms = now;
                 r.view.rule_revision = r.view.rule_revision.saturating_add(1);
                 if let Some(reason) = pre_err {
-                    if reason == "skip_next" {
+                    if skipped {
                         r.record_consumed(start);
                     }
                     r.view.last_skipped_reason = Some(reason.into());
@@ -2572,8 +2576,12 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         let resp_body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
         assert!(String::from_utf8_lossy(&resp_body).contains("schedule_resume_requires_desktop"));
-        // Re-enable on desktop, then pause remotely -> paused_remotely=true -> PIN checks + resume work.
+        // Re-enable on desktop, set skip-next, then pause remotely and resume remotely:
+        // remote pause + resume MUST preserve any future skip_next_start_ms set before pause!
         f.rt.status(v.id.clone(), true).await.unwrap();
+        let skipped_view = f.rt.skip_next(v.id.clone(), None).await.unwrap();
+        let preserved_skip = skipped_view.skip_next_start_ms;
+        assert!(preserved_skip.is_some());
         assert_eq!(
             send("POST", &format!("{base}/pause"), 0)
                 .await
@@ -2605,6 +2613,10 @@ mod tests {
         );
         assert_eq!(f.rt.snapshot().rules[0].status, Enabled);
         assert!(!f.rt.snapshot().rules[0].paused_remotely);
+        assert_eq!(f.rt.snapshot().rules[0].skip_next_start_ms, preserved_skip);
+        // Clear skip via desktop re-enable path for the subsequent fire test.
+        f.rt.status(v.id.clone(), false).await.unwrap();
+        f.rt.status(v.id.clone(), true).await.unwrap();
         // Remote resume must reject exec_disabled (403), scope-changed while PausedUser (409),
         // and PausedGrantChanged (409), and must never overwrite scope fingerprint.
         assert_eq!(
@@ -3812,5 +3824,30 @@ mod tests {
                 .unwrap()
                 > skip_start
         );
+        // Even if the host was offline at a skipped occurrence, the skipped slot must still be consumed.
+        let offline_rule = f
+            .add(Sandbox, recurring(&[1, 2, 3, 4, 5, 6, 7], 660, 3600))
+            .await;
+        let off_id = offline_rule.id.clone();
+        f.rt.request(move |e, rt| {
+            let off_start = e.next[&off_id];
+            e.rules
+                .iter_mut()
+                .find(|r| r.view.id == off_id)
+                .unwrap()
+                .view
+                .skip_next_start_ms = Some(off_start);
+            rt.online_since.store(i64::MAX, Ordering::Release);
+            let inst = Instant::now();
+            e.last = (inst, off_start);
+            e.tick(rt, off_start, inst);
+            let r = e.rules.iter().find(|r| r.view.id == off_id).unwrap();
+            assert_eq!(r.view.last_skipped_reason.as_deref(), Some("offline"));
+            assert!(r.has_consumed(off_start));
+            assert!(r.next_unconsumed(off_start - 60_000).unwrap() > off_start);
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 }

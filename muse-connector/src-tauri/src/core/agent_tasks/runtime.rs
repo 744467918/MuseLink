@@ -3114,7 +3114,8 @@ impl AgentTaskRuntime {
         let now_ms = chrono::Utc::now().timestamp_millis();
 
         let direct_inbox = effective.inbox_mode == AgentTaskInboxMode::NotifyDirect
-            && !principal.require_task_approval;
+            && !principal.require_task_approval
+            && principal.agent_task_role.allows_decisions();
         let (initial_status, terminal_reason) = if direct_inbox {
             st.gate(
                 &spec.depends_on,

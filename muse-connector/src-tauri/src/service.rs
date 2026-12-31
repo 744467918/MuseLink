@@ -3398,16 +3398,17 @@ impl ServiceController {
         } else {
             let validated = enqueue_hooks::validate_config(config)?;
             for rule in &validated.rules {
-                if let enqueue_hooks::EnqueueHookAction::LocalCommand { program, .. } = &rule.action
-                    && self
-                        .access
-                        .is_inside_writable_root(std::path::Path::new(program))
+                if let enqueue_hooks::EnqueueHookAction::LocalCommand { program, args } =
+                    &rule.action
+                    && enqueue_hooks::referenced_paths(program, args)
+                        .iter()
+                        .any(|p| self.access.is_inside_writable_root(p))
                 {
                     return Err(msg(
-                        "入队通知程序不能位于已授权的可写目录内，请将其放在可写工作区之外。",
-                        "The enqueue hook program cannot reside inside an authorized writable folder; place it outside writable workspaces.",
-                        "キュー通知プログラムは書き込み許可フォルダー内に配置できません。書き込み可能な作業領域外に置いてください。",
-                        "대기열 알림 프로그램은 쓰기 허용 폴더 안에 둘 수 없습니다. 쓰기 가능한 작업 공간 밖에 배치하세요.",
+                        "入队通知程序及引用的本地脚本不能位于已授权的可写目录内，请将其放在可写工作区之外。",
+                        "The enqueue hook program and any referenced local script cannot reside inside an authorized writable folder; place them outside writable workspaces.",
+                        "キュー通知プログラムおよび参照されるローカルスクリプトは書き込み許可フォルダー内に配置できません。書き込み可能な作業領域外に置いてください。",
+                        "대기열 알림 프로그램과 참조되는 로컬 스크립트는 쓰기 허용 폴더 안에 둘 수 없습니다. 쓰기 가능한 작업 공간 밖에 배치하세요.",
                     ));
                 }
             }
@@ -3544,8 +3545,9 @@ impl ServiceController {
             .filter(|_| run.is_command())
             .map(|candidate| self.hook_monitor(candidate));
         let hook_in_writable_root = run
-            .local_command_program()
-            .is_some_and(|p| self.access.is_inside_writable_root(std::path::Path::new(p)));
+            .local_command_paths()
+            .iter()
+            .any(|p| self.access.is_inside_writable_root(p));
         let view = if hook_in_writable_root {
             run.blocked_in_writable_root()
         } else {
@@ -6584,11 +6586,29 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let exe = dir.join("fixed.exe");
             std::fs::write(&exe, b"validation only").unwrap();
-            // v0.8.0 Audit #5: Hook program inside an authorized writable root must be rejected on save.
+            // v0.8.0 Audit #5: Hook program or referenced script arg inside an authorized writable root must be rejected on save.
             assert!(
                 ctrl.save_enqueue_hooks_config(local(&writable_exe, vec![]))
                     .await
                     .is_err()
+            );
+            let writable_script = writable_dir.join("hook.py");
+            std::fs::write(&writable_script, b"print('hi')").unwrap();
+            assert!(
+                ctrl.save_enqueue_hooks_config(local(
+                    &exe,
+                    vec![writable_script.display().to_string()],
+                ))
+                .await
+                .is_err()
+            );
+            assert!(
+                ctrl.save_enqueue_hooks_config(local(
+                    &exe,
+                    vec![format!("--script={}", writable_script.display())],
+                ))
+                .await
+                .is_err()
             );
             for bad in ["fixed.exe", r"\\host\share\a.exe", "//host/share/a.exe", ""] {
                 assert!(validate_config(local(bad.as_ref(), vec![])).is_err());

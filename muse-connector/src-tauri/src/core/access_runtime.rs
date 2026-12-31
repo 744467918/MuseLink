@@ -957,9 +957,9 @@ impl AccessRuntime {
                     || entry.record.require_task_approval
                     || !entry.record.agent_task_role.allows_decisions()
             }
-            // Fall back to the task's persisted snapshot when the token is absent
-            // (revoked real tokens already have their tasks cancelled by revoke_token_tasks).
-            None => false,
+            // Fail closed whenever a real token store is present/corrupt/blocked;
+            // only fall back to the persisted task snapshot when no token store exists yet (synthetic unit tests).
+            None => active.store_state != "missing" || !active.tokens.is_empty(),
         }
     }
 

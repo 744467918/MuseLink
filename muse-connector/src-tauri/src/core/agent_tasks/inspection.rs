@@ -99,12 +99,12 @@ impl TaskRecord {
         }
         if viewer.assistant {
             available_actions.clear();
-            if self.direction == TaskDirection::MuseToAgent && !st.is_effectively_archived(self) {
-                if (self.status.is_active() && self.status != AgentTaskStatus::AwaitingApproval)
-                    || self.status == AgentTaskStatus::EscalatedToUser
-                {
-                    available_actions.push("advise");
-                }
+            if self.direction == TaskDirection::MuseToAgent
+                && !st.is_effectively_archived(self)
+                && ((self.status.is_active() && self.status != AgentTaskStatus::AwaitingApproval)
+                    || self.status == AgentTaskStatus::EscalatedToUser)
+            {
+                available_actions.push("advise");
             }
         }
         let handoff = self
